@@ -56,6 +56,7 @@ import {
 } from "../../services/workspace-file-client";
 import { CLOSED_EDITORS } from "../../services/closed-editors";
 import { applyLayoutOrDefault } from "../layout/layout-boot";
+import { setWorkspaceEphemeral } from "../layout/layout-home";
 import { buildLayoutEnvelope } from "../layout/layout-persistence";
 import { STATUS_BAR } from "@workshop/platform/status-bar";
 import { WORKSPACE_CHANGED_EVENT, type WorkspaceChangedDetail } from "../../services/workspace-events";
@@ -245,6 +246,7 @@ async function openWorkspaceFromFile(path?: unknown): Promise<void> {
     return;
   }
   const finish = async (): Promise<void> => {
+    setWorkspaceEphemeral(false);
     await applyOpenedWorkspaceState();
     await announceSwitched(target);
   };
@@ -310,6 +312,7 @@ async function switchThroughSavePicker(
   }
   const target = withWorkspaceExtension(picked);
   const finish = async (): Promise<void> => {
+    setWorkspaceEphemeral(false);
     afterSwitch();
     await announceSwitched(target);
   };

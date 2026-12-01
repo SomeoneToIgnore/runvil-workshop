@@ -44,6 +44,7 @@ async fn a_fresh_state_dir_answers_all_null_and_gains_no_file() {
             "zoom": null,
             "recent_files": null,
             "commands_history": null,
+            "ephemeral_layout": null,
         }),
         "every allow-listed key is present and null on a fresh state directory"
     );

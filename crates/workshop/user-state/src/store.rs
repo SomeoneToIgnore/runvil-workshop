@@ -12,11 +12,12 @@ use workshop_support::StateBucketValue;
 use crate::error::UserStateError;
 
 /// The keys the user bucket accepts.
-pub const USER_STATE_KEYS: [&str; 4] = [
+pub const USER_STATE_KEYS: [&str; 5] = [
     "editor_settings",
     "zoom",
     "recent_files",
     "commands_history",
+    "ephemeral_layout",
 ];
 
 /// Name of the persisted user-state file, written in the server's state

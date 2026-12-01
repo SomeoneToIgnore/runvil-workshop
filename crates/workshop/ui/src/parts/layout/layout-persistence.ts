@@ -1,7 +1,9 @@
 // Layout persistence: the dock's serialized layout plus the zone
 // registry's placement memory, stored as one versioned envelope under
 // the workspace bucket's "layout" key (the open .rvwork file, through the
-// UI-state adapter). This module never touches storage itself: the
+// UI-state adapter), or, while the workspace has no file, under the user
+// bucket's "ephemeral_layout" key (layout-home.ts). This module never
+// touches storage itself: the
 // composition root hands restoreLayout the preloaded value and
 // startLayoutPersistence a writer, so the same code serves boot, the
 // debounced live saves, and the Open and Save As paths that apply or

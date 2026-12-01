@@ -51,6 +51,8 @@ import { setupWorkspaceDrops } from "./parts/workspace/workspace-drops";
 import { register as registerWorkspaceDocument } from "./parts/workspace-document/index";
 import { persistZoom, restoreZoom } from "./parts/chrome/zoom";
 import { applyLayoutOrDefault } from "./parts/layout/layout-boot";
+import { layoutHome, setWorkspaceEphemeral } from "./parts/layout/layout-home";
+import { currentWorkspaceFile } from "./services/workspace-file-client";
 import { startLayoutPersistence } from "./parts/layout/layout-persistence";
 import { createPanelComponent, createPanelTabComponent, PANEL_TAB } from "./parts/layout/panel-types";
 import { createAgentPaneHeader } from "./parts/agent/agent-pane-header";
@@ -87,9 +89,19 @@ disposables.add(
 // initial value synchronously from the cache when it is built. The
 // preload never rejects: a bucket that fails or hangs past the timeout
 // reads as empty with one warning, and boot continues on defaults, so a
-// slow or dead server delays the page by at most the timeout.
+// slow or dead server delays the page by at most the timeout. Beside it,
+// the workspace as it stands says whether its layout lives in its file or
+// with the user (layout-home.ts); an answer that fails or misses the same
+// timeout keeps the layout in the workspace bucket.
 const storage = createUiStorage();
-await storage.preload(3000);
+const [, workspaceFile] = await Promise.all([
+  storage.preload(3000),
+  Promise.race([
+    currentWorkspaceFile().catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+  ]),
+]);
+setWorkspaceEphemeral(workspaceFile !== null && workspaceFile.path === null);
 registerService(UI_STORAGE, () => storage);
 
 // The user-scoped stores rebind to the live adapter here, ahead of their
@@ -331,13 +343,21 @@ disposables.add(bindActiveEditorKey(dock));
 // sized dock, so the dock takes its element's size before the boot apply.
 dock.layout(dockEl.clientWidth, dockEl.clientHeight);
 
-// The dock layout belongs to the workspace: the preloaded workspace
-// bucket's "layout" value restores, or any failure falls back to the
+// The dock layout belongs to the workspace: the preloaded value at its
+// home (layout-home.ts - the workspace file, or the user's state while the
+// workspace has no file) restores, or any failure falls back to the
 // layout policy's default (layout-boot.ts). The debounced saver installs after
 // the boot layout is in place, so the restore never echoes the same
-// envelope back to the file.
-applyLayoutOrDefault(dock, storage.get("workspace", "layout"));
-disposables.add(startLayoutPersistence(dock, (value) => storage.set("workspace", "layout", value)));
+// envelope back to the file, and it writes wherever the layout lives when
+// it saves.
+const bootHome = layoutHome();
+applyLayoutOrDefault(dock, storage.get(bootHome.bucket, bootHome.key));
+disposables.add(
+  startLayoutPersistence(dock, (value) => {
+    const home = layoutHome();
+    storage.set(home.bucket, home.key, value);
+  }),
+);
 // The keybinding dispatcher owns every registered chord: one
 // capture-phase listener resolving through the keybinding registry the
 // contributions populate.

@@ -1,4 +1,4 @@
-//! The `/user/state` routes over HTTP: four nulls before any put, a
+//! The `/user/state` routes over HTTP: every key null before any put, a
 //! put-then-get round trip per key that also survives a fresh store over
 //! the same directory, the three refusals (unknown key, over-cap body,
 //! non-JSON body) each answering the envelope and leaving the state
@@ -67,11 +67,12 @@ fn all_null() -> serde_json::Value {
         "zoom": null,
         "recent_files": null,
         "commands_history": null,
+        "ephemeral_layout": null,
     })
 }
 
 /// One distinct value per allow-listed key.
-fn sample_values() -> [(&'static str, serde_json::Value); 4] {
+fn sample_values() -> [(&'static str, serde_json::Value); 5] {
     [
         (
             "editor_settings",
@@ -86,11 +87,12 @@ fn sample_values() -> [(&'static str, serde_json::Value); 4] {
             "commands_history",
             serde_json::json!(["workbench.action.files.save"]),
         ),
+        ("ephemeral_layout", serde_json::json!({ "version": 1 })),
     ]
 }
 
 #[tokio::test]
-async fn get_on_an_empty_store_returns_four_nulls_and_creates_no_file() {
+async fn get_on_an_empty_store_returns_every_key_null_and_creates_no_file() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let store = fresh_store(&dir);
 
@@ -166,7 +168,7 @@ async fn an_unknown_key_is_refused_and_the_state_stands() {
         .as_str()
         .expect("the envelope includes a message");
     assert!(
-        message.contains("editor_settings, zoom, recent_files, commands_history"),
+        message.contains("editor_settings, zoom, recent_files, commands_history, ephemeral_layout"),
         "the refusal names what is allowed: {message}"
     );
     assert_eq!(state_of(&store).await, all_null());
