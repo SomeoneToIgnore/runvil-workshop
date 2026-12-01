@@ -13,6 +13,7 @@ import "./agent-session.css";
 
 import type { Event } from "@workshop/platform/event";
 import { Disposable } from "@workshop/platform/lifecycle";
+import type { ResumableConversation } from "../../services/protocol";
 
 /**
  * The slice of agent-session state the menu reads and dispatches
@@ -26,12 +27,15 @@ export interface AgentMenuDelegate {
   readonly onError: Event<string>;
   /** Asks the server to launch the agent; false when the socket is down. */
   launch(agent: string): boolean;
+  readonly resumable: readonly ResumableConversation[];
+  resume(session: string): boolean;
 }
 
 /** The launchable-agent list, shown while the panel has no session. */
 export class AgentMenu extends Disposable {
   readonly element: HTMLElement;
   private readonly list: HTMLUListElement;
+  private readonly unfinished: HTMLUListElement;
   private readonly empty: HTMLParagraphElement;
   private readonly errorLine: HTMLParagraphElement;
   /** True from a sent launch until an error frame frees the menu. */
@@ -46,6 +50,10 @@ export class AgentMenu extends Disposable {
     this.list = document.createElement("ul");
     this.list.className = "ws-agent-menu__list";
 
+    this.unfinished = document.createElement("ul");
+    this.unfinished.className = "ws-agent-menu__list";
+    this.unfinished.setAttribute("aria-label", "Unfinished conversations");
+
     this.empty = document.createElement("p");
     this.empty.className = "ws-agent-menu__empty";
     this.empty.textContent = "No agents discovered.";
@@ -54,7 +62,7 @@ export class AgentMenu extends Disposable {
     this.errorLine.className = "ws-agent-menu__error";
     this.errorLine.hidden = true;
 
-    this.element.append(this.list, this.empty, this.errorLine);
+    this.element.append(this.list, this.unfinished, this.empty, this.errorLine);
 
     this._register(this.delegate.onDidChangeAgents(() => this.render()));
     this._register(
@@ -80,20 +88,35 @@ export class AgentMenu extends Disposable {
       launch.className = "ws-agent-menu__launch";
       launch.textContent = agent;
       launch.disabled = this.launching;
-      launch.addEventListener("click", () => this.launch(agent));
+      launch.addEventListener("click", () => this.open(() => this.delegate.launch(agent)));
       entry.appendChild(launch);
       this.list.appendChild(entry);
     }
+    this.unfinished.replaceChildren();
+    for (const conversation of this.delegate.resumable) {
+      const entry = document.createElement("li");
+      const resume = document.createElement("button");
+      resume.type = "button";
+      resume.className = "ws-agent-menu__launch";
+      resume.textContent = `${conversation.title} (${conversation.agent})`;
+      resume.disabled = this.launching;
+      resume.addEventListener("click", () =>
+        this.open(() => this.delegate.resume(conversation.session)),
+      );
+      entry.appendChild(resume);
+      this.unfinished.appendChild(entry);
+    }
+    this.unfinished.hidden = this.delegate.resumable.length === 0;
     this.list.hidden = agents.length === 0;
     this.empty.hidden = agents.length > 0;
   }
 
-  private launch(agent: string): void {
+  private open(send: () => boolean): void {
     if (this.launching) {
       return;
     }
     this.errorLine.hidden = true;
-    if (!this.delegate.launch(agent)) {
+    if (!send()) {
       this.errorLine.textContent =
         "The agent socket is down; it reconnects by itself. Try again shortly.";
       this.errorLine.hidden = false;
