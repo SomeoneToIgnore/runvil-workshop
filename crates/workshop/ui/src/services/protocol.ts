@@ -305,10 +305,12 @@ export interface AgentCancelFrame {
 }
 
 /**
- * The client frame ending the attached conversation in the server's
- * process, as closing its tab does. The server answers with nothing; the
- * run stays open in its journal, so the conversation is listed and
- * resumes later.
+ * The client frame releasing this socket.s hold on the attached
+ * conversation, as closing its tab does. The conversation ends in the
+ * server.s process once no socket holds it, so a tab closed in one client
+ * never stops it for another. The server answers with nothing; the run
+ * stays open in its journal, so the conversation is listed and resumes
+ * later.
  */
 export interface AgentCloseFrame {
   type: "close";

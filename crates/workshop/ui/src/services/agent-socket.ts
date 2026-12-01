@@ -197,7 +197,8 @@ export class AgentSocket extends Disposable {
   }
 
   /**
-   * Ends the attached conversation in the server's process; its run stays
+   * Releases this socket's hold on the attached conversation, which ends
+   * in the server's process once no socket holds it; its run stays
    * resumable from its journal. False when the socket is down.
    */
   closeSession(): boolean {

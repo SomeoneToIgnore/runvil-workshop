@@ -24,8 +24,9 @@
 //! `{"type":"cancel"}` stops the round in
 //! flight - a stop reason, never an error: a message already sent stays
 //! queued for the agent, and the frames that follow are the same run's
-//! own. `{"type":"close"}` ends the attached conversation in this
-//! process, and its run stays open in its journal.
+//! own. `{"type":"close"}` releases this socket's hold on the attached
+//! conversation, which ends in this process once no other socket holds
+//! it, and its run stays open in its journal.
 //!
 //! One task owns the socket: a single `select!` loop reads and writes
 //! the same handle, per the server's socket rule; the conversation table
@@ -44,6 +45,7 @@ use workshop_agents::{Conversation, Delta, DeltaKind, SessionEvent, SessionFailu
 use workshop_protocol::{Activity, ErrorFrame, InputResponse};
 use workshop_support::{recv_or_pending, render_message};
 
+use super::Attachment;
 use super::wire::{
     AgentDeltaFrame, AgentDeltaKind, AgentEventFrame, AgentSessionFrame, AgentsFrame,
     RequestRefusal, SessionRequest,
@@ -77,6 +79,9 @@ struct Attached {
     /// transcript entries with a wire shape sent so far, so the durable
     /// frames number the transcript the client renders, gap-free.
     framed: u64,
+    /// This socket's hold on the conversation, let go of when the socket
+    /// goes away and released by a `close`.
+    hold: Attachment,
 }
 
 /// A conversation's three live channels, subscribed together, so the
@@ -208,18 +213,18 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                             break 'frame true;
                         }
                         Ok(SessionRequest::Close) => {
-                            match (attached.as_ref(), state.agents()) {
-                                (Some(current), Some(agents)) => {
-                                    let _ = agents.close(current.conversation.id().as_str());
-                                }
-                                _ => {
-                                    send_error(
-                                        &mut socket,
-                                        None,
-                                        "close before a session is attached",
-                                    )
-                                    .await;
-                                }
+                            if let Some(closed) = attached.take() {
+                                events_rx = None;
+                                deltas_rx = None;
+                                errors_rx = None;
+                                let _ = closed.hold.release();
+                            } else {
+                                send_error(
+                                    &mut socket,
+                                    None,
+                                    "close before a session is attached",
+                                )
+                                .await;
                             }
                             break 'frame true;
                         }
@@ -290,6 +295,7 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                     // Take the subscriptions before the replay so nothing lands
                     // between them unseen, acknowledge with the session frame,
                     // and replay the transcript from index zero.
+                    let hold = agents.attach(conversation.id());
                     let Receivers {
                         events,
                         deltas,
@@ -307,6 +313,7 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                         conversation,
                         cursor: 0,
                         framed: 0,
+                        hold,
                     };
                     if !drain_events(&mut next, &mut socket).await {
                         break 'frame false;

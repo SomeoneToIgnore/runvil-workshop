@@ -1,8 +1,9 @@
 // The agent-session surface as a Dockview panel: one socket, one
 // session, one panel - the modal design. The panel composes the wire
 // (AgentSocket), the state (AgentSessionService), and the session view.
-// Closing the panel ends its conversation on the server, which leaves the
-// run open in its journal, then disposes the tree and closes its socket.
+// Closing the panel releases its hold on its conversation, which ends on
+// the server once no other tab or client holds it and leaves the run open
+// in its journal, then disposes the tree and closes its socket.
 // Every new panel gets a fresh socket and therefore a fresh server
 // session, unless its params open it to resume one: `resume: "pick"`
 // shows the agent menu with the unfinished conversations in place of the

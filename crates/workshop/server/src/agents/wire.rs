@@ -18,9 +18,10 @@
 //! cancellation is a stop reason, never an error - no error frame
 //! follows, and the agent's chat loop returns to its inbox, where it goes
 //! on with a message already queued and otherwise waits.
-//! `{"type":"close"}` ends the attached conversation in this process, as
-//! closing its tab does: its run stays open in its journal, so the
-//! conversation is listed and resumes later. Frames already in flight
+//! `{"type":"close"}` releases the socket's hold on the attached
+//! conversation, as closing its tab does, and the conversation ends in
+//! this process once no socket holds it: its run stays open in its
+//! journal, so the conversation is listed and resumes later. Frames already in flight
 //! from the canceled round may still arrive after the cancel: a defined
 //! grace window, never a protocol violation. The canceled round never
 //! settles, so the SPA drops its pending chunks once a later round
@@ -77,8 +78,9 @@ pub(super) enum SessionRequest {
     },
     /// `{"type":"cancel"}` fires the attached session's turn-cancel.
     Cancel,
-    /// `{"type":"close"}` ends the attached conversation in this
-    /// process; its run stays open in its journal.
+    /// `{"type":"close"}` releases the socket's hold on the attached
+    /// conversation, which ends in this process once no socket holds it;
+    /// its run stays open in its journal.
     Close,
 }
 

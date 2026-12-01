@@ -392,10 +392,10 @@ const TITLE_CHARS: usize = 120;
 /// conversation, so an unchanged journal is never read twice.
 type Listed = HashMap<ConversationId, (SystemTime, Option<ResumableConversation>)>;
 
-/// Locks `listed`. Every mutation is one insert or remove, so a poisoned
-/// lock still holds a usable map.
-fn lock(listed: &Mutex<Listed>) -> MutexGuard<'_, Listed> {
-    listed.lock().unwrap_or_else(PoisonError::into_inner)
+/// Locks `mutex`. Every mutation behind these locks is one insert, remove,
+/// or count step, so a poisoned lock still holds a usable map.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 /// `registry` holds the Gateway that each tool call of a library Plugin
 /// is lent ([`resources`]). `mcp` is the `[agents] mcp` setting: the mcp
@@ -694,6 +694,8 @@ struct Inner {
     packs: PluginPacks,
     /// What the list last read from each journal.
     listed: Mutex<Listed>,
+    /// How many sockets hold each conversation, as [`Attachment`]s.
+    holds: Mutex<HashMap<ConversationId, usize>>,
     /// The running conversations.
     conversations: Conversations,
 }
@@ -738,6 +740,7 @@ impl AgentSessions {
                 packs,
                 conversations: Conversations::new(),
                 listed: Mutex::default(),
+                holds: Mutex::default(),
                 registry,
                 backoff,
             }),
@@ -1024,6 +1027,32 @@ impl AgentSessions {
         self.inner.conversations.close(&ConversationId::new(id))
     }
 
+    /// A socket's hold on the conversation `id`, for as long as the socket
+    /// serves it.
+    fn attach(&self, id: &ConversationId) -> Attachment {
+        *lock(&self.inner.holds).entry(id.clone()).or_default() += 1;
+        Attachment {
+            sessions: self.clone(),
+            id: id.clone(),
+            held: true,
+        }
+    }
+
+    /// Drops one hold on the conversation `id` and answers how many are
+    /// left.
+    fn detach(&self, id: &ConversationId) -> usize {
+        let mut holds = lock(&self.inner.holds);
+        let Some(count) = holds.get_mut(id) else {
+            return 0;
+        };
+        *count = count.saturating_sub(1);
+        let left = *count;
+        if left == 0 {
+            holds.remove(id);
+        }
+        left
+    }
+
     /// The one run of the running conversation with this id, as its
     /// journal issued it; `None` when no such conversation is running or
     /// its run has not begun.
@@ -1085,6 +1114,33 @@ fn mounted(mounts: &[MountConfig]) -> VfsRef {
     mount_all(builder, &mut seen, mounts).build()
 }
 
+/// One socket's hold on a conversation. The conversation runs on while
+/// any socket holds it: a socket that goes away lets go of its hold, and
+/// a socket that closes the conversation releases it, which closes the
+/// conversation only when no other socket holds it, so a tab closed in one
+/// client never stops the conversation another client still shows.
+pub(super) struct Attachment {
+    sessions: AgentSessions,
+    id: ConversationId,
+    held: bool,
+}
+
+impl Attachment {
+    /// Releases this hold, and closes the conversation when it was the
+    /// last one. Returns whether the conversation was closed.
+    pub(super) fn release(mut self) -> bool {
+        self.held = false;
+        self.sessions.detach(&self.id) == 0 && self.sessions.close(self.id.as_str())
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        if self.held {
+            self.sessions.detach(&self.id);
+        }
+    }
+}
 /// A refused resume, relayed to the client as an error frame.
 #[derive(Debug, thiserror::Error)]
 enum ResumeRefusal {
