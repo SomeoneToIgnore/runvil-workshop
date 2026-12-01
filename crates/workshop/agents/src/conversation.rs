@@ -8,8 +8,9 @@
 //! reconnecting client reads [`Conversation::transcript`] past its last
 //! seen index. Deltas go out on their own broadcast, stamped with their
 //! round's id, and never enter the transcript. The operator's messages go
-//! to the run's main chain through its Harness control. Its channels
-//! close when the run ends.
+//! to the run's main chain through its Harness control; while a resumed
+//! run replays its journal, they wait until the run takes messages. Its
+//! channels close when the run ends.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -78,11 +79,50 @@ struct Core {
     state: watch::Sender<SessionState>,
     /// The run the recorder began for this conversation.
     run: Mutex<Option<RunId>>,
-    /// The control over the run, once the run takes the operator's
-    /// messages: what those messages and a stop go through.
-    control: Mutex<Option<RunControl>>,
+    /// Where the operator's messages and a stop go.
+    input: Mutex<Input>,
     /// The table the conversation leaves when it ends.
     table: Weak<Table>,
+}
+
+/// Where the operator's messages go, as the run stands.
+enum Input {
+    /// The run has no Harness yet, or it ended before it took a message:
+    /// a message is refused.
+    Waiting,
+    /// The run replays its journal: each message waits here, in order,
+    /// for the run to take messages, since one delivered now would land
+    /// among the recorded messages the replay delivers.
+    Held(Vec<String>),
+    /// The run takes the operator's messages and a stop through its
+    /// control.
+    Open(RunControl),
+}
+
+impl Input {
+    /// Opens the run to the operator's messages through `control`, after
+    /// it takes each held message in the order they were sent, or, with no
+    /// `control`, drops the held messages and refuses each later one.
+    fn open(&mut self, control: Option<RunControl>) {
+        let held = match std::mem::replace(self, Input::Waiting) {
+            Input::Held(held) => held,
+            Input::Waiting | Input::Open(_) => Vec::new(),
+        };
+        if let Some(control) = control {
+            for text in held {
+                let _ = control.send(text);
+            }
+            *self = Input::Open(control);
+        }
+    }
+
+    /// Refuses each later message when the run ended while its messages
+    /// were held.
+    fn drop_held(&mut self) {
+        if matches!(self, Input::Held(_)) {
+            *self = Input::Waiting;
+        }
+    }
 }
 
 /// A conversation's live senders.
@@ -115,7 +155,7 @@ impl Conversation {
                 channels: Mutex::new(Some(channels)),
                 state: watch::Sender::new(SessionState::Alive),
                 run: Mutex::new(None),
-                control: Mutex::new(None),
+                input: Mutex::new(Input::Waiting),
                 table,
             }),
         }
@@ -185,30 +225,38 @@ impl Conversation {
 
     /// Sends the operator's `text` to the run and returns true, or returns
     /// false, dropping the text, before the run is handed its Harness and
-    /// once the run has ended.
+    /// once the run has ended. While a resumed run replays its journal,
+    /// the text waits, in order with the others sent then, until the run
+    /// takes messages.
     ///
     /// The text goes to the run's main-chain inbox: it answers the agent
     /// waiting on its inbox, or steers the turn the agent is working on.
     /// True means the run accepted it, not that the agent read it.
     #[must_use]
     pub fn send_input(&self, text: String) -> bool {
-        lock(&self.core.control)
-            .as_ref()
-            .is_some_and(|control| control.send(text))
+        match &mut *lock(&self.core.input) {
+            Input::Waiting => false,
+            Input::Held(held) => {
+                held.push(text);
+                true
+            }
+            Input::Open(control) => control.send(text),
+        }
     }
 
-    /// Whether the run has been opened to the operator's messages.
+    /// Whether the run has taken the operator's messages, so a message it
+    /// refuses now means it ended.
     #[must_use]
     pub fn input_opened(&self) -> bool {
-        lock(&self.core.control).is_some()
+        matches!(*lock(&self.core.input), Input::Open(_))
     }
 
     /// Stops the round in flight: the run drops every effect in flight
     /// and goes on. A message already sent stays queued for the agent's
-    /// next read of its inbox. Nothing happens before the run is handed
-    /// its Harness.
+    /// next read of its inbox. Nothing happens before the run takes the
+    /// operator's messages.
     pub fn stop_round(&self) {
-        if let Some(control) = lock(&self.core.control).as_ref() {
+        if let Input::Open(control) = &*lock(&self.core.input) {
             control.stop_round();
         }
     }
@@ -298,16 +346,16 @@ impl Conversation {
             }
         };
         let control = harness.control();
+        *lock(&self.core.input) = Input::Held(Vec::new());
         let mut run = std::pin::pin!(harness.run());
         let result = tokio::select! {
             result = &mut run => result,
             live = live => {
-                if live {
-                    *lock(&self.core.control) = Some(control);
-                }
+                lock(&self.core.input).open(live.then_some(control));
                 run.await
             }
         };
+        lock(&self.core.input).drop_held();
         let failure = match result {
             Ok(report) => {
                 self.note_run(report.run_id);

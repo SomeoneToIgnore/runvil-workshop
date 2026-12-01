@@ -148,43 +148,66 @@ async fn a_message_sent_before_the_run_is_handed_its_harness_returns_false_and_r
 }
 
 #[tokio::test]
-async fn a_run_takes_no_message_until_it_is_opened_to_them() {
+async fn messages_sent_before_the_run_takes_messages_wait_and_reach_it_in_order() {
     let mut fx = ConversationFixture::open("held");
-    let (host, setup) = fx.run_for(prompt(RECEIVES));
-    let (open, opened) = oneshot::channel::<()>();
-    let run = tokio::spawn({
-        let conversation = fx.conversation.clone();
-        async move {
-            conversation
-                .run_harness(async move {
-                    let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
-                    Ok((Harness::new(host, prompt, setup), async move {
-                        opened.await.is_ok()
-                    }))
-                })
-                .await;
+    let (open, run) = start_held(&fx, "return (tasks.receive() .. ' ' .. tasks.receive())");
+    wait_for_inbox(&mut fx).await;
+    assert!(fx.conversation.send_input("first".to_owned()));
+    assert!(fx.conversation.send_input("second".to_owned()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!run.is_finished(), "a held message has not reached the run");
+
+    open.send(()).expect("the run waits to take messages");
+    ConversationFixture::finish(run).await;
+    assert_eq!(fx.result(), Some(Ok("first second".to_owned())));
+}
+
+#[tokio::test]
+async fn a_run_that_never_takes_messages_drops_the_held_ones_and_refuses_later_ones() {
+    let mut fx = ConversationFixture::open("held");
+    let (open, run) = start_held(&fx, RECEIVES);
+    wait_for_inbox(&mut fx).await;
+    assert!(fx.conversation.send_input("held".to_owned()));
+
+    drop(open);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.conversation.send_input("later".to_owned()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-    });
+    })
+    .await
+    .expect("the run refuses messages once it never takes them");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!run.is_finished(), "the held message never reached the run");
+    fx.conversation.close();
+    ConversationFixture::finish(run).await;
+}
+
+async fn wait_for_inbox(fx: &mut ConversationFixture) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while fx.events.recv().await.expect("event channel open").event["kind"] != "inbox_waiting" {
         }
     })
     .await
     .expect("agent waits on its inbox in time");
-    assert!(
-        !fx.conversation.send_input("held back".to_owned()),
-        "a run not opened to messages refuses one"
-    );
+}
 
-    open.send(()).expect("the run waits to be opened");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !fx.conversation.input_opened() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the run is opened to messages in time");
-    assert!(fx.conversation.send_input("let in".to_owned()));
-    ConversationFixture::finish(run).await;
-    assert_eq!(fx.result(), Some(Ok("let in".to_owned())));
+fn start_held(
+    fx: &ConversationFixture,
+    lua: &str,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (host, setup) = fx.run_for(prompt(lua));
+    let (open, opened) = oneshot::channel::<()>();
+    let conversation = fx.conversation.clone();
+    let run = tokio::spawn(async move {
+        conversation
+            .run_harness(async move {
+                let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
+                Ok((Harness::new(host, prompt, setup), async move {
+                    opened.await.is_ok()
+                }))
+            })
+            .await;
+    });
+    (open, run)
 }
