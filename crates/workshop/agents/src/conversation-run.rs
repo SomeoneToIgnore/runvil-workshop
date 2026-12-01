@@ -9,7 +9,7 @@ use runvil::harness::{IntoShared, RunRecorder};
 use runvil::ids::RoundId;
 use runvil::{Error, Harness, Host, Prompt, RunReport, RunSetup};
 
-use super::{Conversation, lock};
+use super::{Conversation, Input, lock};
 use crate::protocol::{Delta, DeltaKind};
 use crate::state::FailureKind;
 use crate::tee::ConversationRecorder;
@@ -33,8 +33,8 @@ impl Conversation {
     /// its located message; no run is recorded.
     ///
     /// The run's Harness control is held while the run goes on, so the
-    /// operator's messages and a stop reach the run. The
-    /// conversation ends with its run, or with the parse failure.
+    /// operator's messages and a stop reach the run. The conversation ends
+    /// with its run, or with the parse failure.
     pub async fn run(&self, host: Arc<Host>, name: &str, setup: RunSetup) {
         self.run_harness(async {
             parse(&host, name).await.map(|prompt| {
@@ -50,8 +50,10 @@ impl Conversation {
     /// Makes the Harness `harness` resolves to and runs it, or reports
     /// the message of a Harness that could not be made as a run failure.
     /// The run takes the operator's messages once the future made beside
-    /// the Harness resolves `true`. A close drops both the making and the
-    /// run, and the conversation ends with no report.
+    /// the Harness resolves `true`, and each message sent before that
+    /// waits for it; `false` drops them and refuses each later one. A
+    /// close drops both the making and the run, and the conversation ends
+    /// with no report.
     pub async fn run_harness<L: Future<Output = bool>>(
         &self,
         harness: impl Future<Output = Result<(Harness, L), String>>,
@@ -64,6 +66,8 @@ impl Conversation {
         self.end();
     }
 
+    /// Makes the Harness and runs it to its report, holding the operator's
+    /// messages until `live` resolves.
     async fn make_and_run<L: Future<Output = bool>>(
         &self,
         harness: impl Future<Output = Result<(Harness, L), String>>,
@@ -82,16 +86,16 @@ impl Conversation {
             }
         };
         let control = harness.control();
+        *lock(&self.core.input) = Input::Held(Vec::new());
         let mut run = std::pin::pin!(harness.run());
         let result = tokio::select! {
             result = &mut run => result,
             live = live => {
-                if live {
-                    *lock(&self.core.control) = Some(control);
-                }
+                lock(&self.core.input).open(live.then_some(control));
                 run.await
             }
         };
+        lock(&self.core.input).drop_held();
         self.take_report(result);
     }
 

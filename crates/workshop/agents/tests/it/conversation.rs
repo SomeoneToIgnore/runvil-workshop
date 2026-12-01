@@ -1,9 +1,10 @@
 //! A conversation over its one run: the run's report becomes the
 //! conversation's failure report, an agent that fails to parse is a
 //! run-failed report with no run recorded, a message sent before the run
-//! is handed its Harness reaches no run, a stop leaves the agent waiting
-//! on its inbox, a close drops the run without ending it, and the conversation ends with
-//! its run.
+//! is handed its Harness reaches no run, a message sent before the run
+//! takes messages waits for it, a stop leaves the agent waiting on its
+//! inbox, a close drops the run without ending it, and the conversation
+//! ends with its run.
 
 // clippy.toml's allow-expect-in-tests covers #[test] functions only, not
 // the helpers they share; failing a test by panicking with the invariant
@@ -280,42 +281,72 @@ async fn a_message_sent_before_the_run_is_handed_its_harness_returns_false_and_r
 }
 
 #[tokio::test]
-async fn a_run_takes_no_message_until_it_is_opened_to_them() {
+async fn messages_sent_before_the_run_takes_messages_wait_and_reach_it_in_order() {
     let table = Conversations::new();
     let conversation = table.open("held");
     let recorder = Arc::new(MemoryRecorder::new());
     let mut events = conversation.subscribe_events();
-    let (host, setup) = run_for(&conversation, Arc::clone(&recorder), prompt(RECEIVES));
-    let (open, opened) = oneshot::channel::<()>();
-    let run = tokio::spawn({
-        let conversation = conversation.clone();
-        async move {
-            conversation
-                .run_harness(async move {
-                    let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
-                    Ok((Harness::new(host, prompt, setup), async move {
-                        opened.await.is_ok()
-                    }))
-                })
-                .await;
-        }
-    });
-    waits_on_its_inbox(&mut events).await;
-    assert!(
-        !conversation.send_input("held back".to_owned()),
-        "a run not opened to messages refuses one"
+    let (open, run) = start_held(
+        &conversation,
+        &recorder,
+        "return (tasks.receive() .. ' ' .. tasks.receive())",
     );
+    waits_on_its_inbox(&mut events).await;
+    assert!(conversation.send_input("first".to_owned()));
+    assert!(conversation.send_input("second".to_owned()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!run.is_finished(), "a held message has not reached the run");
 
-    open.send(()).expect("the run waits to be opened");
+    open.send(()).expect("the run waits to take messages");
+    ended(run).await;
+    let run = conversation.run_id().expect("the recorder began the run");
+    assert_eq!(recorder.result(run), Some(Ok("first second".to_owned())));
+}
+
+#[tokio::test]
+async fn a_run_that_never_takes_messages_drops_the_held_ones_and_refuses_later_ones() {
+    let table = Conversations::new();
+    let conversation = table.open("held");
+    let recorder = Arc::new(MemoryRecorder::new());
+    let mut events = conversation.subscribe_events();
+    let (open, run) = start_held(&conversation, &recorder, RECEIVES);
+    waits_on_its_inbox(&mut events).await;
+    assert!(conversation.send_input("held".to_owned()));
+
+    drop(open);
     tokio::time::timeout(DEADLINE, async {
-        while !conversation.input_opened() {
+        while conversation.send_input("later".to_owned()) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("the run is opened to messages in time");
-    assert!(conversation.send_input("let in".to_owned()));
+    .expect("the run refuses messages once it never takes them");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!run.is_finished(), "the held message never reached the run");
+    conversation.close();
     ended(run).await;
-    let run = conversation.run_id().expect("the recorder began the run");
-    assert_eq!(recorder.result(run), Some(Ok("let in".to_owned())));
+}
+
+/// Runs the conversation's one run over `lua` on its own task, taking the
+/// operator's messages once the returned sender fires and never when it
+/// drops.
+fn start_held(
+    conversation: &Conversation,
+    recorder: &Arc<MemoryRecorder>,
+    lua: &str,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (host, setup) = run_for(conversation, Arc::clone(recorder), prompt(lua));
+    let (open, opened) = oneshot::channel::<()>();
+    let conversation = conversation.clone();
+    let run = tokio::spawn(async move {
+        conversation
+            .run_harness(async move {
+                let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
+                Ok((Harness::new(host, prompt, setup), async move {
+                    opened.await.is_ok()
+                }))
+            })
+            .await;
+    });
+    (open, run)
 }
