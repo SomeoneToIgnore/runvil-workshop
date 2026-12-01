@@ -64,12 +64,22 @@ function makeDelegate(agents = []) {
   return {
     agents,
     onDidChangeAgents: changed.event,
+    resumable: [],
+    resumed: [],
     onError: errors.event,
     launched: [],
     launchResult: true,
     launch(agent) {
       this.launched.push(agent);
       return this.launchResult;
+    },
+    resume(session) {
+      this.resumed.push(session);
+      return this.launchResult;
+    },
+    pushResumable(list) {
+      this.resumable = list;
+      changed.fire(this.agents);
     },
     push(list) {
       this.agents = list;
@@ -142,6 +152,33 @@ await assertNoLeaks(lifecycle, () => {
       isDeepStrictEqual(delegate.launched, ["chat", "research"]),
     );
     check("a new launch clears the stale error", errorOf(menu).hidden === true);
+    menu.dispose();
+  }
+
+  {
+    const delegate = makeDelegate(["chat"]);
+    const menu = new AgentMenu(delegate);
+    delegate.pushResumable([
+      { session: "c3d4", agent: "research", title: "What do the notes say?" },
+      { session: "a1b2", agent: "chat", title: "Hello" },
+    ]);
+    check(
+      "every unfinished conversation renders after the agents, in the pushed order, by its first message",
+      isDeepStrictEqual(buttonsOf(menu).map((button) => button.textContent), [
+        "chat",
+        "What do the notes say? (research)",
+        "Hello (chat)",
+      ]),
+    );
+    buttonsOf(menu)[1].click();
+    check(
+      "clicking an unfinished conversation resumes it rather than launching",
+      isDeepStrictEqual([delegate.resumed, delegate.launched], [["c3d4"], []]),
+    );
+    check(
+      "a sent resume disables the menu until the server answers",
+      buttonsOf(menu).every((button) => button.disabled),
+    );
     menu.dispose();
   }
 

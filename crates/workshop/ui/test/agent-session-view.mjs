@@ -145,6 +145,7 @@ registerService(TOAST_STACK, () => ({
 function makeWire() {
   const emitters = {
     agents: new Emitter(),
+    resumable: new Emitter(),
     session: new Emitter(),
     event: new Emitter(),
     delta: new Emitter(),
@@ -153,6 +154,7 @@ function makeWire() {
   };
   return {
     onAgents: emitters.agents.event,
+    onResumable: emitters.resumable.event,
     onSession: emitters.session.event,
     onEvent: emitters.event.event,
     onDelta: emitters.delta.event,

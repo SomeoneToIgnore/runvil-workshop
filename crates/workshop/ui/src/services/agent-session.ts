@@ -33,6 +33,7 @@ import type {
   AgentDeltaFrame,
   AgentEventFrame,
   AgentSessionFrame,
+  ResumableConversation,
 } from "./protocol";
 
 /**
@@ -43,6 +44,7 @@ import type {
  */
 export interface AgentSessionWire {
   readonly onAgents: Event<string[]>;
+  readonly onResumable: Event<ResumableConversation[]>;
   readonly onSession: Event<AgentSessionFrame>;
   readonly onEvent: Event<AgentEventFrame>;
   readonly onDelta: Event<AgentDeltaFrame>;
@@ -50,6 +52,7 @@ export interface AgentSessionWire {
   /** Fires when the socket drops; the socket reconnects on its own. */
   readonly onDisconnect: Event<void>;
   launch(agent: string): boolean;
+  resume(session: string): boolean;
   /** Sends the operator's message; false when the socket is down. */
   respond(text: string): boolean;
   /** Fires the turn-cancel; false when the socket is down and nothing was sent. */
@@ -213,6 +216,7 @@ function parseToolCalls(content: string): readonly ToolCallRow[] {
  */
 export class AgentSessionService extends Disposable {
   private agentList: readonly string[] = [];
+  private resumableList: readonly ResumableConversation[] = [];
   private acknowledged: AgentSessionFrame | null = null;
   private transcript: TranscriptItem[] = [];
   /**
@@ -301,6 +305,12 @@ export class AgentSessionService extends Disposable {
         this._onDidChangeAgents.fire(this.agentList);
       }),
     );
+    this._register(
+      wire.onResumable((resumable) => {
+        this.resumableList = resumable;
+        this._onDidChangeAgents.fire(this.agentList);
+      }),
+    );
     this._register(wire.onSession((frame) => this.acknowledge(frame)));
     this._register(wire.onEvent((frame) => this.foldEvent(frame)));
     this._register(wire.onDelta((frame) => this.foldDelta(frame)));
@@ -311,6 +321,10 @@ export class AgentSessionService extends Disposable {
   /** The discovered agent names, as last pushed by the server. */
   get agents(): readonly string[] {
     return this.agentList;
+  }
+
+  get resumable(): readonly ResumableConversation[] {
+    return this.resumableList;
   }
 
   /** The acknowledged session, or null before a launch is answered. */
@@ -362,6 +376,10 @@ export class AgentSessionService extends Disposable {
    */
   launch(agent: string): boolean {
     return this.wire.launch(agent);
+  }
+
+  resume(session: string): boolean {
+    return this.wire.resume(session);
   }
 
   /**
