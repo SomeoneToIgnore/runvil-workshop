@@ -648,16 +648,16 @@ export class AgentSessionService extends Disposable {
       this.transcript.push(
         kind === "reasoning"
           ? {
-              kind: "reasoning",
-              text: frame.content,
-              model: null,
-              pending: true,
-              reply: frame.reply,
-              // After Stop the chunk is a late straggler: it opens ended,
-              // with no start, so it reads as a finished thought.
-              startedAt: this.stopped ? null : this.now(),
-              endedAt: this.stopped ? this.now() : null,
-            }
+            kind: "reasoning",
+            text: frame.content,
+            model: null,
+            pending: true,
+            reply: frame.reply,
+            // After Stop the chunk is a late straggler: it opens ended,
+            // with no start, so it reads as a finished thought.
+            startedAt: this.stopped ? null : this.now(),
+            endedAt: this.stopped ? this.now() : null,
+          }
           : { kind: "reply", text: frame.content, model: null, pending: true, reply: frame.reply },
       );
     } else {

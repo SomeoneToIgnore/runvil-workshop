@@ -109,8 +109,8 @@ await assertNoLeaks(lifecycle, () => {
     check(
       "the empty state has no lead text: the list opens the menu",
       menu.element.querySelector(".ws-agent-menu__lead") === null &&
-        menu.element.firstElementChild?.classList.contains("ws-agent-menu__list") === true &&
-        !menu.element.textContent.includes("Launch an agent"),
+      menu.element.firstElementChild?.classList.contains("ws-agent-menu__list") === true &&
+      !menu.element.textContent.includes("Launch an agent"),
     );
     delegate.push(["chat", "research"]);
     check(
