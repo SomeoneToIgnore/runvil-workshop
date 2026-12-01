@@ -116,11 +116,11 @@ fn wire(frame: &impl Serialize) -> serde_json::Value {
 #[test]
 fn an_agents_frame_serializes_the_discovered_names() {
     assert_eq!(
-        wire(&AgentsFrame::new(vec![
-            "chat".to_owned(),
-            "research".to_owned()
-        ])),
-        serde_json::json!({"type": "agents", "agents": ["chat", "research"]}),
+        wire(&AgentsFrame::new(
+            vec!["chat".to_owned(), "research".to_owned()],
+            Vec::new()
+        )),
+        serde_json::json!({"type": "agents", "agents": ["chat", "research"], "resumable": []}),
         "the wire shape matches the workshop protocol's frame taxonomy"
     );
 }
@@ -367,6 +367,12 @@ fn each_request_frame_parses_into_its_variant() {
             },
         ),
         (
+            serde_json::json!({"type": "resume", "session": "c3d4"}),
+            SessionRequest::Resume {
+                session: "c3d4".to_owned(),
+            },
+        ),
+        (
             serde_json::json!({"type": "cancel"}),
             SessionRequest::Cancel,
         ),
@@ -382,8 +388,8 @@ fn each_request_frame_parses_into_its_variant() {
 
 #[test]
 fn malformed_request_frames_are_refused_with_the_socket_messages() {
-    let unknown = "unknown frame type; expected \"launch\", \"attach\", \"input_response\", \
-                   or \"cancel\"";
+    let unknown = "unknown frame type; expected \"launch\", \"attach\", \"resume\", \
+                   \"input_response\", or \"cancel\"";
     let cases = [
         (
             serde_json::json!({"type": "launch"}),
@@ -400,6 +406,10 @@ fn malformed_request_frames_are_refused_with_the_socket_messages() {
         (
             serde_json::json!({"type": "attach", "session": null}),
             "attach frame without a session id",
+        ),
+        (
+            serde_json::json!({"type": "resume"}),
+            "resume frame without a session id",
         ),
         (serde_json::json!({"type": "mystery"}), unknown),
         (serde_json::json!({"agent": "chat"}), unknown),
@@ -438,6 +448,7 @@ fn the_shared_fixture_pins_exactly_the_agreed_case_list() {
             "cancel",
             "input_response",
             "launch",
+            "resume",
         ],
         "both suites pin exactly the same case list, so a case added on \
          one side fails the other"
@@ -449,7 +460,14 @@ fn server_to_client_agent_frames_match_the_shared_fixture() {
     // Each typed frame serializes to its fixture entry, compared as
     // values so key order in the file is free.
     let fixture = agent_fixture();
-    let agents = AgentsFrame::new(vec!["chat".to_owned(), "research".to_owned()]);
+    let agents = AgentsFrame::new(
+        vec!["chat".to_owned(), "research".to_owned()],
+        vec![ResumableConversation::new(
+            "c3d4".to_owned(),
+            "research".to_owned(),
+            "What do the notes say?".to_owned(),
+        )],
+    );
     assert_eq!(wire(&agents), fixture["agents"]);
     let session = AgentSessionFrame::new("a1b2".to_owned(), "chat".to_owned());
     assert_eq!(wire(&session), fixture["agent_session"]);
@@ -492,6 +510,12 @@ fn client_to_server_agent_frames_match_the_shared_fixture() {
         SessionRequest::parse(&fixture["attach"]),
         Ok(SessionRequest::Attach {
             session: "a1b2".to_owned()
+        })
+    );
+    assert_eq!(
+        SessionRequest::parse(&fixture["resume"]),
+        Ok(SessionRequest::Resume {
+            session: "c3d4".to_owned()
         })
     );
     assert_eq!(

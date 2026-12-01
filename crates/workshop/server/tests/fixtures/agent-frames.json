@@ -1,5 +1,9 @@
 {
-  "agents": { "type": "agents", "agents": ["chat", "research"] },
+  "agents": {
+    "type": "agents",
+    "agents": ["chat", "research"],
+    "resumable": [{ "session": "c3d4", "agent": "research", "title": "What do the notes say?" }]
+  },
   "agent_session": { "type": "agent_session", "session": "a1b2", "agent": "chat" },
   "agent_event_minimal": {
     "type": "agent_event",
@@ -81,5 +85,6 @@
   "input_response": { "type": "input_response", "text": "two words" },
   "launch": { "type": "launch", "agent": "chat" },
   "attach": { "type": "attach", "session": "a1b2" },
+  "resume": { "type": "resume", "session": "c3d4" },
   "cancel": { "type": "cancel" }
 }

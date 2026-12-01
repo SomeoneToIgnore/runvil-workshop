@@ -77,10 +77,11 @@ async fn run_socket(mut socket: WebSocket, state: SessionsState) {
     // snapshot, so a directory edited between connects is picked up by
     // the next window with no push machinery. An unregistered sessions
     // handle degrades the discovery to the empty list.
-    let discovered = state
-        .agents()
-        .map_or_else(Vec::new, |agents| agents.discover());
-    if !send_frame(&mut socket, &AgentsFrame::new(discovered)).await {
+    let (discovered, resumable) = match state.agents() {
+        Some(agents) => (agents.discover(), agents.resumable().await),
+        None => (Vec::new(), Vec::new()),
+    };
+    if !send_frame(&mut socket, &AgentsFrame::new(discovered, resumable)).await {
         return;
     }
     let mut attached: Option<Attached> = None;
@@ -279,12 +280,15 @@ async fn handle_frame(
         }
         Ok(SessionRequest::Launch { agent }) => Ok(OpenRequest::Launch { agent }),
         Ok(SessionRequest::Attach { session }) => Ok(OpenRequest::Attach { session }),
+        Ok(SessionRequest::Resume { session }) => Ok(OpenRequest::Resume { session }),
         Err(refusal @ RequestRefusal::UnknownType) => {
             send_error(socket, None, refusal.to_string()).await;
             return true;
         }
         Err(
-            refusal @ (RequestRefusal::LaunchWithoutAgent | RequestRefusal::AttachWithoutSession),
+            refusal @ (RequestRefusal::LaunchWithoutAgent
+            | RequestRefusal::AttachWithoutSession
+            | RequestRefusal::ResumeWithoutSession),
         ) => Err(refusal),
     };
     handle_open(state, open, attached, subscriptions, socket).await
@@ -293,9 +297,16 @@ async fn handle_frame(
 /// A [`SessionRequest`] that opens a conversation.
 enum OpenRequest {
     /// Start a conversation running `agent`.
-    Launch { agent: String },
+    Launch {
+        agent: String,
+    },
     /// Reattach to the running conversation `session`.
-    Attach { session: String },
+    Attach {
+        session: String,
+    },
+    Resume {
+        session: String,
+    },
 }
 
 /// Handles an `input_response` frame: sends the operator's message to the
@@ -385,6 +396,13 @@ async fn handle_open(
             let receivers = Receivers::subscribe(&conversation);
             (conversation, receivers)
         }
+        Ok(OpenRequest::Resume { session: id }) => match agents.reopen(&id).await {
+            Ok(reopened) => reopened,
+            Err(refusal) => {
+                send_error(socket, None, refusal.to_string()).await;
+                return true;
+            }
+        },
         Err(refusal) => {
             send_error(socket, None, refusal.to_string()).await;
             return true;

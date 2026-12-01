@@ -77,6 +77,7 @@ const CASES = [
   "cancel",
   "input_response",
   "launch",
+  "resume",
 ];
 check(
   "the fixture holds exactly the cases both suites pin",
@@ -156,10 +157,12 @@ await assertNoLeaks(lifecycle, async () => {
 
   const socket = new AgentSocket("ws://fake/agents/ws");
   const agents = [];
+  const resumable = [];
   const sessions = [];
   const events = [];
   const deltas = [];
   socket.onAgents((list) => agents.push(list));
+  socket.onResumable((list) => resumable.push(list));
   socket.onSession((frame) => sessions.push(frame));
   socket.onEvent((frame) => events.push(frame));
   socket.onDelta((frame) => deltas.push(frame));
@@ -181,6 +184,10 @@ await assertNoLeaks(lifecycle, async () => {
   check(
     "the agents fixture frame delivers its list verbatim",
     isDeepStrictEqual(agents, [fixture.agents.agents]),
+  );
+  check(
+    "the agents fixture frame delivers its resumable conversations verbatim",
+    isDeepStrictEqual(resumable, [fixture.agents.resumable]),
   );
   check(
     "the agent_session fixture frame delivers verbatim",
@@ -224,7 +231,7 @@ await assertNoLeaks(lifecycle, async () => {
   // Every required field of every inbound frame, plus the nested required
   // fields of an event: a copy without it fails its guard and is dropped,
   // with one warning naming its type.
-  const handled = [agents, sessions, events, deltas, errors];
+  const handled = [agents, resumable, sessions, events, deltas, errors];
   const handledCounts = () => handled.map((calls) => calls.length);
   const before = handledCounts();
   const removals = [];
@@ -281,6 +288,16 @@ await assertNoLeaks(lifecycle, async () => {
     isDeepStrictEqual(fakeSockets[1].sent, [fixture.attach]),
   );
   attacher.dispose();
+
+  const resumer = new AgentSocket("ws://fake/agents/ws");
+  resumer.connect();
+  fakeSockets[2].open();
+  resumer.resume(fixture.resume.session);
+  check(
+    "a resume send matches its fixture entry",
+    isDeepStrictEqual(fakeSockets[2].sent, [fixture.resume]),
+  );
+  resumer.dispose();
 });
 
 if (failures.length > 0) {

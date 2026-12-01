@@ -204,6 +204,13 @@ export interface AgentEvent {
 export interface AgentsFrame {
   type: "agents";
   agents: string[];
+  resumable: ResumableConversation[];
+}
+
+export interface ResumableConversation {
+  session: string;
+  agent: string;
+  title: string;
 }
 
 /**
@@ -260,6 +267,11 @@ export interface LaunchFrame {
 /** The client frame reattaching to a running session after a disconnect. */
 export interface AttachFrame {
   type: "attach";
+  session: string;
+}
+
+export interface ResumeFrame {
+  type: "resume";
   session: string;
 }
 
@@ -406,9 +418,18 @@ export const WORKSHOP_FRAME_GUARDS = {
   }),
 };
 
+const isResumableConversation = shape<ResumableConversation>({
+  session: isString,
+  agent: isString,
+  title: isString,
+});
+
 /** Guards for the frames /agents/ws delivers, keyed by `type`. */
 export const AGENT_FRAME_GUARDS = {
-  agents: frame<AgentsFrame>("agents", { agents: arrayOf(isString) }),
+  agents: frame<AgentsFrame>("agents", {
+    agents: arrayOf(isString),
+    resumable: arrayOf(isResumableConversation),
+  }),
   agent_session: frame<AgentSessionFrame>("agent_session", { session: isString, agent: isString }),
   agent_event: frame<AgentEventFrame>("agent_event", {
     index: isNumber,

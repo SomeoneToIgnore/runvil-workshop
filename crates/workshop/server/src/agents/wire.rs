@@ -2,9 +2,11 @@
 //! beside the socket that is their only producer.
 //!
 //! On connect the server pushes [`AgentsFrame`], the discovered agent
-//! list. The client opens a session with `{"type":"launch","agent":"..."}`
-//! or reattaches with `{"type":"attach","session":"..."}`; either is
-//! answered with [`AgentSessionFrame`] naming the session id. A running
+//! list and the conversations a journal holds unfinished. The client opens
+//! a session with `{"type":"launch","agent":"..."}`, reattaches with
+//! `{"type":"attach","session":"..."}`, or resumes a listed conversation
+//! with `{"type":"resume","session":"..."}`; each is answered with
+//! [`AgentSessionFrame`] naming the session id. A running
 //! session streams [`AgentEventFrame`]s - the durable event log, each
 //! frame holding its log index, replayed from the top on attach - and
 //! [`AgentDeltaFrame`]s, the ephemeral live chunks, each stamped with the
@@ -20,7 +22,7 @@
 //! Frames already in flight from the canceled round may still arrive
 //! after the cancel: a defined grace window, never a protocol violation.
 //! The canceled round never settles, so the SPA drops its pending chunks
-//! once a later round settles. The three client requests parse as
+//! once a later round settles. The four client requests parse as
 //! [`SessionRequest`]; the operator's message, `input_response`, stays in
 //! `workshop-protocol`.
 //!
@@ -46,7 +48,8 @@ use runvil::ids::{ChainId, TaskId};
 use runvil::metrics::{CallMetrics, ToolCallEvent};
 use serde::{Deserialize, Serialize};
 
-/// A session request the client sends: `launch`, `attach`, or `cancel`.
+/// A session request the client sends: `launch`, `attach`, `resume`, or
+/// `cancel`.
 /// Fields beyond the ones a variant names are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -60,6 +63,9 @@ pub(super) enum SessionRequest {
     /// session.
     Attach {
         /// The id an earlier [`AgentSessionFrame`] named.
+        session: String,
+    },
+    Resume {
         session: String,
     },
     /// `{"type":"cancel"}` fires the attached session's turn-cancel.
@@ -77,11 +83,13 @@ pub(super) enum RequestRefusal {
     /// An `attach` frame whose `session` is absent or not a string.
     #[error("attach frame without a session id")]
     AttachWithoutSession,
+    #[error("resume frame without a session id")]
+    ResumeWithoutSession,
     /// A frame whose `type` names no request. The socket routes
     /// `input_response` before parsing, so the text lists it too.
     #[error(
-        "unknown frame type; expected \"launch\", \"attach\", \"input_response\", \
-         or \"cancel\""
+        "unknown frame type; expected \"launch\", \"attach\", \"resume\", \
+         \"input_response\", or \"cancel\""
     )]
     UnknownType,
 }
@@ -96,6 +104,7 @@ impl SessionRequest {
         let refusal = match frame.get("type").and_then(serde_json::Value::as_str) {
             Some("launch") => RequestRefusal::LaunchWithoutAgent,
             Some("attach") => RequestRefusal::AttachWithoutSession,
+            Some("resume") => RequestRefusal::ResumeWithoutSession,
             Some("cancel") => RequestRefusal::UnknownType,
             _ => return Err(RequestRefusal::UnknownType),
         };
@@ -104,7 +113,9 @@ impl SessionRequest {
 }
 
 /// The agent list pushed when an `/agents/ws` socket connects:
-/// `{"type":"agents","agents":["chat","research"]}`.
+/// `{"type":"agents","agents":["chat","research"],"resumable":[...]}`, each
+/// resumable conversation with its `session`, `agent`, and `title`, the
+/// operator's first message, newest first.
 ///
 /// Delivery: ephemeral - every push is the complete discovered list,
 /// resent on every connect; there is no incremental form to lose.
@@ -114,15 +125,35 @@ pub(super) struct AgentsFrame {
     kind: &'static str,
     /// The launchable agent names, in discovery order.
     agents: Vec<String>,
+    resumable: Vec<ResumableConversation>,
 }
 
 impl AgentsFrame {
     /// Builds the list frame over the discovered agent names.
     #[must_use]
-    pub(super) fn new(agents: Vec<String>) -> Self {
+    pub(super) fn new(agents: Vec<String>, resumable: Vec<ResumableConversation>) -> Self {
         Self {
             kind: "agents",
             agents,
+            resumable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct ResumableConversation {
+    session: String,
+    agent: String,
+    title: String,
+}
+
+impl ResumableConversation {
+    #[must_use]
+    pub(super) fn new(session: String, agent: String, title: String) -> Self {
+        Self {
+            session,
+            agent,
+            title,
         }
     }
 }

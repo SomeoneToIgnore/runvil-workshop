@@ -395,7 +395,7 @@ pub(crate) async fn connect_agents(base: &str, agents: &[&str]) -> JsonSocket {
     let mut socket = JsonSocket::connect(&format!("{base}/agents/ws")).await;
     assert_eq!(
         socket.recv_json().await,
-        json!({ "type": "agents", "agents": agents }),
+        json!({ "type": "agents", "agents": agents, "resumable": [] }),
         "the connect-time push lists the offered agents"
     );
     socket

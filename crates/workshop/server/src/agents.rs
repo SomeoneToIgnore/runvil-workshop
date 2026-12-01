@@ -61,10 +61,13 @@ mod state;
 mod status;
 mod wire;
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use harness_gateway_client::{
     GatewayEndpoint, SecretString, TokioTimer, provide_gateway_resources,
@@ -72,6 +75,7 @@ use harness_gateway_client::{
 use run_journal::{Journal, JournalError, Launch, Session};
 use runvil::effect::Round;
 use runvil::harness::{HostResources, PluginReport, RunId, insert_plugin_dir};
+use runvil::ids::{ChainId, TaskId};
 use runvil::packs::PackId;
 use runvil::plugin::{PackFactory, PackInfo, PackRegistry};
 use runvil::{Error, ErrorCode, ErrorFact, Harness, PromptFinder, RunSetup};
@@ -89,10 +93,21 @@ use broker::WorkshopBroker;
 use gateway::{UsableGateway, usable_gateway};
 use socket::Receivers;
 pub(crate) use state::{SessionsState, register};
+use wire::ResumableConversation;
 
 const HARNESS_STATE_DIR: &str = "harness";
 
 const CONVERSATIONS_DIR: &str = "conversations";
+
+const JOURNAL_RETENTION: Duration = Duration::from_hours(30 * 24);
+
+const TITLE_CHARS: usize = 120;
+
+type Listed = HashMap<ConversationId, (SystemTime, Option<ResumableConversation>)>;
+
+fn lock(listed: &Mutex<Listed>) -> MutexGuard<'_, Listed> {
+    listed.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `registry` holds the Gateway that each tool call of a library Plugin
 /// is lent ([`resources`]). `mcp` is the `[agents] mcp` setting: the mcp
@@ -377,6 +392,7 @@ struct Inner {
     /// The inference broker every run's setup holds.
     broker: WorkshopBroker,
     packs: PluginPacks,
+    listed: Mutex<Listed>,
     /// The running conversations.
     conversations: Conversations,
 }
@@ -419,6 +435,7 @@ impl AgentSessions {
                 broker: WorkshopBroker::new(registry.clone()),
                 packs,
                 conversations: Conversations::new(),
+                listed: Mutex::default(),
                 registry,
                 backoff,
             }),
@@ -475,23 +492,14 @@ impl AgentSessions {
         Ok((conversation, receivers))
     }
 
-    /// Resumes the conversation with this id from the unfinished run of
-    /// its journal, and leaves a conversation that runs as it is. Each
-    /// replayed record reaches the conversation as a live one does, so a
-    /// socket that attaches sees the transcript from the top.
-    ///
-    /// # Errors
-    /// Returns [`ResumeRefusal::GatewayUnusable`] as a launch does,
-    /// [`ResumeRefusal::Unknown`] when no journal holds an unfinished run
-    /// under this id, and [`ResumeRefusal::Journal`] when the journal
-    /// cannot be read or refuses the resume.
-    pub async fn resume(&self, id: &str) -> Result<(), ResumeRefusal> {
+    async fn reopen(&self, id: &str) -> Result<(Conversation, Receivers), ResumeRefusal> {
         if usable_gateway(&self.inner.registry).is_none() {
             return Err(ResumeRefusal::GatewayUnusable);
         }
         let id = ConversationId::parse(id).ok_or(ResumeRefusal::Unknown)?;
-        if self.inner.conversations.get(&id).is_some() {
-            return Ok(());
+        if let Some(conversation) = self.inner.conversations.get(&id) {
+            let receivers = Receivers::subscribe(&conversation);
+            return Ok((conversation, receivers));
         }
         let path = self.journal_path(&id);
         let probe = path.clone();
@@ -505,16 +513,98 @@ impl AgentSessions {
         let journal = Journal::open(&path).await?;
         let (run, launch) = journal.unfinished().await?.ok_or(ResumeRefusal::Unknown)?;
         let session = journal.resume(run).await?;
-        let Some(conversation) = self.inner.conversations.reopen(id, launch.prompt) else {
-            return Ok(());
+        let Some(conversation) = self.inner.conversations.reopen(id.clone(), launch.prompt) else {
+            let conversation = self
+                .inner
+                .conversations
+                .get(&id)
+                .ok_or(ResumeRefusal::Unknown)?;
+            let receivers = Receivers::subscribe(&conversation);
+            return Ok((conversation, receivers));
         };
+        let receivers = Receivers::subscribe(&conversation);
         status::spawn_reporter(
             &conversation,
             self.inner.registry.push(),
             self.inner.backoff.clone(),
         );
-        tokio::spawn(self.clone().drive(conversation, Some(session)));
-        Ok(())
+        tokio::spawn(self.clone().drive(conversation.clone(), Some(session)));
+        Ok((conversation, receivers))
+    }
+
+    async fn resumable(&self) -> Vec<ResumableConversation> {
+        let directory = self.inner.journals.clone();
+        let found = tokio::task::spawn_blocking(move || journal_files(&directory))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|files| self.inner.conversations.get(&files.id).is_none());
+        let (expired, kept) = found.partition::<Vec<_>, _>(|files| {
+            SystemTime::now()
+                .duration_since(files.touched)
+                .is_ok_and(|age| age > JOURNAL_RETENTION)
+        });
+        if !expired.is_empty() {
+            {
+                let mut listed = lock(&self.inner.listed);
+                for files in &expired {
+                    listed.remove(&files.id);
+                }
+            }
+            let _ = tokio::task::spawn_blocking(move || remove_journals(&expired)).await;
+        }
+        let mut resumable = Vec::new();
+        for files in kept {
+            let cached = lock(&self.inner.listed)
+                .get(&files.id)
+                .filter(|(touched, _)| *touched == files.touched)
+                .map(|(_, entry)| entry.clone());
+            let entry = if let Some(entry) = cached {
+                entry
+            } else {
+                let entry = self.read_resumable(&files.id).await;
+                lock(&self.inner.listed).insert(files.id, (files.touched, entry.clone()));
+                entry
+            };
+            resumable.extend(entry);
+        }
+        resumable
+    }
+
+    async fn read_resumable(&self, id: &ConversationId) -> Option<ResumableConversation> {
+        match self.resumable_in(id).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(
+                    conversation = %id,
+                    %error,
+                    "a conversation's journal could not be read, so it is not listed"
+                );
+                None
+            }
+        }
+    }
+
+    async fn resumable_in(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Option<ResumableConversation>, JournalError> {
+        let journal = Journal::open(&self.journal_path(id)).await?;
+        let Some((run, launch)) = journal.unfinished().await? else {
+            return Ok(None);
+        };
+        let main = TaskId::from(ChainId::root()).to_string();
+        let first = journal.first_event(run, &main, "inbox_message").await?;
+        Ok(first
+            .as_ref()
+            .and_then(|event| event["text"].as_str())
+            .map(|text| {
+                ResumableConversation::new(
+                    id.to_string(),
+                    launch.prompt,
+                    text.chars().take(TITLE_CHARS).collect(),
+                )
+            }))
     }
 
     /// Runs `conversation`'s one run of its agent. The setup's selected
@@ -640,20 +730,59 @@ enum LaunchRefusal {
     Refused(#[from] LaunchError),
 }
 
-/// A refused resume of a conversation.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ResumeRefusal {
-    /// No gateway is registered, or the registered gateway's URL or key
-    /// cannot build, so no agent could complete a model round.
+#[derive(Debug, thiserror::Error)]
+enum ResumeRefusal {
     #[error("agent sessions need a usable gateway binding; check the gateway base URL and key")]
     GatewayUnusable,
-    /// No journal holds an unfinished run of a conversation with this id.
     #[error("no unfinished conversation has this id")]
     Unknown,
-    /// The conversation's journal could not be read, or it refused the
-    /// resume.
     #[error("the conversation's journal could not be resumed: {0}")]
     Journal(String),
+}
+
+struct JournalFiles {
+    id: ConversationId,
+    touched: SystemTime,
+    paths: Vec<PathBuf>,
+}
+
+fn journal_files(directory: &Path) -> Vec<JournalFiles> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut found = HashMap::<ConversationId, JournalFiles>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.split_once(".db"))
+            .filter(|(_, rest)| rest.is_empty() || rest.starts_with('-'))
+            .and_then(|(id, _)| ConversationId::parse(id))
+        else {
+            continue;
+        };
+        let Ok(touched) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        let files = found.entry(id.clone()).or_insert_with(|| JournalFiles {
+            id,
+            touched,
+            paths: Vec::new(),
+        });
+        files.touched = files.touched.max(touched);
+        files.paths.push(entry.path());
+    }
+    let mut found = found.into_values().collect::<Vec<_>>();
+    found.sort_by_key(|files| Reverse(files.touched));
+    found
+}
+
+fn remove_journals(expired: &[JournalFiles]) {
+    for path in expired.iter().flat_map(|files| &files.paths) {
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::warn!(path = %path.display(), %error, "an expired journal file could not be removed");
+        }
+    }
 }
 
 impl From<JournalError> for ResumeRefusal {
