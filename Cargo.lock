@@ -8105,18 +8105,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "workshop-run-log"
-version = "0.0.0"
-dependencies = [
- "runvil",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
- "turso",
-]
-
-[[package]]
 name = "workshop-server"
 version = "0.3.1"
 dependencies = [
