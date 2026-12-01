@@ -58,7 +58,7 @@ export interface AgentSessionWire {
   respond(text: string): boolean;
   /** Fires the turn-cancel; false when the socket is down and nothing was sent. */
   cancelTurn(): boolean;
-  /** Ends the attached conversation on the server; false when the socket is down. */
+  /** Releases the socket's hold on its conversation; false when the socket is down. */
   closeSession(): boolean;
 }
 
@@ -455,9 +455,10 @@ export class AgentSessionService extends Disposable {
   }
 
   /**
-   * Ends the acknowledged conversation on the server, as closing its tab
-   * does: its run stops in the server's process and stays resumable from
-   * its journal. Sends nothing before a session is acknowledged.
+   * Releases this tab's hold on the acknowledged conversation, as closing
+   * the tab does: the run stops in the server's process once no other tab
+   * or client holds it, and stays resumable from its journal. Sends
+   * nothing before a session is acknowledged.
    */
   closeSession(): void {
     if (this.acknowledged !== null) {

@@ -136,6 +136,41 @@ async fn a_close_frame_ends_a_waiting_session_and_leaves_it_listed() {
 }
 
 #[tokio::test]
+async fn a_close_from_one_of_two_sockets_leaves_the_conversation_running_for_the_other() {
+    let (base, _dir, state) = spawn_agent_server().await;
+    let mut first = connect(&base).await;
+    let session = launch_echo(&mut first).await;
+    next_wait(&mut first).await;
+    let mut second = connect(&base).await;
+    second
+        .send_json(&json!({ "type": "attach", "session": session }))
+        .await;
+    assert_eq!(second.recv_json().await["type"], "agent_session");
+    next_wait(&mut second).await;
+
+    first.send_json(&json!({ "type": "close" })).await;
+    first.close().await;
+    answer(&mut second, "still here").await;
+    let turn = collect_turn(&mut second).await;
+    assert_eq!(
+        delta_text(&turn),
+        "echo:still here",
+        "the other socket's conversation goes on after the first one closes it"
+    );
+    assert!(state.agents().run_id(&session).is_some());
+
+    second.send_json(&json!({ "type": "close" })).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.agents().run_id(&session).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the close from the last socket ends the conversation");
+    second.close().await;
+}
+
+#[tokio::test]
 async fn a_program_that_returns_frames_run_ended_and_a_later_message_is_refused() {
     let (base, _dir, _state) = spawn_agent_server().await;
     let mut socket = connect(&base).await;

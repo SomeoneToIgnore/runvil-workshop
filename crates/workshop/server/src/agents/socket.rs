@@ -24,8 +24,9 @@
 //! `{"type":"cancel"}` stops the round in
 //! flight - a stop reason, never an error: a message already sent stays
 //! queued for the agent, and the frames that follow are the same run's
-//! own. `{"type":"close"}` ends the attached conversation in this
-//! process, and its run stays open in its journal.
+//! own. `{"type":"close"}` releases this socket.s hold on the attached
+//! conversation, which ends in this process once no other socket holds
+//! it, and its run stays open in its journal.
 //!
 //! One task owns the socket: a single `select!` loop reads and writes
 //! the same handle, per the server's socket rule; the conversation table
@@ -42,9 +43,9 @@ use workshop_agents::{Conversation, Delta, SessionEvent, SessionFailure, Session
 use workshop_protocol::{Activity, ErrorFrame, InputResponse};
 use workshop_support::recv_or_pending;
 
-use super::LaunchRefusal;
 use super::socket_frames::{delta_frame, drain_events, frame_entry};
 use super::state::SessionsState;
+use super::{Attachment, LaunchRefusal};
 use crate::agents::wire::{AgentSessionFrame, AgentsFrame, RequestRefusal, SessionRequest};
 use crate::websocket::{cross_site_refusal, send_error, send_frame};
 
@@ -74,6 +75,9 @@ pub(super) struct Attached {
     /// transcript entries with a wire shape sent so far, so the durable
     /// frames number the transcript the client renders, gap-free.
     pub(super) framed: u64,
+    /// This socket's hold on the conversation, let go of when the socket
+    /// goes away and released by a `close`.
+    pub(super) hold: Attachment,
 }
 
 /// Runs one agent-session socket until it closes or fails.
@@ -284,11 +288,14 @@ async fn handle_frame(
             return true;
         }
         Ok(SessionRequest::Close) => {
-            match (attached.as_ref(), state.agents()) {
-                (Some(attached), Some(agents)) => {
-                    let _ = agents.close(attached.conversation.id().as_str());
-                }
-                _ => send_error(socket, None, "close before a session is attached").await,
+            if let Some(closed) = attached.take() {
+                let (events_rx, deltas_rx, errors_rx) = subscriptions;
+                *events_rx = None;
+                *deltas_rx = None;
+                *errors_rx = None;
+                let _ = closed.hold.release();
+            } else {
+                send_error(socket, None, "close before a session is attached").await;
             }
             return true;
         }
@@ -418,7 +425,16 @@ async fn handle_open(
             return true;
         }
     };
-    attach(conversation, receivers, attached, subscriptions, socket).await
+    let hold = agents.attach(conversation.id());
+    attach(
+        conversation,
+        receivers,
+        hold,
+        attached,
+        subscriptions,
+        socket,
+    )
+    .await
 }
 
 /// The text of the error frame reporting a refused launch: the refusal
@@ -445,6 +461,7 @@ fn refusal_text(refusal: &LaunchRefusal) -> String {
 async fn attach(
     conversation: Conversation,
     receivers: Receivers,
+    hold: Attachment,
     attached: &mut Option<Attached>,
     (events_rx, deltas_rx, errors_rx): Subscriptions<'_>,
     socket: &mut WebSocket,
@@ -465,6 +482,7 @@ async fn attach(
         conversation,
         cursor: 0,
         framed: 0,
+        hold,
     };
     if !send_frame(socket, &acknowledgment).await || !drain_events(&mut state, socket).await {
         return false;
