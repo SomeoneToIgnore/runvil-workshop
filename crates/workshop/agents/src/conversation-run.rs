@@ -37,18 +37,25 @@ impl Conversation {
     /// conversation ends with its run, or with the parse failure.
     pub async fn run(&self, host: Arc<Host>, name: &str, setup: RunSetup) {
         self.run_harness(async {
-            parse(&host, name)
-                .await
-                .map(|prompt| Harness::new(Arc::clone(&host), prompt, setup))
+            parse(&host, name).await.map(|prompt| {
+                (
+                    Harness::new(Arc::clone(&host), prompt, setup),
+                    std::future::ready(true),
+                )
+            })
         })
         .await;
     }
 
     /// Makes the Harness `harness` resolves to and runs it, or reports
     /// the message of a Harness that could not be made as a run failure.
-    /// A close drops both the making and the run, and the conversation
-    /// ends with no report.
-    pub async fn run_harness(&self, harness: impl Future<Output = Result<Harness, String>>) {
+    /// The run takes the operator's messages once the future made beside
+    /// the Harness resolves `true`. A close drops both the making and the
+    /// run, and the conversation ends with no report.
+    pub async fn run_harness<L: Future<Output = bool>>(
+        &self,
+        harness: impl Future<Output = Result<(Harness, L), String>>,
+    ) {
         tokio::select! {
             biased;
             () = self.closing() => {}
@@ -57,9 +64,12 @@ impl Conversation {
         self.end();
     }
 
-    async fn make_and_run(&self, harness: impl Future<Output = Result<Harness, String>>) {
-        let harness = match harness.await {
-            Ok(harness) => harness,
+    async fn make_and_run<L: Future<Output = bool>>(
+        &self,
+        harness: impl Future<Output = Result<(Harness, L), String>>,
+    ) {
+        let (harness, live) = match harness.await {
+            Ok(made) => made,
             Err(message) => {
                 tracing::warn!(
                     conversation = %self.core.id,
@@ -71,8 +81,17 @@ impl Conversation {
                 return;
             }
         };
-        *lock(&self.core.control) = Some(harness.control());
-        let result = harness.run().await;
+        let control = harness.control();
+        let mut run = std::pin::pin!(harness.run());
+        let result = tokio::select! {
+            result = &mut run => result,
+            live = live => {
+                if live {
+                    *lock(&self.core.control) = Some(control);
+                }
+                run.await
+            }
+        };
         self.take_report(result);
     }
 

@@ -16,8 +16,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use runvil::Harness;
 use runvil::harness::{MemoryRecorder, RunId};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use workshop_agents::{
     Conversation, Conversations, FailureKind, SessionEvent, SessionFailure, SessionState,
 };
@@ -276,4 +277,45 @@ async fn a_message_sent_before_the_run_is_handed_its_harness_returns_false_and_r
             .any(|record| record.payload.to_string().contains("too early")),
         "the refused message reached no record"
     );
+}
+
+#[tokio::test]
+async fn a_run_takes_no_message_until_it_is_opened_to_them() {
+    let table = Conversations::new();
+    let conversation = table.open("held");
+    let recorder = Arc::new(MemoryRecorder::new());
+    let mut events = conversation.subscribe_events();
+    let (host, setup) = run_for(&conversation, Arc::clone(&recorder), prompt(RECEIVES));
+    let (open, opened) = oneshot::channel::<()>();
+    let run = tokio::spawn({
+        let conversation = conversation.clone();
+        async move {
+            conversation
+                .run_harness(async move {
+                    let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
+                    Ok((Harness::new(host, prompt, setup), async move {
+                        opened.await.is_ok()
+                    }))
+                })
+                .await;
+        }
+    });
+    waits_on_its_inbox(&mut events).await;
+    assert!(
+        !conversation.send_input("held back".to_owned()),
+        "a run not opened to messages refuses one"
+    );
+
+    open.send(()).expect("the run waits to be opened");
+    tokio::time::timeout(DEADLINE, async {
+        while !conversation.input_opened() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the run is opened to messages in time");
+    assert!(conversation.send_input("let in".to_owned()));
+    ended(run).await;
+    let run = conversation.run_id().expect("the recorder began the run");
+    assert_eq!(recorder.result(run), Some(Ok("let in".to_owned())));
 }

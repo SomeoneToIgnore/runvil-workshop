@@ -333,11 +333,11 @@ async fn answer_input(
 }
 
 /// The text of the error frame answering a message the run refused: the
-/// run either has no Harness yet or has ended. A run that has started
-/// takes every message until it ends, so a refusal after its start means
-/// it ended, even before the conversation is `Closed`.
+/// run either is not opened to messages yet or has ended. A run opened to
+/// messages takes every message until it ends, so a refusal after that
+/// means it ended, even before the conversation is `Closed`.
 fn refused_input_text(conversation: &Conversation) -> &'static str {
-    if conversation.state() == SessionState::Closed || conversation.run_id().is_some() {
+    if conversation.state() == SessionState::Closed || conversation.input_opened() {
         "The agent's run has ended, so your message was not sent."
     } else {
         "The agent is not taking messages yet, so your message was not sent."

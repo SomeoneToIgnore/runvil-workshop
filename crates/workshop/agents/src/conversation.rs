@@ -75,8 +75,8 @@ struct Core {
     state: watch::Sender<SessionState>,
     /// The run the recorder began for this conversation.
     run: Mutex<Option<RunId>>,
-    /// The control over the run, once the run is handed its Harness: what
-    /// the operator's messages, a stop, and a close go through.
+    /// The control over the run, once the run takes the operator's
+    /// messages: what those messages and a stop go through.
     control: Mutex<Option<RunControl>>,
     /// The table the conversation leaves when it ends.
     table: Weak<Table>,
@@ -190,6 +190,12 @@ impl Conversation {
         lock(&self.core.control)
             .as_ref()
             .is_some_and(|control| control.send(text))
+    }
+
+    /// Whether the run has been opened to the operator's messages.
+    #[must_use]
+    pub fn input_opened(&self) -> bool {
+        lock(&self.core.control).is_some()
     }
 
     /// Stops the round in flight: the run drops every effect in flight
