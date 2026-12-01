@@ -6,23 +6,21 @@
 //! the two share only [`crate::websocket`].
 //!
 //! The server loads its Plugins once at startup, in the order they
-//! install, and each run is built its own Host over them, with a
-//! finder that reads each agent from the agents folder through
-//! `load_agent`. The linked
-//! mcp Plugin is first, over the servers of the configured `mcp.json`.
-//! The library Plugins in the configured Plugin directory follow, the
-//! std Plugin with the file-tool Pack, the bashkit Plugin with the shell
-//! Pack, and the web Plugin with the web Pack among them. Every Host has
-//! the built-ins subagents and user beside their Packs. Every tool call
-//! of a
-//! library Plugin is lent the server's [`resources`]: the Gateway the
-//! registry holds as the call starts, which is where the web Pack sends a
-//! search. Each launch opens a conversation in `workshop-agents` and builds
-//! that conversation's one run its own [`RunSetup`]: the conversation's
-//! recorder tee on the recorder of the conversation's own journal, which
-//! names the launched agent, the server's inference broker ([`broker`]), the
-//! stock tokio timer of the Gateway client, a user, the conversation's
-//! operator, so the run holds
+//! install, and each run is built its own Host over them, with a finder
+//! that reads each agent from the agents folder through `load_agent`. The
+//! linked mcp Plugin is first, over the servers of the configured
+//! `mcp.json`. The library Plugins in the configured Plugin directory
+//! follow, the std Plugin with the file-tool Pack, the bashkit Plugin with
+//! the shell Pack, and the web Plugin with the web Pack among them. Every
+//! Host has the built-ins subagents and user beside their Packs. Every
+//! tool call of a library Plugin is lent the server's [`resources`]: the
+//! Gateway the registry holds as the call starts, which is where the web
+//! Pack sends a search. Each launch opens a conversation in
+//! `workshop-agents` and builds that conversation's one run its own
+//! [`RunSetup`]: the conversation's recorder tee on the recorder of the
+//! conversation's own journal, which names the launched agent, the
+//! server's inference broker ([`broker`]), the stock tokio timer of the
+//! Gateway client, a user, the conversation's operator, so the run holds
 //! `runvil/user`; the operator's messages reach the run's main chain
 //! through the conversation, and a streaming callback that publishes each
 //! live piece of a section's own round into the conversation under the
@@ -37,12 +35,22 @@
 //! off. The filesystem has no policy of its own, so the default one,
 //! `AllowAll`, admits every operation: the file tools and the shell change
 //! the files of the in-memory root, which end with the run, and a
-//! read-only mount refuses each change. The run's setup takes the Host
-//! state ([`bindings`]): the menu's pick, read once the menu's catalog
-//! holds a chat-capable model.
+//! read-only mount refuses each change. A launched run binds the menu's
+//! pick ([`bindings`]), read once the menu's catalog holds a chat-capable
+//! model, and a resumed run binds the model it began with.
 //! Status-bar reporting stays in the server (`status`): a
 //! per-conversation reporter derives it from the conversation's events,
 //! deltas, and failure reports.
+//!
+//! Each conversation's journal is `harness/conversations/<id>.db` under
+//! the state directory. A close drops the run in this process and records
+//! no end of it, and so does an exit, so the run stays open there. The
+//! agent list names each conversation whose journal holds an unfinished
+//! run and a first message, and a `resume` frame reopens one under its id:
+//! the journal replays the run's records through the conversation, so a
+//! socket that attaches sees the transcript, and the run takes the
+//! operator's messages once the replay has settled. A journal no file of
+//! which changed for 30 days is removed when the list is read.
 //!
 //! **Registry carve-out.** Conversations survive socket disconnect and
 //! sockets attach and detach (`socket`), so the launcher keeps the
@@ -95,16 +103,29 @@ use socket::Receivers;
 pub(crate) use state::{SessionsState, register};
 use wire::ResumableConversation;
 
+/// The directory under the server's state directory the Harness state
+/// sits in.
 const HARNESS_STATE_DIR: &str = "harness";
 
+/// The directory under [`HARNESS_STATE_DIR`] the conversations' journals
+/// sit in, one `<id>.db` each.
 const CONVERSATIONS_DIR: &str = "conversations";
 
+/// How long a journal no file of which changed stays before a read of the
+/// list removes it.
 const JOURNAL_RETENTION: Duration = Duration::from_hours(30 * 24);
 
+/// The most characters of a conversation's first message its title in the
+/// list holds, so a long message cannot bloat every list frame.
 const TITLE_CHARS: usize = 120;
 
+/// What the list last read from each journal, under the time its files
+/// last changed then: `None` for a journal that names no resumable
+/// conversation, so an unchanged journal is never read twice.
 type Listed = HashMap<ConversationId, (SystemTime, Option<ResumableConversation>)>;
 
+/// Locks `listed`. Every mutation is one insert or remove, so a poisoned
+/// lock still holds a usable map.
 fn lock(listed: &Mutex<Listed>) -> MutexGuard<'_, Listed> {
     listed.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -214,6 +235,8 @@ fn with_plugins(
     (packs, reports)
 }
 
+/// Logs each Plugin `report` lists as loaded, and each failure in it as a
+/// warning naming the library's path.
 fn log_report(report: &PluginReport) {
     for plugin in report.plugins() {
         tracing::info!(
@@ -229,13 +252,20 @@ fn log_report(report: &PluginReport) {
     }
 }
 
+/// One loaded Pack: its info, and its factory or the reason it is
+/// unavailable.
 type PackEntry = (PackInfo, Result<Arc<dyn PackFactory>, Error>);
 
+/// The Packs the server loads once at startup. Each run's Host is built
+/// over a copy of these entries, so no library opens twice and each MCP
+/// server keeps its one connection.
 struct PluginPacks {
     entries: Vec<PackEntry>,
 }
 
 impl PluginPacks {
+    /// A new registry holding a copy of every entry: the same factory
+    /// behind its `Arc`, or the same reason of an unavailable Pack.
     fn registry(&self) -> Result<PackRegistry, Error> {
         let mut registry = PackRegistry::new();
         for (info, factory) in &self.entries {
@@ -250,6 +280,7 @@ impl PluginPacks {
         Ok(registry)
     }
 
+    /// Whether a loaded Pack has the full name `pack`.
     fn holds(&self, pack: &str) -> bool {
         self.entries.iter().any(|(info, _)| info.fqn == pack)
     }
@@ -388,10 +419,14 @@ struct Inner {
     backoff: ReconnectBackoff,
     /// The folder the launchable agents are discovered in.
     agents_path: PathBuf,
+    /// The directory the conversations' journals sit in.
     journals: PathBuf,
     /// The inference broker every run's setup holds.
     broker: WorkshopBroker,
+    /// The Packs the server loaded once, which each run's Host is built
+    /// over.
     packs: PluginPacks,
+    /// What the list last read from each journal.
     listed: Mutex<Listed>,
     /// The running conversations.
     conversations: Conversations,
@@ -453,7 +488,7 @@ impl AgentSessions {
     /// returns it with its channels, subscribed before the run starts so
     /// the launching socket sees everything the run reports, a parse
     /// failure included. Its run goes until its program returns, fails,
-    /// or [`close`](Self::close) ends it; a stop drops only the round in
+    /// or [`close`](Self::close) drops it; a stop drops only the round in
     /// flight.
     ///
     /// A launch with no usable gateway is refused before the agent is
@@ -492,6 +527,19 @@ impl AgentSessions {
         Ok((conversation, receivers))
     }
 
+    /// Opens the conversation with this id again from the unfinished run
+    /// of its journal and returns it with its channels, as a launch does;
+    /// a conversation that runs is returned as it is, so the resume
+    /// attaches to it. Each replayed record reaches the conversation as a
+    /// live one does, so the socket that attaches sees the transcript from
+    /// the top.
+    ///
+    /// # Errors
+    /// Returns [`ResumeRefusal::GatewayUnusable`] as a launch does,
+    /// [`ResumeRefusal::Unknown`] when the id is not one a launch mints or
+    /// no journal holds an unfinished run under it, and
+    /// [`ResumeRefusal::Journal`] when the journal cannot be read or
+    /// refuses the resume.
     async fn reopen(&self, id: &str) -> Result<(Conversation, Receivers), ResumeRefusal> {
         if usable_gateway(&self.inner.registry).is_none() {
             return Err(ResumeRefusal::GatewayUnusable);
@@ -532,6 +580,12 @@ impl AgentSessions {
         Ok((conversation, receivers))
     }
 
+    /// The conversations the agent list names, newest first: each one
+    /// whose journal holds an unfinished run and a first message, those
+    /// that run in this process included. A journal is read again only
+    /// when one of its files changed since the last read. The files of a
+    /// journal none of which changed for [`JOURNAL_RETENTION`] are removed
+    /// first, unless its conversation runs.
     async fn resumable(&self) -> Vec<ResumableConversation> {
         let directory = self.inner.journals.clone();
         let found = tokio::task::spawn_blocking(move || journal_files(&directory))
@@ -570,6 +624,8 @@ impl AgentSessions {
         resumable
     }
 
+    /// What the journal of `id` names for the list; a journal that cannot
+    /// be read is logged and left out.
     async fn read_resumable(&self, id: &ConversationId) -> Option<ResumableConversation> {
         match self.resumable_in(id).await {
             Ok(entry) => entry,
@@ -584,6 +640,9 @@ impl AgentSessions {
         }
     }
 
+    /// The list entry of the journal of `id`: its agent and the first
+    /// message the operator sent its main chain, or `None` when its run
+    /// has ended or holds no such message yet.
     async fn resumable_in(
         &self,
         id: &ConversationId,
@@ -606,7 +665,8 @@ impl AgentSessions {
             }))
     }
 
-    /// Runs `conversation`'s one run of its agent. The setup's selected
+    /// Runs `conversation`'s one run of its agent: the unfinished run of
+    /// its journal `resumed` holds, or a new one. A new run's selected
     /// model is read once the menu's catalog holds a chat-capable model,
     /// so a pick made while the catalog was empty is the one the run
     /// binds; a close during that wait ends the run before it begins.
@@ -619,6 +679,10 @@ impl AgentSessions {
             .await;
     }
 
+    /// The Harness of `conversation`'s run over the session `resumed`, or
+    /// over a new run of its journal, and the future that resolves `true`
+    /// once the run may take the operator's messages: at once for a new
+    /// run, and once the replay has settled for a resumed one.
     async fn harness_for(
         &self,
         conversation: &Conversation,
@@ -659,6 +723,8 @@ impl AgentSessions {
         Ok((harness, async move { replayed.replayed().await }))
     }
 
+    /// The journal of the conversation `id`, made with its directory when
+    /// there is none yet.
     async fn journal_of(&self, id: &ConversationId) -> Result<Journal, String> {
         let directory = self.inner.journals.clone();
         let path = self.journal_path(id);
@@ -671,6 +737,7 @@ impl AgentSessions {
             .map_err(|error| error.to_string())
     }
 
+    /// Where the journal of the conversation `id` sits.
     fn journal_path(&self, id: &ConversationId) -> PathBuf {
         self.inner.journals.join(format!("{id}.db"))
     }
@@ -681,17 +748,17 @@ impl AgentSessions {
         self.inner.conversations.get(&ConversationId::new(id))
     }
 
-    /// Ends the conversation with this id: its run is dropped unended, and the
-    /// conversation leaves the table at once. Returns whether a
-    /// conversation was ended.
+    /// Ends the conversation with this id: its run is dropped unended, so
+    /// it stays open in the journal, and the conversation leaves the table
+    /// at once. Returns whether a conversation was ended.
     #[must_use]
     pub fn close(&self, id: &str) -> bool {
         self.inner.conversations.close(&ConversationId::new(id))
     }
 
     /// The one run of the running conversation with this id, as its
-    /// journal issued it; `None` when no such conversation is running or its
-    /// run has not begun.
+    /// journal issued it; `None` when no such conversation is running or
+    /// its run has not begun.
     #[must_use]
     pub fn run_id(&self, id: &str) -> Option<RunId> {
         self.get(id)?.run_id()
@@ -729,22 +796,33 @@ enum LaunchRefusal {
     Refused(#[from] LaunchError),
 }
 
+/// A refused resume, relayed to the client as an error frame.
 #[derive(Debug, thiserror::Error)]
 enum ResumeRefusal {
+    /// As a launch: no gateway is registered, or the registered gateway's
+    /// URL or key cannot build.
     #[error("agent sessions need a usable gateway binding; check the gateway base URL and key")]
     GatewayUnusable,
+    /// The id is not one a launch mints, or no journal holds an unfinished
+    /// run under it.
     #[error("no unfinished conversation has this id")]
     Unknown,
+    /// The journal could not be read, or it refused the resume.
     #[error("the conversation's journal could not be resumed: {0}")]
     Journal(String),
 }
 
+/// The files of one journal, its database and the side files Turso keeps
+/// beside it, and the last time any of them changed.
 struct JournalFiles {
     id: ConversationId,
     touched: SystemTime,
     paths: Vec<PathBuf>,
 }
 
+/// The journals in `directory`, newest first, found by the files whose
+/// names are a conversation id and `.db`, with or without a `-` suffix. A
+/// directory that is missing or cannot be read holds none.
 fn journal_files(directory: &Path) -> Vec<JournalFiles> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
@@ -776,6 +854,8 @@ fn journal_files(directory: &Path) -> Vec<JournalFiles> {
     found
 }
 
+/// Removes every file of each journal in `expired`, and logs each file
+/// that cannot be removed.
 fn remove_journals(expired: &[JournalFiles]) {
     for path in expired.iter().flat_map(|files| &files.paths) {
         if let Err(error) = std::fs::remove_file(path) {

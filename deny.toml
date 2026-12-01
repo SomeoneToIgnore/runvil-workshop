@@ -71,11 +71,14 @@ crate = "serde_json"
 deny = ["preserve_order"]
 
 [sources]
-# Only crates.io is an allowed registry. The six git sources are the
-# repository of the Engine and the Harness, the C Plugin contract's own
-# repository, the std Plugin's, the bashkit Plugin's, the web Plugin's, and
-# the Gateway client's. Cargo.toml pins the first five by commit, and the
-# sixth comes in through the Harness's pin.
+# Only crates.io is an allowed registry. The git sources are the fork of
+# the Engine and the Harness, the run journal's repository, the C Plugin
+# contract's own repository, the std Plugin's, the bashkit Plugin's, the
+# web Plugin's, and the Gateway client's. Cargo.toml takes the fork and
+# the run journal by branch and pins the contract and the three Plugins by
+# commit, and the Gateway client comes in through the Harness. The
+# upstream Harness stays allowed for the move back to it once
+# `RunSetup::seed` is there.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

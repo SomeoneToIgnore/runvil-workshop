@@ -65,7 +65,10 @@ pub(super) enum SessionRequest {
         /// The id an earlier [`AgentSessionFrame`] named.
         session: String,
     },
+    /// `{"type":"resume","session":"..."}` reopens a conversation the
+    /// agent list names from its journal, or attaches to it when it runs.
     Resume {
+        /// The id a [`ResumableConversation`] named.
         session: String,
     },
     /// `{"type":"cancel"}` fires the attached session's turn-cancel.
@@ -83,6 +86,7 @@ pub(super) enum RequestRefusal {
     /// An `attach` frame whose `session` is absent or not a string.
     #[error("attach frame without a session id")]
     AttachWithoutSession,
+    /// A `resume` frame whose `session` is absent or not a string.
     #[error("resume frame without a session id")]
     ResumeWithoutSession,
     /// A frame whose `type` names no request. The socket routes
@@ -125,11 +129,13 @@ pub(super) struct AgentsFrame {
     kind: &'static str,
     /// The launchable agent names, in discovery order.
     agents: Vec<String>,
+    /// The conversations a journal holds unfinished, newest first.
     resumable: Vec<ResumableConversation>,
 }
 
 impl AgentsFrame {
-    /// Builds the list frame over the discovered agent names.
+    /// Builds the list frame over the discovered agent names and the
+    /// resumable conversations.
     #[must_use]
     pub(super) fn new(agents: Vec<String>, resumable: Vec<ResumableConversation>) -> Self {
         Self {
@@ -140,14 +146,20 @@ impl AgentsFrame {
     }
 }
 
+/// One conversation of [`AgentsFrame`]'s resumable list:
+/// `{"session":"...","agent":"...","title":"..."}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct ResumableConversation {
+    /// The conversation's id, which a `resume` frame names.
     session: String,
+    /// The agent the conversation runs.
     agent: String,
+    /// The first message the operator sent, cut to a bounded length.
     title: String,
 }
 
 impl ResumableConversation {
+    /// Builds the entry for the conversation `session` running `agent`.
     #[must_use]
     pub(super) fn new(session: String, agent: String, title: String) -> Self {
         Self {

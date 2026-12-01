@@ -132,6 +132,11 @@ export function newChat(): void {
   focusChat(reused);
 }
 
+/**
+ * Resume Conversation... and Continue Last Conversation: a fresh chat tab
+ * that resumes a conversation from its journal, chosen in its agent menu
+ * (`pick`) or the newest one (`last`).
+ */
 export function resumeChat(resume: "pick" | "last"): void {
   revealChatPane();
   focusChat(openInZone(AGENT_TYPE, { instance: window.crypto.randomUUID(), resume }));

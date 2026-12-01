@@ -19,15 +19,18 @@ license = "BSL-1.0"
 repository = "https://github.com/cppalliance/runvil-workshop"
 
 [workspace.dependencies]
-# The Engine and the Harness, from their own repository, pinned by commit:
-# the `runvil` facade, which is the one crate a Host depends on, the
-# standard Gateway client, and the mcp Plugin, the one Rust Plugin that
-# Workshop links in. All three name one commit, because two commits would
-# be two copies of every type the crates share. `version` beside `git`
-# keeps cargo-deny's wildcard check quiet.
+# The Engine and the Harness, from their own repository: the `runvil`
+# facade, which is the one crate a Host depends on, the standard Gateway
+# client, and the mcp Plugin, the one Rust Plugin that Workshop links in.
+# All three name one source, because two sources would be two copies of
+# every type the crates share. Until `RunSetup::seed` is in
+# `cppalliance/runvil-harness`, the source is the `kb/run-seed` branch of
+# its fork. `version` beside `git` keeps cargo-deny's wildcard check quiet.
 runvil = { version = "0.3.0", git = "https://github.com/SomeoneToIgnore/runvil-harness", branch = "kb/run-seed" }
 harness-gateway-client = { version = "0.3.0", git = "https://github.com/SomeoneToIgnore/runvil-harness", branch = "kb/run-seed" }
 plugin-mcp = { version = "0.3.0", git = "https://github.com/SomeoneToIgnore/runvil-harness", branch = "kb/run-seed" }
+# The journal of each conversation, and the resume of its unfinished run.
+# It takes the Harness from the branch above, so both name one `runvil`.
 run-journal = { version = "0.1.0", git = "https://github.com/SomeoneToIgnore/run-journal", branch = "master" }
 # The safe layer over the C Plugin contract, version 0.7, from its own
 # repository, pinned by commit. Only the library Plugin crates under

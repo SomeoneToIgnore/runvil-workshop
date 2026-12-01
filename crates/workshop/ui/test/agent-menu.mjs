@@ -3,7 +3,8 @@
 // discovery shows the empty note; clicking launches through the
 // delegate and disables the buttons until an error frees them; a launch
 // while the socket is down shows the local failure note; the list
-// re-renders on every discovery push. Run: node test/agent-menu.mjs
+// re-renders on every discovery push; the unfinished conversations render
+// after the agents and a click resumes one. Run: node test/agent-menu.mjs
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";

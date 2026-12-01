@@ -1,13 +1,15 @@
 // The agent menu: the list of discovered agents an operator launches a
-// session from. It has no lead text: the empty state is the launcher's list
-// alone, with nothing above the composer the session view puts at the
-// bottom. Renders from the delegate's agent list, re-renders on
-// every push (the list is a complete snapshot per connect), and disables
-// its buttons after a launch goes out - the session acknowledgment hides
-// the whole menu, and an error frame (a refused launch) re-enables it
-// with the server's message shown. The one locally-authored message is
-// for the failure the server can never report: the socket is down and
-// the launch never left.
+// session from, and under it the unfinished conversations an operator
+// resumes, each named by its first message and its agent. The agent panel
+// shows it when it is opened to resume one. It has no lead text: the empty
+// state is the launcher's list alone, with nothing above the composer the
+// session view puts at the bottom. Renders from the delegate's two lists,
+// re-renders on every push of either (each is a complete snapshot per
+// connect), and disables its buttons after a launch or a resume goes out -
+// the session acknowledgment hides the whole menu, and an error frame (a
+// refused launch or resume) re-enables it with the server's message shown.
+// The one locally-authored message is for the failure the server can never
+// report: the socket is down and the request never left.
 
 import "./agent-session.css";
 
@@ -27,8 +29,10 @@ export interface AgentMenuDelegate {
   readonly onError: Event<string>;
   /** Asks the server to launch the agent; false when the socket is down. */
   launch(agent: string): boolean;
+  /** The resumable conversations, newest first, as last pushed by the server. */
   readonly resumable: readonly ResumableConversation[];
   readonly onDidChangeResumable: Event<readonly ResumableConversation[]>;
+  /** Asks the server to resume the conversation; false when the socket is down. */
   resume(session: string): boolean;
 }
 

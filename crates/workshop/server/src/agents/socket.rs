@@ -1,10 +1,12 @@
 //! The `/agents/ws` WebSocket endpoint: one socket serving one agent
 //! conversation at a time.
 //!
-//! On connect the server pushes the discovered agent list. The client
-//! then sends `{"type":"launch","agent":"..."}` to start a conversation
-//! or `{"type":"attach","session":"..."}` to reattach to a running one -
-//! conversations outlive sockets, so a reconnect replays the
+//! On connect the server pushes the discovered agent list and the
+//! conversations a journal holds unfinished. The client then sends
+//! `{"type":"launch","agent":"..."}` to start a conversation,
+//! `{"type":"attach","session":"..."}` to reattach to a running one, or
+//! `{"type":"resume","session":"..."}` to reopen a listed one from its
+//! journal - conversations outlive sockets, so a reconnect replays the
 //! conversation's transcript from index zero, the agent's waits on its
 //! inbox (`awaiting_input`) included. While attached, the loop streams
 //! three families: durable `agent_event` frames drained from the
@@ -17,7 +19,9 @@
 //! operator's message to the run whenever the operator sends it: an
 //! accepted message dispatches the turn (the Thinking status push), and a
 //! refused one is answered with an error frame saying whether the run has
-//! ended or not started yet; `{"type":"cancel"}` stops the round in
+//! ended or not started yet; a message sent while a resumed run replays
+//! its journal is accepted and waits until the run takes messages;
+//! `{"type":"cancel"}` stops the round in
 //! flight - a stop reason, never an error: a message already sent stays
 //! queued for the agent, and the frames that follow are the same run's
 //! own.
@@ -297,16 +301,12 @@ async fn handle_frame(
 /// A [`SessionRequest`] that opens a conversation.
 enum OpenRequest {
     /// Start a conversation running `agent`.
-    Launch {
-        agent: String,
-    },
+    Launch { agent: String },
     /// Reattach to the running conversation `session`.
-    Attach {
-        session: String,
-    },
-    Resume {
-        session: String,
-    },
+    Attach { session: String },
+    /// Reopen the conversation `session` from its journal, or attach to it
+    /// when it runs.
+    Resume { session: String },
 }
 
 /// Handles an `input_response` frame: sends the operator's message to the
@@ -355,11 +355,11 @@ fn refused_input_text(conversation: &Conversation) -> &'static str {
     }
 }
 
-/// Handles a `launch` or `attach` request, or the refusal of a malformed
-/// one: resolves the conversation it names and attaches the socket to
-/// it. One socket serves one conversation - agent windows are modal - so
-/// a second open on an attached socket is refused, before the frame's
-/// own shape is. A `false` return means the client is gone.
+/// Handles a `launch`, `attach`, or `resume` request, or the refusal of a
+/// malformed one: resolves the conversation it names and attaches the
+/// socket to it. One socket serves one conversation - agent windows are
+/// modal - so a second open on an attached socket is refused, before the
+/// frame's own shape is. A `false` return means the client is gone.
 async fn handle_open(
     state: &SessionsState,
     open: Result<OpenRequest, RequestRefusal>,
