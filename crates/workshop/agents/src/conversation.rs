@@ -78,8 +78,8 @@ struct Core {
     state: watch::Sender<SessionState>,
     /// The run the recorder began for this conversation.
     run: Mutex<Option<RunId>>,
-    /// The control over the run, once the run is handed its Harness: what
-    /// the operator's messages, a stop, and a close go through.
+    /// The control over the run, once the run takes the operator's
+    /// messages: what those messages and a stop go through.
     control: Mutex<Option<RunControl>>,
     /// The table the conversation leaves when it ends.
     table: Weak<Table>,
@@ -197,6 +197,12 @@ impl Conversation {
             .is_some_and(|control| control.send(text))
     }
 
+    /// Whether the run has been opened to the operator's messages.
+    #[must_use]
+    pub fn input_opened(&self) -> bool {
+        lock(&self.core.control).is_some()
+    }
+
     /// Stops the round in flight: the run drops every effect in flight
     /// and goes on. A message already sent stays queued for the agent's
     /// next read of its inbox. Nothing happens before the run is handed
@@ -252,16 +258,20 @@ impl Conversation {
                 Ok(parsed) => parsed.map_err(|error| error.located_message()),
                 Err(join) => Err(format!("the agent could not be parsed: {join}")),
             }?;
-            Ok(Harness::new(host, prompt, setup))
+            Ok((Harness::new(host, prompt, setup), std::future::ready(true)))
         })
         .await;
     }
 
     /// Makes the Harness `harness` resolves to and runs it, or reports
     /// the message of a Harness that could not be made as a run failure.
-    /// A close drops both the making and the run, and the conversation
-    /// ends with no report.
-    pub async fn run_harness(&self, harness: impl Future<Output = Result<Harness, String>>) {
+    /// The run takes the operator's messages once the future made beside
+    /// the Harness resolves `true`. A close drops both the making and the
+    /// run, and the conversation ends with no report.
+    pub async fn run_harness<L: Future<Output = bool>>(
+        &self,
+        harness: impl Future<Output = Result<(Harness, L), String>>,
+    ) {
         tokio::select! {
             biased;
             () = self.closing() => {}
@@ -270,9 +280,12 @@ impl Conversation {
         self.end();
     }
 
-    async fn make_and_run(&self, harness: impl Future<Output = Result<Harness, String>>) {
-        let harness = match harness.await {
-            Ok(harness) => harness,
+    async fn make_and_run<L: Future<Output = bool>>(
+        &self,
+        harness: impl Future<Output = Result<(Harness, L), String>>,
+    ) {
+        let (harness, live) = match harness.await {
+            Ok(made) => made,
             Err(message) => {
                 tracing::warn!(
                     conversation = %self.core.id,
@@ -284,8 +297,18 @@ impl Conversation {
                 return;
             }
         };
-        *lock(&self.core.control) = Some(harness.control());
-        let failure = match harness.run().await {
+        let control = harness.control();
+        let mut run = std::pin::pin!(harness.run());
+        let result = tokio::select! {
+            result = &mut run => result,
+            live = live => {
+                if live {
+                    *lock(&self.core.control) = Some(control);
+                }
+                run.await
+            }
+        };
+        let failure = match result {
             Ok(report) => {
                 self.note_run(report.run_id);
                 tracing::info!(

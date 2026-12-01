@@ -803,7 +803,7 @@ impl AgentSessions {
         &self,
         conversation: &Conversation,
         resumed: Option<Session>,
-    ) -> Result<Harness, String> {
+    ) -> Result<(Harness, impl Future<Output = bool> + use<>), String> {
         let session = match resumed {
             Some(session) => session,
             None => self.journal_of(conversation.id()).await?.start(Launch {
@@ -831,10 +831,14 @@ impl AgentSessions {
             .map_err(|error| error.located_message())?;
         let prompts = agent_finder(self.inner.agents_path.clone());
         let mounts = self.inner.mounts.clone();
-        tokio::task::spawn_blocking(move || session.harness(packs, prompts, setup.vfs(run_vfs(&mounts))))
+        let replayed = session.clone();
+        let harness = tokio::task::spawn_blocking(move || {
+            session.harness(packs, prompts, setup.vfs(run_vfs(&mounts)))
+        })
             .await
             .map_err(|join| format!("the agent could not be parsed: {join}"))?
-            .map_err(|error| error.located_message())
+            .map_err(|error| error.located_message())?;
+        Ok((harness, async move { replayed.replayed().await }))
     }
 
     async fn journal_of(&self, id: &ConversationId) -> Result<Journal, String> {

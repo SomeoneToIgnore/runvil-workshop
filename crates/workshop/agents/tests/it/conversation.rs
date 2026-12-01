@@ -1,8 +1,11 @@
 //! A conversation over its one run: failures, parse errors, completion,
 //! early messages, stop, close, and end-of-run cleanup.
 
+use std::time::Duration;
+
+use runvil::Harness;
 use runvil::harness::RunId;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use workshop_agents::{FailureKind, SessionFailure, SessionState};
 
 use crate::support::{AGENT, ConversationFixture, RECEIVES, prompt};
@@ -142,4 +145,46 @@ async fn a_message_sent_before_the_run_is_handed_its_harness_returns_false_and_r
             .any(|record| record.payload.to_string().contains("too early")),
         "refused message reached no record"
     );
+}
+
+#[tokio::test]
+async fn a_run_takes_no_message_until_it_is_opened_to_them() {
+    let mut fx = ConversationFixture::open("held");
+    let (host, setup) = fx.run_for(prompt(RECEIVES));
+    let (open, opened) = oneshot::channel::<()>();
+    let run = tokio::spawn({
+        let conversation = fx.conversation.clone();
+        async move {
+            conversation
+                .run_harness(async move {
+                    let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
+                    Ok((Harness::new(host, prompt, setup), async move {
+                        opened.await.is_ok()
+                    }))
+                })
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.events.recv().await.expect("event channel open").event["kind"] != "inbox_waiting" {
+        }
+    })
+    .await
+    .expect("agent waits on its inbox in time");
+    assert!(
+        !fx.conversation.send_input("held back".to_owned()),
+        "a run not opened to messages refuses one"
+    );
+
+    open.send(()).expect("the run waits to be opened");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fx.conversation.input_opened() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the run is opened to messages in time");
+    assert!(fx.conversation.send_input("let in".to_owned()));
+    ConversationFixture::finish(run).await;
+    assert_eq!(fx.result(), Some(Ok("let in".to_owned())));
 }

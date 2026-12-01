@@ -176,7 +176,7 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                             );
                         } else {
                             let message = if conversation.state() == SessionState::Closed
-                                || conversation.run_id().is_some()
+                                || conversation.input_opened()
                             {
                                 "The agent's run has ended, so your message was not sent."
                             } else {
