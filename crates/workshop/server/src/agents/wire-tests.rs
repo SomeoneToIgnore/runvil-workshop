@@ -380,6 +380,7 @@ fn each_request_frame_parses_into_its_variant() {
             serde_json::json!({"type": "cancel", "id": 4}),
             SessionRequest::Cancel,
         ),
+        (serde_json::json!({"type": "close"}), SessionRequest::Close),
     ];
     for (frame, expected) in cases {
         assert_eq!(SessionRequest::parse(&frame), Ok(expected), "{frame}");
@@ -389,7 +390,7 @@ fn each_request_frame_parses_into_its_variant() {
 #[test]
 fn malformed_request_frames_are_refused_with_the_socket_messages() {
     let unknown = "unknown frame type; expected \"launch\", \"attach\", \"resume\", \
-                   \"input_response\", or \"cancel\"";
+                   \"input_response\", \"cancel\", or \"close\"";
     let cases = [
         (
             serde_json::json!({"type": "launch"}),
@@ -446,6 +447,7 @@ fn the_shared_fixture_pins_exactly_the_agreed_case_list() {
             "agents",
             "attach",
             "cancel",
+            "close",
             "input_response",
             "launch",
             "resume",
@@ -521,5 +523,9 @@ fn client_to_server_agent_frames_match_the_shared_fixture() {
     assert_eq!(
         SessionRequest::parse(&fixture["cancel"]),
         Ok(SessionRequest::Cancel)
+    );
+    assert_eq!(
+        SessionRequest::parse(&fixture["close"]),
+        Ok(SessionRequest::Close)
     );
 }

@@ -33,6 +33,7 @@ import { Disposable, toDisposable } from "@workshop/platform/lifecycle";
 import {
   AGENT_FRAME_GUARDS,
   type AgentCancelFrame,
+  type AgentCloseFrame,
   type AgentDeltaFrame,
   type AgentEventFrame,
   type AgentSessionFrame,
@@ -193,6 +194,14 @@ export class AgentSocket extends Disposable {
    */
   cancelTurn(): boolean {
     return this.sendFrame({ type: "cancel" } satisfies AgentCancelFrame);
+  }
+
+  /**
+   * Ends the attached conversation in the server's process; its run stays
+   * resumable from its journal. False when the socket is down.
+   */
+  closeSession(): boolean {
+    return this.sendFrame({ type: "close" } satisfies AgentCloseFrame);
   }
 
   /** Sends one JSON frame; false when the socket is down or the send threw. */

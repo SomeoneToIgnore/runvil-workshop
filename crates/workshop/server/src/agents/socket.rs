@@ -24,7 +24,8 @@
 //! `{"type":"cancel"}` stops the round in
 //! flight - a stop reason, never an error: a message already sent stays
 //! queued for the agent, and the frames that follow are the same run's
-//! own.
+//! own. `{"type":"close"}` ends the attached conversation in this
+//! process, and its run stays open in its journal.
 //!
 //! One task owns the socket: a single `select!` loop reads and writes
 //! the same handle, per the server's socket rule; the conversation table
@@ -279,6 +280,15 @@ async fn handle_frame(
                 attached.conversation.stop_round();
             } else {
                 send_error(socket, None, "cancel before a session is attached").await;
+            }
+            return true;
+        }
+        Ok(SessionRequest::Close) => {
+            match (attached.as_ref(), state.agents()) {
+                (Some(attached), Some(agents)) => {
+                    let _ = agents.close(attached.conversation.id().as_str());
+                }
+                _ => send_error(socket, None, "close before a session is attached").await,
             }
             return true;
         }
