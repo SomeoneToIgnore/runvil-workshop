@@ -30,9 +30,10 @@
 //!   `workshop-registry`, `workshop-support`),
 //!   the service crates (`workshop-gateway`, `workshop-menu`,
 //!   `workshop-status`), the feature crates (`workshop-agents`,
-//!   `workshop-run-log`, `workshop-user-state`, `workshop-workspace`),
+//!   `workshop-user-state`, `workshop-workspace`),
 //!   the Harness's public crates `runvil` and `harness-gateway-client`,
-//!   the Plugin crate `plugin-mcp`, and `workshop-plugin-std`,
+//!   the Plugin crate `plugin-mcp`, the journal crate `run-journal`,
+//!   and `workshop-plugin-std`,
 //!   `workshop-plugin-bashkit`, and `workshop-plugin-web`, the libraries
 //!   of the std Plugin, the bashkit Plugin, and the web Plugin, which
 //!   the server loads from its Plugin directory and never links.

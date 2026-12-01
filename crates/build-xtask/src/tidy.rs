@@ -44,7 +44,6 @@ const SERVICES: &[Tiered] = &[
 /// Tier 2: features. Depend on vocabulary and service crates.
 const FEATURES: &[Tiered] = &[
     ("workshop-agents", "agents"),
-    ("workshop-run-log", "run-log"),
     ("workshop-user-state", "user-state"),
     ("workshop-workspace", "workspace"),
 ];
