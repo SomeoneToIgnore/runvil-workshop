@@ -132,7 +132,7 @@ async fn the_tee_returns_the_inner_recorders_refusal_and_keeps_the_event_out() {
         .await
         .expect_err("the inner recorder's refusal is the tee's");
     assert_eq!(
-        runvil::harness::display_chain(&refusal),
+        refusal.to_string(),
         "the run recorder failed: the log is full",
         "the refusal is the inner recorder's own"
     );

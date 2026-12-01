@@ -30,7 +30,6 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use runvil::harness::display_chain;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -400,7 +399,13 @@ async fn handle_open(
 /// client as the bare "agent session state unavailable" with the
 /// filesystem's diagnosis gone.
 fn refusal_text(refusal: &LaunchRefusal) -> String {
-    display_chain(refusal)
+    let mut text = refusal.to_string();
+    let mut next = std::error::Error::source(refusal);
+    while let Some(cause) = next {
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!(": {cause}"));
+        next = cause.source();
+    }
+    text
 }
 
 /// Attaches the socket to `conversation`: takes `receivers` as the

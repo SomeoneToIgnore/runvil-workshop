@@ -91,8 +91,7 @@ fn std_pack() -> (Arc<dyn Pack>, PluginReport) {
     let mut packs = PackRegistry::new();
     // The file tools work on the run's files alone, so the Plugins of the
     // directory get empty resources.
-    let report = insert_plugin_dir(&mut packs, &plugin_dir(), &HostResources::new())
-        .expect("the directory is read");
+    let report = insert_plugin_dir(&mut packs, &plugin_dir(), &HostResources::new());
     assert!(report.failures().is_empty(), "{:?}", report.failures());
     let (_info, id, factory) = packs
         .into_entries()

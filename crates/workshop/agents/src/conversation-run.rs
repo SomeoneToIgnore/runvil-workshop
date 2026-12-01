@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use runvil::harness::{IntoShared, RunRecorder, display_chain};
+use runvil::harness::{IntoShared, RunRecorder};
 use runvil::ids::RoundId;
 use runvil::{Error, Harness, Host, Prompt, RunReport, RunSetup};
 
@@ -85,7 +85,7 @@ impl Conversation {
                     Err(error) => error.located_message(),
                 }
             }
-            Err(error) => display_chain(&error),
+            Err(error) => error.to_string(),
         };
         tracing::warn!(
             conversation = %self.core.id,

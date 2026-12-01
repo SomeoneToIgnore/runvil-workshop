@@ -246,10 +246,20 @@ pub struct PluginListing {
 /// Returns the I/O error when `directory` cannot be read, as when it does
 /// not exist.
 pub fn list_plugin_dir(directory: &Path) -> io::Result<PluginListing> {
+    let _ = std::fs::read_dir(directory)?;
     let mut packs = PackRegistry::new();
     // A listing only loads and unloads the Plugins, so it offers them
     // empty resources.
-    let report = insert_plugin_dir(&mut packs, directory, &HostResources::new())?;
+    let report = insert_plugin_dir(&mut packs, directory, &HostResources::new());
+    if let Some(failure) = report.failures().iter().find(|failure| {
+        failure
+            .facts
+            .get(&ErrorFact::Reason)
+            .and_then(Value::as_str)
+            == Some("directory")
+    }) {
+        return Err(io::Error::other(failure.to_string()));
+    }
     let loaded = report
         .plugins()
         .iter()

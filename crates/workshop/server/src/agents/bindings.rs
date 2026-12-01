@@ -3,6 +3,7 @@
 //! Harness resolves the run's model from it.
 
 use runvil::RunSetup;
+use runvil::model::ModelId;
 use workshop_menu::MenuHandles;
 use workshop_registry::Registry;
 
@@ -13,7 +14,8 @@ pub(super) fn with_host_state(registry: &Registry, setup: RunSetup) -> RunSetup 
     let selected_model = registry
         .state::<MenuHandles>()
         .and_then(|handles| handles.menu().latest())
-        .and_then(|snapshot| snapshot.selected_model);
+        .and_then(|snapshot| snapshot.selected_model)
+        .and_then(|name| ModelId::gateway(name).ok());
     RunSetup {
         selected_model,
         ..setup

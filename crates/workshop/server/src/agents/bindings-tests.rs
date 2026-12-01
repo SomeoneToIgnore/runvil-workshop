@@ -34,5 +34,8 @@ fn a_runs_setup_takes_the_menus_selection() {
         .expect("the id is in the catalog");
 
     let setup = with_host_state(&registry, empty_setup());
-    assert_eq!(setup.selected_model.as_deref(), Some("test-model"));
+    assert_eq!(
+        setup.selected_model,
+        Some(ModelId::gateway("test-model").expect("a valid model id"))
+    );
 }

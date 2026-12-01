@@ -1379,7 +1379,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1606,7 +1606,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2020,8 +2020,8 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
+ "windows-link 0.1.3",
+ "windows-result 0.3.4",
 ]
 
 [[package]]
@@ -2243,7 +2243,7 @@ dependencies = [
 [[package]]
 name = "harness-gateway-client"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "gateway-client",
  "runvil",
@@ -2255,7 +2255,7 @@ dependencies = [
 [[package]]
 name = "harness-plugin-loader"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "libloading 0.8.9",
  "runvil-plugin",
@@ -2266,7 +2266,7 @@ dependencies = [
 [[package]]
 name = "harness-runner"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "futures-util",
  "harness-plugin-loader",
@@ -2496,7 +2496,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core",
 ]
 
 [[package]]
@@ -3504,7 +3504,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4030,7 +4030,7 @@ dependencies = [
 [[package]]
 name = "plugin-bashkit"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-bashkit?rev=488e845ad2bd7b3114092a3255b7b3d6105489f4#488e845ad2bd7b3114092a3255b7b3d6105489f4"
+source = "git+https://github.com/cppalliance/runvil-plugin-bashkit?rev=35f8e4b72a9c14a4611899abcdb43a888a3287a3#35f8e4b72a9c14a4611899abcdb43a888a3287a3"
 dependencies = [
  "bashkit",
  "runvil-plugin-sdk",
@@ -4042,8 +4042,9 @@ dependencies = [
 [[package]]
 name = "plugin-mcp"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
+ "futures-util",
  "reqwest",
  "rmcp",
  "runvil-plugin",
@@ -4055,7 +4056,7 @@ dependencies = [
 [[package]]
 name = "plugin-std"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=1da424b5ee5beac900c7ce93653a54b4e957c893#1da424b5ee5beac900c7ce93653a54b4e957c893"
+source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=f1541bf93b2a7fe75abfc905e4588906104f3a16#f1541bf93b2a7fe75abfc905e4588906104f3a16"
 dependencies = [
  "regex",
  "runvil-plugin-sdk",
@@ -4066,7 +4067,7 @@ dependencies = [
 [[package]]
 name = "plugin-web"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=2bde099da58faaef7285e6ec46f4344806b3472f#2bde099da58faaef7285e6ec46f4344806b3472f"
+source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=1d5aefccada1b49d924cada1d2c2080a22b3db3b#1d5aefccada1b49d924cada1d2c2080a22b3db3b"
 dependencies = [
  "encoding_rs",
  "htmd",
@@ -4362,7 +4363,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4711,7 +4712,7 @@ dependencies = [
 [[package]]
 name = "runvil"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "harness-plugin-loader",
  "harness-runner",
@@ -4722,7 +4723,7 @@ dependencies = [
 [[package]]
 name = "runvil-engine"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "runvil-lua",
  "runvil-model-client",
@@ -4735,7 +4736,7 @@ dependencies = [
 [[package]]
 name = "runvil-lua"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "mlua",
  "runvil-markdown",
@@ -4749,9 +4750,10 @@ dependencies = [
 [[package]]
 name = "runvil-markdown"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "pulldown-cmark",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
 ]
@@ -4759,7 +4761,7 @@ dependencies = [
 [[package]]
 name = "runvil-model-client"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "runvil-types",
  "serde",
@@ -4769,7 +4771,7 @@ dependencies = [
 [[package]]
 name = "runvil-plugin"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "runvil-types",
  "runvil-vfs",
@@ -4779,7 +4781,7 @@ dependencies = [
 [[package]]
 name = "runvil-plugin-sdk"
 version = "0.7.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=42c109fdc8bffd15ee6b6d7afcc04383aa27373a#42c109fdc8bffd15ee6b6d7afcc04383aa27373a"
+source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=450afa2d3b0d70c3f2a4a9f89f5938da5ef0fb78#450afa2d3b0d70c3f2a4a9f89f5938da5ef0fb78"
 dependencies = [
  "runvil-plugin-sys",
 ]
@@ -4787,12 +4789,12 @@ dependencies = [
 [[package]]
 name = "runvil-plugin-sys"
 version = "0.7.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=42c109fdc8bffd15ee6b6d7afcc04383aa27373a#42c109fdc8bffd15ee6b6d7afcc04383aa27373a"
+source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=450afa2d3b0d70c3f2a4a9f89f5938da5ef0fb78#450afa2d3b0d70c3f2a4a9f89f5938da5ef0fb78"
 
 [[package]]
 name = "runvil-prompt"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "pulldown-cmark",
  "runvil-lua",
@@ -4805,7 +4807,7 @@ dependencies = [
 [[package]]
 name = "runvil-runtime"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "mlua",
  "regex",
@@ -4823,7 +4825,7 @@ dependencies = [
 [[package]]
 name = "runvil-types"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 dependencies = [
  "serde",
  "serde_json",
@@ -4833,7 +4835,7 @@ dependencies = [
 [[package]]
 name = "runvil-vfs"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=af336702ac76ca8f9c1ebe918028a776473ae917#af336702ac76ca8f9c1ebe918028a776473ae917"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=a4c98668d7cc5ce67d57fb3e6623e385d3bbb144#a4c98668d7cc5ce67d57fb3e6623e385d3bbb144"
 
 [[package]]
 name = "rust-embed"
@@ -4925,7 +4927,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4982,7 +4984,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5664,7 +5666,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5864,7 +5866,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "windows",
- "windows-core 0.61.2",
+ "windows-core",
  "windows-version",
  "x11-dl",
 ]
@@ -6263,7 +6265,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7398,7 +7400,7 @@ dependencies = [
  "webview2-com-macros",
  "webview2-com-sys",
  "windows",
- "windows-core 0.61.2",
+ "windows-core",
  "windows-implement",
  "windows-interface",
 ]
@@ -7422,7 +7424,7 @@ checksum = "381336cfffd772377d291702245447a5251a2ffa5bad679c99e61bc48bacbf9c"
 dependencies = [
  "thiserror 2.0.19",
  "windows",
- "windows-core 0.61.2",
+ "windows-core",
 ]
 
 [[package]]
@@ -7468,7 +7470,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7499,7 +7501,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9babd3a767a4c1aef6900409f85f5d53ce2544ccdfaa86dad48c91782c6d6893"
 dependencies = [
  "windows-collections",
- "windows-core 0.61.2",
+ "windows-core",
  "windows-future",
  "windows-link 0.1.3",
  "windows-numerics",
@@ -7511,7 +7513,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3beeceb5e5cfd9eb1d76b381630e82c4241ccd0d27f1a39ed41b2760b255c5e8"
 dependencies = [
- "windows-core 0.61.2",
+ "windows-core",
 ]
 
 [[package]]
@@ -7528,25 +7530,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-core"
-version = "0.62.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
-dependencies = [
- "windows-implement",
- "windows-interface",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
- "windows-strings 0.5.1",
-]
-
-[[package]]
 name = "windows-future"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc6a41e98427b19fe4b73c550f060b59fa592d7d686537eebf9385621bfbad8e"
 dependencies = [
- "windows-core 0.61.2",
+ "windows-core",
  "windows-link 0.1.3",
  "windows-threading",
 ]
@@ -7591,7 +7580,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9150af68066c4c5c07ddc0ce30421554771e528bde427614c61038bc2c92c2b1"
 dependencies = [
- "windows-core 0.61.2",
+ "windows-core",
  "windows-link 0.1.3",
 ]
 
@@ -7950,7 +7939,7 @@ dependencies = [
  "url",
  "webkit2gtk",
  "webview2-com",
- "windows-core 0.61.2",
+ "windows-core",
  "workshop-server-api",
 ]
 
@@ -8233,7 +8222,7 @@ dependencies = [
  "webkit2gtk-sys",
  "webview2-com",
  "windows",
- "windows-core 0.61.2",
+ "windows-core",
  "windows-version",
  "x11-dl",
 ]
