@@ -298,7 +298,7 @@ async function switchThroughSavePicker(
   title: string,
   verb: string,
   post: (path: string) => Promise<WorkspaceFileResponse>,
-  afterSwitch: () => void = () => {},
+  afterSwitch: () => void = () => { },
 ): Promise<void> {
   const name = await currentWorkspaceName();
   const { save } = await import("@tauri-apps/plugin-dialog");
