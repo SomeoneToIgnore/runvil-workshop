@@ -266,6 +266,12 @@ export class AgentSessionService extends Disposable {
   /** Fires with every pushed agent list - a complete snapshot per connect. */
   readonly onDidChangeAgents: Event<readonly string[]> = this._onDidChangeAgents.event;
 
+  private readonly _onDidChangeResumable = this._register(
+    new Emitter<readonly ResumableConversation[]>(),
+  );
+  readonly onDidChangeResumable: Event<readonly ResumableConversation[]> =
+    this._onDidChangeResumable.event;
+
   private readonly _onDidChangeSession = this._register(new Emitter<AgentSessionFrame>());
   /** Fires on every session acknowledgment, launch and reattach alike. */
   readonly onDidChangeSession: Event<AgentSessionFrame> = this._onDidChangeSession.event;
@@ -308,7 +314,7 @@ export class AgentSessionService extends Disposable {
     this._register(
       wire.onResumable((resumable) => {
         this.resumableList = resumable;
-        this._onDidChangeAgents.fire(this.agentList);
+        this._onDidChangeResumable.fire(this.resumableList);
       }),
     );
     this._register(wire.onSession((frame) => this.acknowledge(frame)));

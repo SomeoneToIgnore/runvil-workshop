@@ -393,10 +393,11 @@ impl JsonSocket {
 /// lists exactly `agents`.
 pub(crate) async fn connect_agents(base: &str, agents: &[&str]) -> JsonSocket {
     let mut socket = JsonSocket::connect(&format!("{base}/agents/ws")).await;
+    let frame = socket.recv_json().await;
     assert_eq!(
-        socket.recv_json().await,
-        json!({ "type": "agents", "agents": agents, "resumable": [] }),
-        "the connect-time push lists the offered agents"
+        (&frame["type"], &frame["agents"]),
+        (&json!("agents"), &json!(agents)),
+        "the connect-time push lists the offered agents: {frame}"
     );
     socket
 }

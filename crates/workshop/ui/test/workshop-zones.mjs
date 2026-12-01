@@ -339,8 +339,9 @@ const paneMenuLabels = () =>
     .map((label) => label.textContent)
     .join("|");
 check(
-  `More Actions lists Toggle Chat Pane and the three close rows (got: ${paneMenuLabels()})`,
-  paneMenuLabels() === "Toggle Chat Pane|Close Tab|Close Other Tabs|Close All Tabs",
+  `More Actions lists the two resume rows, Toggle Chat Pane, and the three close rows (got: ${paneMenuLabels()})`,
+  paneMenuLabels() ===
+    "Resume Conversation...|Continue Last Conversation|Toggle Chat Pane|Close Tab|Close Other Tabs|Close All Tabs",
 );
 window.document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
 check("an outside press closes the pane menu", paneMenuLabels() === "");

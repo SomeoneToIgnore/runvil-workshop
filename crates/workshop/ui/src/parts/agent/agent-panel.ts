@@ -15,6 +15,7 @@ import type { ModelService } from "../../services/model-service";
 import type { SpeechCaptureService } from "../../services/speech-capture";
 import type { SttStatus } from "../../services/stt-status";
 import type { AgentPanelHandle } from "./agent-handle";
+import { AgentMenu } from "./agent-menu";
 import { AgentSessionView } from "./agent-session-view";
 
 // Where the session view's dictation reports when the panel is built without
@@ -25,8 +26,15 @@ const SILENT_STATUS: SttStatus = {
   setRecording: () => undefined,
 };
 
+export type AgentPanelResume = "pick" | "last";
+
+function defaultAgent(agents: readonly string[]): string | undefined {
+  return agents.includes("chat") ? "chat" : agents[0];
+}
+
 export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   private instance: string | undefined;
+  private resume: AgentPanelResume | undefined;
   private view: AgentSessionView | null = null;
   // A focus asked for before the view exists lands as soon as it does.
   private focusWhenBuilt = false;
@@ -43,6 +51,8 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   override init(parameters: GroupPanelPartInitParameters): void {
     const instance = parameters.params?.instance;
     this.instance = typeof instance === "string" ? instance : undefined;
+    const resume = parameters.params?.resume;
+    this.resume = resume === "pick" || resume === "last" ? resume : undefined;
     super.init(parameters);
   }
 
@@ -57,10 +67,41 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
     );
     this.view = view;
     parent.appendChild(view.element);
+    const menu = this.resume === "pick" ? this._register(new AgentMenu(service)) : null;
+    if (menu !== null) {
+      view.element.hidden = true;
+      parent.appendChild(menu.element);
+    }
+    this._register(
+      service.onDidChangeSession(() => {
+        if (menu !== null) {
+          menu.element.remove();
+          view.element.hidden = false;
+        }
+        if (this.resume !== undefined) {
+          this.resume = undefined;
+          this.panelApi?.updateParameters({ instance: this.instance, resume: undefined });
+        }
+      }),
+    );
     this._register(
       service.onDidChangeAgents((agents) => {
-        if (agents.length > 0 && service.session === null) {
-          const target = agents.includes("chat") ? "chat" : agents[0]!;
+        const target = defaultAgent(agents);
+        if (this.resume === undefined && target !== undefined && service.session === null) {
+          service.launch(target);
+        }
+      }),
+    );
+    this._register(
+      service.onDidChangeResumable((resumable) => {
+        if (this.resume !== "last" || service.session !== null) {
+          return;
+        }
+        const newest = resumable[0];
+        const target = defaultAgent(service.agents);
+        if (newest !== undefined) {
+          service.resume(newest.session);
+        } else if (target !== undefined) {
           service.launch(target);
         }
       }),

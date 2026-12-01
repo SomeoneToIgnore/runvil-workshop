@@ -60,11 +60,13 @@ function check(name, condition) {
 // The scripted delegate: the AgentSessionService slice the menu reads.
 function makeDelegate(agents = []) {
   const changed = new Emitter();
+  const resumableChanged = new Emitter();
   const errors = new Emitter();
   return {
     agents,
     onDidChangeAgents: changed.event,
     resumable: [],
+    onDidChangeResumable: resumableChanged.event,
     resumed: [],
     onError: errors.event,
     launched: [],
@@ -79,7 +81,7 @@ function makeDelegate(agents = []) {
     },
     pushResumable(list) {
       this.resumable = list;
-      changed.fire(this.agents);
+      resumableChanged.fire(list);
     },
     push(list) {
       this.agents = list;

@@ -536,13 +536,12 @@ impl AgentSessions {
         let directory = self.inner.journals.clone();
         let found = tokio::task::spawn_blocking(move || journal_files(&directory))
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|files| self.inner.conversations.get(&files.id).is_none());
-        let (expired, kept) = found.partition::<Vec<_>, _>(|files| {
-            SystemTime::now()
-                .duration_since(files.touched)
-                .is_ok_and(|age| age > JOURNAL_RETENTION)
+            .unwrap_or_default();
+        let (expired, kept) = found.into_iter().partition::<Vec<_>, _>(|files| {
+            self.inner.conversations.get(&files.id).is_none()
+                && SystemTime::now()
+                    .duration_since(files.touched)
+                    .is_ok_and(|age| age > JOURNAL_RETENTION)
         });
         if !expired.is_empty() {
             {

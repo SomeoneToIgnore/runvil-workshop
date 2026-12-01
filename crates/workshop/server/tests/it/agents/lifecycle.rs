@@ -269,6 +269,21 @@ async fn a_closed_conversation_resumes_from_its_journal_in_a_new_server() {
     answer(&mut socket, "ping").await;
     let live = collect_turn(&mut socket).await;
     let pending = next_wait(&mut socket).await;
+    let mut other = JsonSocket::connect(&format!("{base}/agents/ws")).await;
+    assert_eq!(
+        other.recv_json().await["resumable"],
+        json!([{ "session": session, "agent": "echo", "title": "ping" }]),
+        "a running conversation is listed too"
+    );
+    other
+        .send_json(&json!({ "type": "resume", "session": session }))
+        .await;
+    assert_eq!(
+        other.recv_json().await["session"],
+        session,
+        "a resume of a running conversation attaches to it"
+    );
+    other.close().await;
     socket.close().await;
     assert!(state.agents().close(&session), "the session closes");
 
