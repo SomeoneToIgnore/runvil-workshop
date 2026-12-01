@@ -61,7 +61,7 @@ async fn a_live_chat_wait_answers_on_the_replacement_port_and_key() {
     );
     assert_eq!(
         server.state.agents().run_id(&session),
-        Some(workshop_run_log::RunId::from_raw(1)),
+        Some(runvil::harness::RunId::from_raw(1)),
         "the replacement keeps the conversation's one run, the first the log began"
     );
     socket.close().await;

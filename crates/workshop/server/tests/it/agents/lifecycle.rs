@@ -2,9 +2,8 @@
 //! ordering with the backoff reset, a close ending a waiting session, a
 //! program that returns framing its run's end and refusing a later
 //! message, a terminal agent failure and a parse failure each surfacing
-//! as an error frame, and the run log under the state directory.
-
-use workshop_run_log::{RunId, RunLog};
+//! as an error frame, and a closed conversation resuming from its journal
+//! under the state directory.
 
 use super::*;
 
@@ -100,7 +99,7 @@ async fn status_frames_fire_in_order_and_a_completed_reply_resets_the_backoff() 
 }
 
 #[tokio::test]
-async fn a_close_ends_a_waiting_session_and_cancels_its_run() {
+async fn a_close_ends_a_waiting_session_at_once() {
     let (base, _dir, state) = spawn_agent_server().await;
     let mut socket = connect(&base).await;
     let session = launch_echo(&mut socket).await;
@@ -114,15 +113,6 @@ async fn a_close_ends_a_waiting_session_and_cancels_its_run() {
     assert!(
         state.agents().run_id(&session).is_none(),
         "a closed session leaves the registry at once"
-    );
-    let canceled = socket
-        .recv_until(Duration::from_secs(10), |frame| frame["type"] == "error")
-        .await;
-    assert!(
-        canceled["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("canceled")),
-        "the client learns the waiting run was canceled: {canceled}"
     );
     assert!(
         !state.agents().close(&session),
@@ -264,44 +254,60 @@ async fn an_agent_that_fails_to_parse_reaches_the_socket_as_an_error_frame() {
 }
 
 #[tokio::test]
-async fn a_launched_run_is_recorded_in_the_run_log_under_the_state_directory() {
-    let (base, dir, state) = spawn_agent_server().await;
-    let log_file = dir.path().join("harness").join("runs.db");
+async fn a_closed_conversation_resumes_from_its_journal_in_a_new_server() {
+    let gateway = echo_gateway().await;
+    let (base, dir, state) = spawn_agent_server_for_gateway(gateway.clone()).await;
     assert!(
-        !log_file.exists(),
-        "the server opens no run log until a run starts"
+        !dir.path().join("harness").join("conversations").exists(),
+        "the server opens no journal until a run starts"
     );
     let mut socket = connect(&base).await;
     let session = launch_echo(&mut socket).await;
-    next_wait(&mut socket).await;
+    let opening = next_wait(&mut socket).await;
     answer(&mut socket, "ping").await;
-    let turn = collect_turn(&mut socket).await;
-    assert_eq!(delta_text(&turn), "echo:ping");
+    let live = collect_turn(&mut socket).await;
+    let pending = next_wait(&mut socket).await;
+    socket.close().await;
     assert!(state.agents().close(&session), "the session closes");
 
-    // The first run in a fresh log is run 1. Its end is the last write,
-    // so the row reads closed once the run has been recorded whole.
-    let run = RunId::from_raw(1);
-    let (log, row) = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(log) = RunLog::open(&log_file).await
-                && let Ok(row) = log.run(run).await
-                && row.result.is_some()
-            {
-                return (log, row);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the run is recorded and closed within the deadline");
-    assert_eq!(row.agent, "echo", "Workshop writes the launched agent");
-    let events = log.transcript(run).await.expect("the events read back");
-    assert!(
-        events
-            .iter()
-            .any(|stored| stored.record.payload.to_string().contains("echo:ping")),
-        "the recorded events hold the reply: {events:?}"
+    let (base, state) = serve_agents_in(&gateway, dir.path()).await;
+    state
+        .agents()
+        .resume(&session)
+        .await
+        .expect("a close leaves the run open in its journal");
+    let mut socket = connect(&base).await;
+    socket
+        .send_json(&json!({ "type": "attach", "session": session }))
+        .await;
+    assert_eq!(socket.recv_json().await["type"], "agent_session");
+    let replayed = collect_turn(&mut socket).await;
+    assert_eq!(
+        events_of(&replayed.waits),
+        events_of(&[opening]),
+        "the replay opens with the wait the first message answered"
+    );
+    assert_eq!(
+        events_of(&replayed.events),
+        events_of(&live.events),
+        "the journal replays the turn's events as they were"
+    );
+    assert_eq!(
+        next_wait(&mut socket).await["event"],
+        pending["event"],
+        "the replay ends on the agent's wait for its next message"
+    );
+
+    answer(&mut socket, "pong").await;
+    let turn = collect_turn(&mut socket).await;
+    assert_eq!(
+        delta_text(&turn),
+        "echo:pong",
+        "the resumed run goes on live"
     );
     socket.close().await;
+}
+
+fn events_of(frames: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    frames.iter().map(|frame| &frame["event"]).collect()
 }

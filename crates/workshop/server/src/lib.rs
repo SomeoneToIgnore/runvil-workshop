@@ -14,8 +14,8 @@
 //! which serves the `/agents/ws` agent-session socket and the
 //! `/v1/models` catalog relay, owns that socket's wire frames in
 //! `agents::wire`, builds each conversation's run over `workshop-agents`,
-//! the conversation layer, and records every run in the run log of
-//! `workshop-run-log`), the `/ws` workshop socket in
+//! the conversation layer, and records each conversation's run in its
+//! own journal of `run-journal`), the `/ws` workshop socket in
 //! `workshop_socket` (the two sockets share `websocket`), the
 //! domain services (`workshop-gateway`, `workshop-status`,
 //! `workshop-menu`), and the vocabulary crates (`workshop-protocol`,
@@ -81,7 +81,7 @@ mod workshop_socket;
 #[doc(hidden)]
 pub mod fixtures;
 
-pub use agents::{PluginListing, list_plugin_dir};
+pub use agents::{PluginListing, ResumeRefusal, list_plugin_dir};
 pub use app::{AppState, router};
 pub use serve::{ServerHandle, SpawnError, Termination, spawn};
 pub use workshop_gateway::discovery;

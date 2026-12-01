@@ -134,8 +134,8 @@ impl Conversation {
     }
 
     /// Where the run stands: [`SessionState::Alive`] until a close,
-    /// [`SessionState::Closing`] while a close drains the run, and
-    /// [`SessionState::Closed`] once the run has ended.
+    /// [`SessionState::Closing`] while a close drops the run, and
+    /// [`SessionState::Closed`] once the run has ended or been dropped.
     #[must_use]
     pub fn state(&self) -> SessionState {
         *self.core.state.borrow()
@@ -207,18 +207,13 @@ impl Conversation {
         }
     }
 
-    /// Cancels the run for good: the state is `Closing` at once, every
-    /// effect in flight is answered `Dropped`, and the state is `Closed`
-    /// once the run has ended. A close before the run is handed its
-    /// Harness ends that run before it begins. Idempotent.
+    /// Drops the run in this process and records no end of it: the state
+    /// is `Closing` at once and `Closed` once the run is dropped.
+    /// Idempotent.
     pub fn close(&self) {
-        let control = lock(&self.core.control);
         self.core
             .state
             .send_modify(|state| *state = state.canceled());
-        if let Some(control) = control.as_ref() {
-            control.cancel();
-        }
     }
 
     /// Resolves once a close has been requested.
@@ -247,17 +242,37 @@ impl Conversation {
     /// its located message; no run is recorded.
     ///
     /// The run's Harness control is held while the run goes on, so the
-    /// operator's messages, a stop, and a close reach the run. The
+    /// operator's messages and a stop reach the run. The
     /// conversation ends with its run, or with the parse failure.
     pub async fn run(&self, host: Arc<Host>, name: &str, setup: RunSetup) {
         let parse_host = Arc::clone(&host);
         let parse_name = name.to_owned();
-        let parsed = match task::spawn_blocking(move || parse_host.parse(&parse_name)).await {
-            Ok(parsed) => parsed.map_err(|error| error.located_message()),
-            Err(join) => Err(format!("the agent could not be parsed: {join}")),
-        };
-        let prompt = match parsed {
-            Ok(prompt) => prompt,
+        self.run_harness(async move {
+            let prompt = match task::spawn_blocking(move || parse_host.parse(&parse_name)).await {
+                Ok(parsed) => parsed.map_err(|error| error.located_message()),
+                Err(join) => Err(format!("the agent could not be parsed: {join}")),
+            }?;
+            Ok(Harness::new(host, prompt, setup))
+        })
+        .await;
+    }
+
+    /// Makes the Harness `harness` resolves to and runs it, or reports
+    /// the message of a Harness that could not be made as a run failure.
+    /// A close drops both the making and the run, and the conversation
+    /// ends with no report.
+    pub async fn run_harness(&self, harness: impl Future<Output = Result<Harness, String>>) {
+        tokio::select! {
+            biased;
+            () = self.closing() => {}
+            () = self.make_and_run(harness) => {}
+        }
+        self.end();
+    }
+
+    async fn make_and_run(&self, harness: impl Future<Output = Result<Harness, String>>) {
+        let harness = match harness.await {
+            Ok(harness) => harness,
             Err(message) => {
                 tracing::warn!(
                     conversation = %self.core.id,
@@ -266,18 +281,10 @@ impl Conversation {
                     "agent failed to parse"
                 );
                 self.report(FailureKind::RunFailed, message);
-                self.end();
                 return;
             }
         };
-        let harness = Harness::new(host, prompt, setup);
-        {
-            let mut control = lock(&self.core.control);
-            let held = control.insert(harness.control());
-            if self.state() != SessionState::Alive {
-                held.cancel();
-            }
-        }
+        *lock(&self.core.control) = Some(harness.control());
         let failure = match harness.run().await {
             Ok(report) => {
                 self.note_run(report.run_id);
@@ -307,7 +314,6 @@ impl Conversation {
             );
             self.report(FailureKind::RunFailed, message);
         }
-        self.end();
     }
 
     /// Broadcasts one live piece of the run's round `round` as a

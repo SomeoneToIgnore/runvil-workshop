@@ -12,6 +12,7 @@
     reason = "test helpers fail by panicking with the invariant named"
 )]
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,11 +90,14 @@ fn record_request(requests: &Mutex<Vec<serde_json::Value>>, body: &str) {
 /// base `ws://` URL, the tempdir keeping the state alive, and the shared
 /// state handle.
 async fn spawn_agent_server() -> (String, tempfile::TempDir, AppState) {
-    let base_url = spawn_gateway(with_typed_catalog(
+    spawn_agent_server_for_gateway(echo_gateway().await).await
+}
+
+async fn echo_gateway() -> String {
+    spawn_gateway(with_typed_catalog(
         Router::new().route("/v1/chat/completions", post(echo_completions)),
     ))
-    .await;
-    spawn_agent_server_for_gateway(base_url).await
+    .await
 }
 
 /// Binds the workshop router to an injected Gateway endpoint.
@@ -102,13 +106,18 @@ async fn spawn_agent_server_for_gateway(base_url: String) -> (String, tempfile::
     let agents_dir = dir.path().join("agents");
     std::fs::create_dir(&agents_dir).expect("the agents directory creates");
     std::fs::write(agents_dir.join("echo.md"), ECHO_MD).expect("the echo agent writes");
+    let (base, state) = serve_agents_in(&base_url, dir.path()).await;
+    (base, dir, state)
+}
+
+async fn serve_agents_in(base_url: &str, state_dir: &Path) -> (String, AppState) {
     let config = Config {
         agents: AgentsConfig {
-            path: agents_dir,
+            path: state_dir.join("agents"),
             plugins: Some(plugin_dir()),
             ..AgentsConfig::default()
         },
-        ..test_config(&base_url, dir.path())
+        ..test_config(base_url, state_dir)
     };
     let (state, base) = spawn_router(&config).await;
     // A run starts only once the retained catalog has a chat-capable
@@ -123,7 +132,7 @@ async fn spawn_agent_server_for_gateway(base_url: String) -> (String, tempfile::
         .menu()
         .set_selected("test-model")
         .expect("the selected model is in the retained catalog");
-    (base, dir, state)
+    (base, state)
 }
 
 /// Publishes `base_url` as the next complete Gateway generation.

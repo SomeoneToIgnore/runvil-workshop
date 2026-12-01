@@ -1,14 +1,14 @@
 //! The file gates: the tools a model calls change the files of the chat's
 //! run. The file tools make, edit, and delete a file, and the shell makes
 //! one that the file tools read. The transcript and the model's next
-//! request hold each answer, and the run log holds each file operation as
+//! request hold each answer, and the journal holds each file operation as
 //! an effect that names its tool call. The server gives a run's
 //! filesystem no policy of its own, so the default one, `AllowAll`,
 //! admits each change, and no call here waits for an approval.
 
 use std::collections::HashSet;
 
-use workshop_run_log::{RecordFilter, RecordKind};
+use runvil::harness::RecordKind;
 
 use super::*;
 use crate::agents::Turn;
@@ -141,7 +141,7 @@ async fn run_turn(server: &GateServer, socket: &mut JsonSocket, text: &str) -> (
 /// makes a file under a directory that is absent, its `StrReplace` edits
 /// the file, and its `Delete` removes it: the `Read` after the edit
 /// answers the edited text, and the `ListDir` after the removal lists the
-/// directory without the file. The run log holds the write as a `Vfs`
+/// directory without the file. The journal holds the write as a `Vfs`
 /// effect that names the `Write` call, with its answer, and every `Vfs`
 /// effect of the run names a tool call.
 #[tokio::test]
@@ -187,15 +187,11 @@ async fn gate_the_models_file_tool_calls_change_a_file_of_the_run() {
         .run_id(&session)
         .expect("the chat's run has begun");
     assert!(server.state.agents().close(&session), "the session closes");
-    let records = closed_run_log(&server, run)
-        .await
-        .records(run, RecordFilter::default())
-        .await
-        .expect("the records read back");
+    let records = conversation_records(&server, &session, run).await;
     let effects: Vec<(u64, &serde_json::Value)> = records
         .iter()
-        .filter(|stored| stored.record.kind == RecordKind::Effect)
-        .filter_map(|stored| Some((stored.record.effect_id?, &stored.record.payload)))
+        .filter(|record| record.kind == RecordKind::Effect)
+        .filter_map(|record| Some((record.effect_id?, &record.payload)))
         .collect();
     let calls: HashSet<u64> = effects
         .iter()
@@ -231,10 +227,10 @@ async fn gate_the_models_file_tool_calls_change_a_file_of_the_run() {
         json!({ "call": write_call, "op": { "Write": { "path": NOTE, "contents": TEXT } } }),
         "the effect holds the operation with the text the model wrote"
     );
-    let answered = records.iter().any(|stored| {
-        stored.record.kind == RecordKind::Answer
-            && stored.record.effect_id == Some(*write_effect)
-            && stored.record.payload.pointer("/VfsReceipt/Ok").is_some()
+    let answered = records.iter().any(|record| {
+        record.kind == RecordKind::Answer
+            && record.effect_id == Some(*write_effect)
+            && record.payload.pointer("/VfsReceipt/Ok").is_some()
     });
     assert!(answered, "the log holds the answer of the write, a success");
     socket.close().await;

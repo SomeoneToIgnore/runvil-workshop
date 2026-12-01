@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use workshop_gateway::{GatewayBinding, GatewayHandles, GatewayHealth};
 use workshop_registry::{Registration, Registry};
 
-use super::{WEB_LIBRARY, assert_no_failures, plugin_dir_of, run_prompt, serving};
-use crate::agents::{reachable_gateway, server_host};
+use super::{WEB_LIBRARY, assert_no_failures, plugin_dir_of, run_prompt, served, serving};
+use crate::agents::reachable_gateway;
 use crate::app::test_helpers::spawn_gateway;
 
 /// The base URL of a gateway that a test registers and never calls.
@@ -174,8 +174,8 @@ async fn a_prompts_web_search_asks_the_gateway_registered_when_the_search_starts
     let second = spawn_gateway(searching_gateway("second-key", "Second")).await;
     let (registry, binding, _health, _guard) = registry_with_gateway(&first, "first-key");
     let (dir, _library) = plugin_dir_of("searches-the-web", WEB_LIBRARY);
-    let host = server_host(serving(SEARCHES), &registry, None, Some(dir.path()));
-    assert_no_failures(&host);
+    let (host, reports) = served(serving(SEARCHES), &registry, None, Some(dir.path()));
+    assert_no_failures(&reports);
     // The Host is built under the first gateway, and the second replaces
     // it before any search starts.
     binding

@@ -8,10 +8,12 @@ use runvil::vfs::{Access, FileType, Origin, VfsError, VfsRef};
 use workshop_registry::Registry;
 use workshop_support::MountConfig;
 
-use crate::agents::tests::{BASHKIT_LIBRARY, STD_LIBRARY, plugin_dir_of, run_prompt_over, serving};
+use crate::agents::mounted as mount_configs;
+use crate::agents::tests::{
+    BASHKIT_LIBRARY, STD_LIBRARY, plugin_dir_of, run_prompt_over, server_host, serving,
+};
 #[cfg(windows)]
 use crate::agents::{C_DRIVE_MOUNT, C_DRIVE_SOURCE};
-use crate::agents::{mounted as mount_configs, server_host};
 
 type Outcome = Result<(), Box<dyn Error>>;
 

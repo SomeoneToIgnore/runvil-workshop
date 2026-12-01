@@ -20,8 +20,8 @@ use workshop_registry::Registry;
 use workshop_support::MountConfig;
 
 use super::{
-    PluginListing, SHIPPED_PACKS, agent_finder, holds, list_plugin_dir, live_pieces, mounted,
-    read_mcp_servers, resources, server_host, with_plugins,
+    PluginListing, PluginPacks, SHIPPED_PACKS, agent_finder, list_plugin_dir, live_pieces, mounted,
+    read_mcp_servers, resources, with_plugins,
 };
 
 #[path = "bindings-tests.rs"]
@@ -52,14 +52,12 @@ pub(super) fn serving(source: impl Into<String>) -> Arc<dyn PromptFinder> {
     Arc::new(move |_: &str| -> Result<String, Error> { Ok(source.clone()) })
 }
 
-fn directory_report(host: &Host) -> &PluginReport {
-    host.plugin_reports()
-        .last()
-        .expect("the Host names a Plugin directory")
+fn directory_report(reports: &[PluginReport]) -> &PluginReport {
+    reports.last().expect("the server names a Plugin directory")
 }
 
-fn loaded(host: &Host) -> Vec<&str> {
-    directory_report(host)
+fn loaded(reports: &[PluginReport]) -> Vec<&str> {
+    directory_report(reports)
         .plugins()
         .iter()
         .map(|plugin| plugin.name())
@@ -67,11 +65,42 @@ fn loaded(host: &Host) -> Vec<&str> {
 }
 
 #[track_caller]
-fn assert_no_failures(host: &Host) {
-    let failures = directory_report(host).failures();
+pub(super) fn assert_no_failures(reports: &[PluginReport]) {
+    let failures = directory_report(reports).failures();
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+pub(super) fn served(
+    prompts: Arc<dyn PromptFinder>,
+    registry: &Registry,
+    mcp: Option<&Path>,
+    plugins: Option<&Path>,
+) -> (Arc<Host>, Vec<PluginReport>) {
+    let (packs, reports) = with_plugins(&resources(registry), read_mcp_servers(mcp), plugins);
+    (host_of(packs, prompts), reports)
+}
+
+pub(super) fn server_host(
+    prompts: Arc<dyn PromptFinder>,
+    registry: &Registry,
+    mcp: Option<&Path>,
+    plugins: Option<&Path>,
+) -> Arc<Host> {
+    served(prompts, registry, mcp, plugins).0
+}
+
+fn host_of(packs: PluginPacks, prompts: Arc<dyn PromptFinder>) -> Arc<Host> {
+    Host::builder(prompts)
+        .with_rust_plugin(move |registry| {
+            *registry = packs.registry()?;
+            Ok(())
+        })
+        .build()
+}
+
+fn holds(host: &Host, pack: &str) -> bool {
+    host.packs().any(|info| info.fqn == pack)
+}
 async fn run_prompt(host: Arc<Host>) -> Result<Result<String, Error>, String> {
     run_prompt_over(host, VfsRef::default()).await
 }
@@ -188,15 +217,15 @@ async fn prompts_declaring_available_packs_prepare_and_run() {
     for &(label, pack, library, expected_plugin) in CASES {
         let dir = library.map(|lib| plugin_dir_of(label, lib));
         let plugin_path = dir.as_ref().map(|(d, _)| d.path());
-        let host = server_host(
+        let (host, reports) = served(
             serving(requiring(pack)),
             &Registry::new(),
             None,
             plugin_path,
         );
         if let Some(plugin) = expected_plugin {
-            assert_no_failures(&host);
-            assert_eq!(loaded(&host), [plugin], "{label}");
+            assert_no_failures(&reports);
+            assert_eq!(loaded(&reports), [plugin], "{label}");
         }
         assert_eq!(
             run_prompt(host).await,
@@ -294,12 +323,8 @@ async fn the_servers_value_is_the_mcp_packs_server_list() {
     for &(label, raw) in INVALID_SERVERS {
         let servers: serde_json::Value =
             serde_json::from_str(raw).unwrap_or_else(|e| panic!("{label}: valid JSON: {e}"));
-        let host = with_plugins(
-            serving(requiring("mcp")),
-            resources(&Registry::new()),
-            servers,
-            None,
-        );
+        let (packs, _) = with_plugins(&resources(&Registry::new()), servers, None);
+        let host = host_of(packs, serving(requiring("mcp")));
         let Err(message) = run_prompt(host).await else {
             panic!("{label}: the Host refuses the prompt as it parses");
         };
@@ -313,8 +338,8 @@ async fn the_servers_value_is_the_mcp_packs_server_list() {
 #[test]
 fn a_plugin_directory_loads_the_std_plugin_from_its_library() {
     let (dir, library) = plugin_dir("loads-std");
-    let host = server_host(serving(""), &Registry::new(), None, Some(dir.path()));
-    let report = directory_report(&host);
+    let (_host, reports) = served(serving(""), &Registry::new(), None, Some(dir.path()));
+    let report = directory_report(&reports);
     assert!(report.failures().is_empty(), "{:?}", report.failures());
     let [plugin] = report.plugins() else {
         panic!("one library loads one Plugin: {:?}", report.plugins());
@@ -332,8 +357,8 @@ fn a_file_that_is_no_library_is_reported_and_the_std_plugin_still_loads() {
     let (dir, _library) = plugin_dir("reports-a-bad-file");
     let bad = dir.path().join(format!("a-text-file.{DLL_EXTENSION}"));
     std::fs::write(&bad, "not a library").expect("write fixture");
-    let host = server_host(serving(""), &Registry::new(), None, Some(dir.path()));
-    let report = directory_report(&host);
+    let (_host, reports) = served(serving(""), &Registry::new(), None, Some(dir.path()));
+    let report = directory_report(&reports);
 
     assert_eq!(report.plugins().len(), 1, "{:?}", report.plugins());
     let [failure] = report.failures() else {
@@ -379,17 +404,13 @@ fn a_listing_names_each_plugin_that_loads_and_each_library_that_does_not() {
 #[test]
 fn a_plugin_directory_that_does_not_exist_loads_nothing() {
     let (dir, _library) = plugin_dir("missing-directory");
-    let host = server_host(
+    let (_host, reports) = served(
         serving(""),
         &Registry::new(),
         None,
         Some(&dir.path().join("absent")),
     );
-    assert!(
-        host.plugin_reports().is_empty(),
-        "{:?}",
-        host.plugin_reports()
-    );
+    assert!(reports.is_empty(), "{reports:?}");
 }
 
 #[test]
@@ -397,10 +418,10 @@ fn a_plugin_directory_that_cannot_be_read_is_a_failure_and_the_host_is_built() {
     let dir = plugin_dir_with("cannot-be-read", &[]);
     let file = dir.path().join("plugins");
     std::fs::write(&file, "not a directory").expect("write fixture");
-    let host = server_host(serving(""), &Registry::new(), None, Some(&file));
+    let (host, reports) = served(serving(""), &Registry::new(), None, Some(&file));
 
-    let [report] = host.plugin_reports() else {
-        panic!("the directory is the one step: {:?}", host.plugin_reports());
+    let [report] = reports.as_slice() else {
+        panic!("the directory is the one step: {reports:?}");
     };
     assert!(report.plugins().is_empty(), "{:?}", report.plugins());
     let [failure] = report.failures() else {
@@ -448,13 +469,13 @@ const READS_AND_CHANGES: &str = "---\nname: changes\ndescription: reads and chan
 #[tokio::test]
 async fn a_prompt_reads_and_changes_files_of_its_run_through_the_std_library_plugin() {
     let (dir, _library) = plugin_dir("reads-and-changes");
-    let host = server_host(
+    let (host, reports) = served(
         serving(READS_AND_CHANGES),
         &Registry::new(),
         None,
         Some(dir.path()),
     );
-    assert_no_failures(&host);
+    assert_no_failures(&reports);
 
     let vfs = VfsRef::default();
     let seed = vfs.acquire(Origin::new("seed")).expect("acquire");
@@ -485,12 +506,9 @@ async fn a_prompt_reads_and_changes_files_of_its_run_through_the_std_library_plu
 
 #[tokio::test]
 async fn without_a_plugin_directory_a_prompt_requiring_a_shipped_pack_is_refused() {
-    for pack in ["std", "bash", "web"] {
-        let host = server_host(serving(requiring(pack)), &Registry::new(), None, None);
-        let [mcp] = host.plugin_reports() else {
-            panic!("{pack}: {:?}", host.plugin_reports());
-        };
-        assert!(mcp.plugins().is_empty(), "{pack}: {:?}", mcp.plugins());
+    for pack in ["std", "bash", "web", "urls"] {
+        let (host, reports) = served(serving(requiring(pack)), &Registry::new(), None, None);
+        assert!(reports.is_empty(), "{pack}: {reports:?}");
 
         let Err(message) = run_prompt(host).await else {
             panic!("{pack}: the Host refuses the prompt as it parses");
@@ -513,14 +531,14 @@ const RUNS_A_COMMAND: &str = "---\nname: shells\ndescription: runs a command\nru
 #[tokio::test]
 async fn a_prompt_runs_a_command_over_its_runs_files_through_the_bashkit_library_plugin() {
     let (dir, _library) = plugin_dir_of("runs-a-command", BASHKIT_LIBRARY);
-    let host = server_host(
+    let (host, reports) = served(
         serving(RUNS_A_COMMAND),
         &Registry::new(),
         None,
         Some(dir.path()),
     );
-    assert_no_failures(&host);
-    assert_eq!(loaded(&host), ["bashkit"]);
+    assert_no_failures(&reports);
+    assert_eq!(loaded(&reports), ["bashkit"]);
 
     let vfs = VfsRef::default();
     vfs.acquire(Origin::new("seed"))
@@ -638,8 +656,8 @@ async fn the_urls_plugin_native_prelude_runs_in_a_section_vm() {
         return rt .. '|' .. norm .. '|' .. res\n\
         ```\n";
     let (dir, _library) = plugin_dir_of("urls-prelude", URLS_LIBRARY);
-    let host = server_host(serving(source), &Registry::new(), None, Some(dir.path()));
-    assert_no_failures(&host);
+    let (host, reports) = served(serving(source), &Registry::new(), None, Some(dir.path()));
+    assert_no_failures(&reports);
     assert_eq!(
         run_prompt(host).await,
         Ok(Ok(

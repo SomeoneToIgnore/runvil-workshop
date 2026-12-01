@@ -76,7 +76,7 @@ async fn a_completed_report_reports_nothing_and_ends_the_conversation() {
 }
 
 #[tokio::test]
-async fn a_close_while_the_agent_waits_on_its_inbox_cancels_the_run_and_reports_the_cancel() {
+async fn a_close_while_the_agent_waits_on_its_inbox_drops_the_run_and_records_no_end() {
     let mut fx = ConversationFixture::open("receive");
     let run = fx.start_until_waiting(prompt(RECEIVES)).await;
 
@@ -87,10 +87,10 @@ async fn a_close_while_the_agent_waits_on_its_inbox_cancels_the_run_and_reports_
     assert_eq!(fx.conversation.state(), SessionState::Closing);
     ConversationFixture::finish(run).await;
 
-    assert_eq!(fx.failure_kinds(), [FailureKind::Canceled]);
+    assert!(fx.reports().is_empty(), "a close is never an error");
     assert_eq!(fx.conversation.state(), SessionState::Closed);
     assert!(!fx.conversation.send_input("after the close".to_owned()));
-    assert!(matches!(fx.result(), Some(Err(error)) if error.is_canceled()));
+    assert_eq!(fx.result(), None, "the run stays open");
     assert!(
         !fx.table.close(fx.conversation.id()),
         "second close is a no-op"
@@ -98,17 +98,14 @@ async fn a_close_while_the_agent_waits_on_its_inbox_cancels_the_run_and_reports_
 }
 
 #[tokio::test]
-async fn a_close_before_the_run_starts_ends_its_recorded_run_canceled() {
+async fn a_close_before_the_run_starts_begins_no_run() {
     let mut fx = ConversationFixture::open("early");
     fx.conversation.close();
     fx.run_to_end(prompt("return 'never'")).await;
 
-    assert!(matches!(fx.result(), Some(Err(error)) if error.is_canceled()));
-    assert!(
-        fx.recorder.records(fx.run_id()).is_empty(),
-        "ended before starting"
-    );
-    assert_eq!(fx.failure_kinds(), [FailureKind::Canceled]);
+    assert_eq!(fx.conversation.run_id(), None, "no run began");
+    assert_eq!(fx.recorder.meta(RunId::from_raw(1)), None);
+    assert!(fx.reports().is_empty(), "a close is never an error");
     assert_eq!(fx.conversation.state(), SessionState::Closed);
 }
 
