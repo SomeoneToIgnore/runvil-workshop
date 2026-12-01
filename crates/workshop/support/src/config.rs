@@ -11,8 +11,15 @@
 //! plainly), and an empty `gateway.api_key` omits the `Authorization`
 //! header.
 
+use std::env::{self, VarError};
+use std::error::Error;
 use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use toml::Value;
 
 /// Address the workshop server binds to when no override is given.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7910";
@@ -21,7 +28,7 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:7910";
 pub const DEFAULT_CONFIG_PATH: &str = "workshop.toml";
 
 /// Workshop server configuration loaded from `workshop.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Connection settings for the Runvil gateway.
@@ -45,8 +52,8 @@ impl Config {
     /// whose value is not valid Unicode, and [`ConfigError::Interpolation`]
     /// if a `${...}` is malformed.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(path).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
+        let raw = fs::read_to_string(path).map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
                 ConfigError::NotFound {
                     path: path.to_path_buf(),
                 }
@@ -72,11 +79,10 @@ impl Config {
     }
 
     fn parse(raw: &str, path: Option<&Path>) -> Result<Self, ConfigError> {
-        let mut document: toml::Value =
-            toml::from_str(raw).map_err(|source| ConfigError::Parse {
-                path: path.map(Path::to_path_buf),
-                source: Box::new(source),
-            })?;
+        let mut document: Value = toml::from_str(raw).map_err(|source| ConfigError::Parse {
+            path: path.map(Path::to_path_buf),
+            source: Box::new(source),
+        })?;
         interpolate_value(&mut document)?;
         let mut config: Self = document.try_into().map_err(|source| ConfigError::Parse {
             path: path.map(Path::to_path_buf),
@@ -113,7 +119,7 @@ impl Config {
 
 /// Gateway connection settings: where the gateway listens and how to
 /// authenticate to it.
-#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct GatewayConfig {
     /// Base URL of the gateway, for example `http://127.0.0.1:8081`. Empty
     /// leaves the endpoint to resolution: it attaches through the gateway
@@ -125,7 +131,7 @@ pub struct GatewayConfig {
 
 // Manual so the bearer key is never written to logs.
 impl fmt::Debug for GatewayConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GatewayConfig")
             .field("base_url", &self.base_url)
             .field("api_key", &"<redacted>")
@@ -134,7 +140,7 @@ impl fmt::Debug for GatewayConfig {
 }
 
 /// HTTP server settings.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     /// Address the workshop server binds to.
@@ -157,7 +163,7 @@ impl Default for ServerConfig {
 }
 
 /// Agent prompt discovery settings.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct AgentsConfig {
     /// Directory whose `.md` files are the launchable agent prompts,
@@ -215,7 +221,7 @@ pub enum ConfigError {
         path: PathBuf,
         /// The underlying I/O error.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// The configuration was not valid TOML or did not match the schema.
@@ -226,7 +232,7 @@ pub enum ConfigError {
         path: Option<PathBuf>,
         /// The underlying TOML error, boxed to hide the dependency type.
         #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: Box<dyn Error + Send + Sync>,
     },
 
     /// A `${VAR}` named an environment variable whose value is not valid
@@ -248,65 +254,63 @@ fn parse_location(path: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
-/// Expands `${VAR}` from the environment; `$$` is a literal `$`. An unset
-/// variable expands to the empty string; a variable whose value is not
-/// valid Unicode is an error.
-fn interpolate(input: &str) -> Result<String, ConfigError> {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '$' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('$') => {
-                chars.next();
-                out.push('$');
-            }
-            Some('{') => {
-                chars.next();
-                let mut name = String::new();
-                let mut closed = false;
-                for nc in chars.by_ref() {
-                    if nc == '}' {
-                        closed = true;
-                        break;
-                    }
-                    name.push(nc);
-                }
-                if !closed {
-                    return Err(ConfigError::Interpolation(
-                        "unclosed ${...} interpolation".to_string(),
-                    ));
-                }
-                match std::env::var(&name) {
-                    Ok(value) => out.push_str(&value),
-                    Err(std::env::VarError::NotPresent) => {}
-                    Err(std::env::VarError::NotUnicode(_)) => {
-                        return Err(ConfigError::UnresolvedVar(name.clone()));
-                    }
-                }
-            }
-            _ => out.push('$'),
-        }
-    }
-    Ok(out)
-}
-
 /// Recursively interpolates `${VAR}` in every string leaf of a TOML value,
-/// leaving keys and non-string scalars untouched.
-fn interpolate_value(value: &mut toml::Value) -> Result<(), ConfigError> {
+/// leaving keys and non-string scalars untouched. `$$` is a literal `$`, an
+/// unset variable expands to the empty string, and a variable whose value is
+/// not valid Unicode is an error.
+fn interpolate_value(value: &mut Value) -> Result<(), ConfigError> {
     match value {
-        toml::Value::String(text) => {
-            *text = interpolate(text)?;
+        Value::String(text) => {
+            if !text.contains('$') {
+                return Ok(());
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c != '$' {
+                    out.push(c);
+                    continue;
+                }
+                match chars.peek() {
+                    Some('$') => {
+                        chars.next();
+                        out.push('$');
+                    }
+                    Some('{') => {
+                        chars.next();
+                        let mut name = String::new();
+                        let mut closed = false;
+                        for nc in chars.by_ref() {
+                            if nc == '}' {
+                                closed = true;
+                                break;
+                            }
+                            name.push(nc);
+                        }
+                        if !closed {
+                            return Err(ConfigError::Interpolation(
+                                "unclosed ${...} interpolation".to_string(),
+                            ));
+                        }
+                        match env::var(&name) {
+                            Ok(value) => out.push_str(&value),
+                            Err(VarError::NotPresent) => {}
+                            Err(VarError::NotUnicode(_)) => {
+                                return Err(ConfigError::UnresolvedVar(name));
+                            }
+                        }
+                    }
+                    _ => out.push('$'),
+                }
+            }
+            *text = out;
         }
-        toml::Value::Array(items) => {
+        Value::Array(items) => {
             for item in items {
                 interpolate_value(item)?;
             }
         }
-        toml::Value::Table(table) => {
+        Value::Table(table) => {
             for (_, entry) in table.iter_mut() {
                 interpolate_value(entry)?;
             }

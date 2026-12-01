@@ -10,7 +10,7 @@ use tower::ServiceExt as _;
 use workshop_gateway::{GatewayBinding, GatewayHandles, GatewayHealth};
 use workshop_registry::{Registration, Registry};
 
-use crate::agents::state::routes;
+use crate::agents::routes;
 
 const CATALOG: &str = r#"{"object":"list","data":[{"id":"test-model","object":"model","created":1,"owned_by":"runvil"}]}"#;
 const UPSTREAM_ERROR: &str =
@@ -35,7 +35,7 @@ async fn spawn_gateway(app: Router) -> String {
 /// through, the push sinks unregistered (pushes are graceful no-ops),
 /// the state directory a fresh tempdir returned alongside so it outlives
 /// the test.
-fn state_for(base_url: &str) -> (SessionsState, tempfile::TempDir, Registration) {
+fn state_for(base_url: &str) -> (SocketState, tempfile::TempDir, Registration) {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let registry = Registry::new();
     let gateway = GatewayBinding::new(base_url, "test-key").expect("the binding builds");
@@ -43,7 +43,7 @@ fn state_for(base_url: &str) -> (SessionsState, tempfile::TempDir, Registration)
         &registry,
         GatewayHandles::new(gateway, GatewayHealth::new()),
     );
-    let state = SessionsState::new(registry, |_| true);
+    let state = SocketState::new(registry, |_| true);
     (state, dir, guard)
 }
 

@@ -1,61 +1,61 @@
 //! The stored form of a run's result: the raw columns `end_run` writes,
 //! and the rows `run` refuses because they fit no result.
 
-// clippy.toml's allow-unwrap-in-tests covers #[test] functions only, not
-// the helpers they share; failing a test by panicking is what these are for.
-#![expect(
-    clippy::unwrap_used,
-    reason = "test helpers fail by panicking with the failure shown"
-)]
-
 use std::num::NonZeroU32;
-use std::path::Path;
 
-use runvil::{Error, ErrorCode, RunSeed, SourceLoc, Timestamp};
-use workshop_run_log::{LogError, RunId, RunLog, RunMeta, RunRow};
+use runvil::{Error, ErrorCode, SourceLoc};
+use workshop_run_log::{LogError, RunId, RunLog};
 
-/// The agent the Host launched.
-const AGENT: &str = "chat";
+use crate::support::{AGENT, connect, meta, reopen};
 
-/// A run's opening row.
-fn meta() -> RunMeta {
-    RunMeta {
-        seed: RunSeed::from_bytes([5; 32]),
-        flags: 0,
-        started_at: Timestamp::from_unix_millis(1_700_000_000_000),
-    }
-}
+const DONE: Option<&str> = Some("done");
+const TB: Option<&str> = Some("tool_backend");
+const CAN: Option<&str> = Some("canceled");
+const MSG: Option<&str> = Some("failed");
 
-/// A failure that is not a cancel.
-fn failure() -> Error {
-    let code = ErrorCode::ToolBackend;
-    Error::new(code, "expected a reply, got nothing", code.prose())
-}
+type BadShape = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+);
 
-/// Begins a run in the log file at `path`, ends it with `result`, and
-/// closes the log.
-async fn ended(path: &Path, result: Result<String, Error>) -> RunId {
-    let mut log = RunLog::open(path).await.unwrap();
-    let run = log.begin_run(meta(), AGENT).await.unwrap();
-    log.end_run(run, result).await.unwrap();
-    run
-}
+/// Every result-column combination that fits no valid outcome.
+const CORRUPT_SHAPES: &[BadShape] = &[
+    ("completed_no_text", "completed", None, None, None),
+    ("completed_with_err", "completed", DONE, TB, MSG),
+    ("completed_with_msg", "completed", DONE, None, MSG),
+    ("failed_no_msg", "failed", None, TB, None),
+    ("failed_no_code", "failed", None, None, MSG),
+    ("failed_with_text", "failed", DONE, TB, MSG),
+    ("failed_canceled", "failed", None, CAN, CAN),
+    ("canceled_bad_code", "canceled", None, TB, MSG),
+    ("canceled_no_code", "canceled", None, None, CAN),
+    ("canceled_no_msg", "canceled", None, CAN, None),
+    ("canceled_with_text", "canceled", DONE, CAN, CAN),
+];
 
-/// A direct connection to the log file at `path`, past the log's own
-/// reads and writes.
-async fn connect(path: &Path) -> turso::Connection {
-    turso::Builder::new_local(path.to_str().unwrap())
-        .build()
-        .await
-        .unwrap()
-        .connect()
-        .unwrap()
-}
+/// Corrupt scalar columns, ordered so each triggers its own validation check.
+const CORRUPT_COLUMNS: &[(&str, &str, &[&str])] = &[
+    (
+        "unknown_code",
+        "status = 'failed', final_text = NULL, error_code = 'exploded', error_message = 'failed'",
+        &["error_code", "exploded"],
+    ),
+    (
+        "unknown_status",
+        "status = 'exploded'",
+        &["status", "exploded"],
+    ),
+    ("negative_flags", "flags = -1", &["flags", "-1"]),
+    ("overflow_flags", "flags = 4294967296", &["flags"]),
+];
 
-/// Reopens the log file at `path` and reads `run`'s row.
-async fn reread(path: &Path, run: RunId) -> Result<RunRow, LogError> {
-    let log = RunLog::open(path).await.unwrap();
-    log.run(run).await
+async fn record_ended(log: &mut RunLog, result: Result<String, Error>) -> Result<RunId, LogError> {
+    let run = log.begin_run(meta(), AGENT).await?;
+    log.end_run(run, result).await?;
+    Ok(run)
 }
 
 #[tokio::test]
@@ -68,128 +68,92 @@ async fn the_status_and_error_code_columns_hold_the_status_and_the_code_tag() {
         ErrorCode::NotFound.prose(),
     );
     located.at = Some(SourceLoc::line("prompt.md", NonZeroU32::new(3).unwrap()));
-    let failed = ended(&path, Err(located.clone())).await;
-    let canceled = ended(&path, Err(Error::canceled())).await;
-    let completed = ended(&path, Ok("done".to_owned())).await;
+
+    let mut log = reopen(&path).await;
+    let failed = record_ended(&mut log, Err(located.clone())).await.unwrap();
+    let canceled = record_ended(&mut log, Err(Error::canceled()))
+        .await
+        .unwrap();
+    let completed = record_ended(&mut log, Ok("done".to_owned())).await.unwrap();
+    drop(log);
 
     let raw = connect(&path).await;
     let expected = [
         (
+            "failed",
             failed,
             "failed",
             None,
-            Some(ErrorCode::NotFound.tag().to_owned()),
+            Some(ErrorCode::NotFound.tag()),
             Some(located.located_message()),
         ),
         (
+            "canceled",
             canceled,
             "canceled",
             None,
-            Some(ErrorCode::Canceled.tag().to_owned()),
+            Some(ErrorCode::Canceled.tag()),
             Some(Error::canceled().located_message()),
         ),
-        (completed, "completed", Some("done".to_owned()), None, None),
+        (
+            "completed",
+            completed,
+            "completed",
+            Some("done"),
+            None,
+            None,
+        ),
     ];
-    for (run, status, final_text, error_code, error_message) in expected {
+    for (label, run, status, final_text, error_code, error_message) in expected {
         let mut rows = raw
             .query(
-                "SELECT status, final_text, error_code, error_message FROM runs \
-                 WHERE run_id = ?1",
+                "SELECT status, final_text, error_code, error_message FROM runs WHERE run_id = ?1",
                 (run.get(),),
             )
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<String>(0).unwrap(), status, "run {run}'s status");
+        assert_eq!(row.get::<String>(0).unwrap(), status, "{label}: status");
         assert_eq!(
-            row.get::<Option<String>>(1).unwrap(),
+            row.get::<Option<String>>(1).unwrap().as_deref(),
             final_text,
-            "run {run}'s final_text"
+            "{label}: final_text"
         );
         assert_eq!(
-            row.get::<Option<String>>(2).unwrap(),
+            row.get::<Option<String>>(2).unwrap().as_deref(),
             error_code,
-            "run {run}'s error_code is its code's tag"
+            "{label}: error_code"
         );
         assert_eq!(
             row.get::<Option<String>>(3).unwrap(),
             error_message,
-            "run {run}'s error_message is its located message"
+            "{label}: error_message"
         );
     }
 }
 
 #[tokio::test]
-async fn an_unknown_code_tag_in_error_code_reads_as_corrupt() {
+async fn corrupt_run_rows_read_as_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runs.db");
-    let run = ended(&path, Err(failure())).await;
-    let raw = connect(&path).await;
-    raw.execute(
-        "UPDATE runs SET error_code = 'exploded' WHERE run_id = ?1",
-        (run.get(),),
-    )
-    .await
-    .unwrap();
-    drop(raw);
+    let mut log = reopen(&path).await;
+    let run = record_ended(&mut log, Ok("done".to_owned())).await.unwrap();
 
-    let refused = reread(&path, run).await;
-    assert!(
-        matches!(&refused, Err(LogError::Corrupt(message))
-            if message.contains("error_code") && message.contains("exploded")),
-        "an unknown code tag is a read error naming the column and the tag: {refused:?}"
-    );
-}
-
-#[tokio::test]
-async fn an_unknown_status_reads_as_corrupt() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("runs.db");
-    let run = ended(&path, Ok("done".to_owned())).await;
     let raw = connect(&path).await;
-    let update = "UPDATE runs SET status = 'exploded' WHERE run_id = ?1";
     assert!(
-        raw.execute(update, (run.get(),)).await.is_err(),
+        raw.execute(
+            "UPDATE runs SET status = 'exploded' WHERE run_id = ?1",
+            (run.get(),)
+        )
+        .await
+        .is_err(),
         "the schema refuses an unknown status"
     );
     raw.execute("PRAGMA ignore_check_constraints = ON", ())
         .await
         .unwrap();
-    raw.execute(update, (run.get(),)).await.unwrap();
-    drop(raw);
 
-    let refused = reread(&path, run).await;
-    assert!(
-        matches!(&refused, Err(LogError::Corrupt(message))
-            if message.contains("status") && message.contains("exploded")),
-        "an unknown status is a read error naming the status: {refused:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_row_whose_columns_fit_no_result_reads_as_corrupt() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("runs.db");
-    let run = ended(&path, Ok("done".to_owned())).await;
-    // Each row breaks one rule of the three shapes: a completed run has
-    // its final text alone, and a failed or canceled run has a code and a
-    // message, the code `canceled` exactly when the run is canceled.
-    let shapes = [
-        ("completed", None, None, None),
-        (
-            "completed",
-            Some("done"),
-            Some("tool_backend"),
-            Some("failed"),
-        ),
-        ("failed", None, Some("tool_backend"), None),
-        ("failed", Some("done"), Some("tool_backend"), Some("failed")),
-        ("failed", None, Some("canceled"), Some("canceled")),
-        ("canceled", None, Some("tool_backend"), Some("failed")),
-        ("canceled", None, None, Some("canceled")),
-    ];
-    for (status, final_text, error_code, error_message) in shapes {
-        let raw = connect(&path).await;
+    for &(label, status, final_text, error_code, error_message) in CORRUPT_SHAPES {
         raw.execute(
             "UPDATE runs SET status = ?2, final_text = ?3, error_code = ?4, \
              error_message = ?5 WHERE run_id = ?1",
@@ -197,13 +161,25 @@ async fn a_row_whose_columns_fit_no_result_reads_as_corrupt() {
         )
         .await
         .unwrap();
-        drop(raw);
-
-        let refused = reread(&path, run).await;
+        let refused = log.run(run).await;
         assert!(
-            matches!(refused, Err(LogError::Corrupt(_))),
-            "status {status} with final_text={final_text:?} error_code={error_code:?} \
-             error_message={error_message:?} reads as corrupt: {refused:?}"
+            matches!(&refused, Err(LogError::Corrupt(msg)) if msg.contains(status)),
+            "{label}: expected Corrupt naming {status:?}, got {refused:?}"
         );
+    }
+
+    for &(label, set_clause, tokens) in CORRUPT_COLUMNS {
+        let sql = format!("UPDATE runs SET {set_clause} WHERE run_id = ?1");
+        raw.execute(&sql, (run.get(),)).await.unwrap();
+        let refused = log.run(run).await;
+        let Err(LogError::Corrupt(message)) = refused else {
+            panic!("{label}: expected LogError::Corrupt, got {refused:?}");
+        };
+        for &token in tokens {
+            assert!(
+                message.contains(token),
+                "{label}: expected {token:?} in {message:?}"
+            );
+        }
     }
 }

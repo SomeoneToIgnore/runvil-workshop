@@ -1,57 +1,9 @@
 //! Unit tests for the launch-race lock and the Gateway instance lease.
 
-use super::*;
-
-use std::io::{Read, Write as _};
-use std::net::TcpListener;
 use std::sync::mpsc;
 
-/// The test process's own image name, so the pid and image checks
-/// pass and the loser reaches the probe path.
-fn own_image_name() -> String {
-    std::env::current_exe()
-        .expect("current exe")
-        .file_name()
-        .expect("the exe has a file name")
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// A fixture gateway answering health and the presented key with 200.
-fn fixture_gateway() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
-    let port = listener.local_addr().expect("fixture address").port();
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            for _ in 0..2 {
-                let mut buffer = [0u8; 1024];
-                if stream.read(&mut buffer).is_err() {
-                    break;
-                }
-                if stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }
-    });
-    port
-}
-
-/// A live gateway discovery file on the fixture gateway, owned by the test
-/// process.
-fn live_file(port: u16) -> GatewayDiscoveryFile {
-    GatewayDiscoveryFile {
-        port,
-        api_key: "key".to_owned(),
-        pid: std::process::id(),
-        epoch: 1_757_000_000,
-        version: "0.2.0".to_owned(),
-        started_at: "2026-09-03T12:00:00Z".to_owned(),
-    }
-}
+use super::*;
+use crate::test_support::{fixture_gateway, live_file, own_image_name};
 
 #[test]
 fn an_empty_run_dir_elects_a_launcher() {
@@ -98,7 +50,7 @@ fn process_ownership_is_separate_from_parent_launch_election() {
 #[test]
 fn a_live_file_attaches_without_contesting_the_lock() {
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let file = live_file(fixture_gateway());
+    let file = live_file(fixture_gateway("key"), "key");
     file.write_to(dir.path()).expect("write");
 
     let decision = launch_or_attach_named(dir.path(), &own_image_name(), Duration::from_secs(5))
@@ -128,7 +80,7 @@ fn the_race_loser_attaches_to_the_winners_file() {
             .expect("the loser's race settles")
     });
     std::thread::sleep(Duration::from_millis(100));
-    let file = live_file(fixture_gateway());
+    let file = live_file(fixture_gateway("key"), "key");
     file.write_to(dir.path()).expect("the winner writes");
 
     match loser.join().expect("the loser thread ran") {

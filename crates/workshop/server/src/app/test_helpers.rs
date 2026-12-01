@@ -10,14 +10,26 @@ use std::path::Path;
 
 use axum::Router;
 #[cfg(test)]
-use axum::body::to_bytes;
+use axum::body::{Bytes, to_bytes};
 #[cfg(test)]
 use axum::response::Response;
+#[cfg(test)]
+use tempfile::TempDir;
+#[cfg(test)]
+use workshop_gateway::{GatewayBinding, ResolvedGateway};
+#[cfg(test)]
+use workshop_support::{AgentsConfig, Config, GatewayConfig, ServerConfig};
 
 #[cfg(test)]
 use crate::app::{AppState, state_with_gateway};
+
 #[cfg(test)]
-use workshop_support::{AgentsConfig, Config, GatewayConfig, ServerConfig};
+impl AppState {
+    /// The replaceable Gateway binding shared with long-lived tasks.
+    pub(crate) fn gateway_binding(&self) -> GatewayBinding {
+        self.gateway_handles().binding().clone()
+    }
+}
 
 /// Builds a configuration pointing at `base_url`, anchoring the state
 /// directory at `state_dir`.
@@ -40,17 +52,17 @@ pub(crate) fn config_for(base_url: &str, state_dir: &Path) -> Config {
 /// alongside so the directory outlives the test. Discovery is
 /// bypassed: a test never consults the real run directory.
 #[cfg(test)]
-pub(crate) fn state_for(base_url: &str) -> (AppState, tempfile::TempDir) {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
+pub(crate) fn state_for(base_url: &str) -> (AppState, TempDir) {
+    let state_dir = TempDir::new().expect("tempdir");
     let config = config_for(base_url, state_dir.path());
-    let gateway = workshop_gateway::ResolvedGateway::from_config(&config.gateway);
+    let gateway = ResolvedGateway::from_config(&config.gateway);
     let state = state_with_gateway(&config, &gateway).expect("state builds in tests");
     (state, state_dir)
 }
 
 /// Collects a response body already buffered in memory.
 #[cfg(test)]
-pub(crate) async fn body_bytes(response: Response) -> axum::body::Bytes {
+pub(crate) async fn body_bytes(response: Response) -> Bytes {
     to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("the body is in memory already")

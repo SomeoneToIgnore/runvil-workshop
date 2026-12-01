@@ -9,18 +9,14 @@ use axum::routing::post;
 use crate::common::spawn_gateway;
 
 use super::super::spawn_session_server;
-use super::{failed_switch_frames, profile_routes};
+use super::{failed_switch_frames, profile_routes, seed_profiles};
 
 /// Runs a switch from `main` to `beta` against the gateway at
 /// `base_url` and returns the failure status's description and the
 /// settled workbench snapshot.
 async fn failed_switch(base_url: &str) -> (String, serde_json::Value) {
     let (url, _state_dir, state) = spawn_session_server(base_url).await;
-    state.menu().set_gateway_reachable(true);
-    state.menu().set_profiles(
-        vec!["main".to_string(), "beta".to_string()],
-        Some("main".to_string()),
-    );
+    seed_profiles(&state, Some("main"));
     let (failure, restored) = failed_switch_frames(&url).await;
     let description = failure["description"]
         .as_str()

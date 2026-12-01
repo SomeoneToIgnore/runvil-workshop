@@ -1,13 +1,18 @@
 //! Workspace handler tests: query paths decoded exactly once, traversal refusals, and revokes.
 
-use super::*;
-
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
+use axum::response::Response;
 use tower::ServiceExt as _;
 
-use crate::test_support::{body_bytes, granted_dir, simplified};
+use super::*;
+use crate::test_support::{body_bytes, granted_dir, json_body, json_request, send, simplified};
 use crate::workspace::Workspace;
+
+#[path = "file-tests.rs"]
+mod file;
+#[path = "file_state-tests.rs"]
+mod file_state;
 
 /// Percent-encodes a path once for a query string, as the UI does.
 fn query_encoded(path: &Path) -> String {
@@ -56,15 +61,9 @@ async fn a_literal_percent_name_round_trips_through_put_and_get() {
     let file = root.join("a%41.txt");
 
     let body = serde_json::json!({ "path": file, "text": "literal" }).to_string();
-    let put = Request::builder()
-        .method("PUT")
-        .uri("/workspace/file")
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .expect("static request parts are valid");
     let response = router
         .clone()
-        .oneshot(put)
+        .oneshot(json_request("PUT", "/workspace/file", body))
         .await
         .expect("the router is infallible");
     assert_eq!(response.status(), StatusCode::OK);
@@ -76,8 +75,7 @@ async fn a_literal_percent_name_round_trips_through_put_and_get() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let json: serde_json::Value =
-        serde_json::from_slice(&body_bytes(response).await).expect("the body is JSON");
+    let json = json_body(response).await;
     assert_eq!(json["path"], serde_json::json!(file));
     assert_eq!(json["text"], "literal");
 
@@ -87,8 +85,7 @@ async fn a_literal_percent_name_round_trips_through_put_and_get() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let json: serde_json::Value =
-        serde_json::from_slice(&body_bytes(response).await).expect("the body is JSON");
+    let json = json_body(response).await;
     assert_eq!(json["path"], serde_json::json!(root));
     assert_eq!(json["entries"][0]["name"], "a%41.txt");
 }
@@ -118,30 +115,17 @@ async fn a_double_encoded_traversal_returns_nothing_outside_the_grant() {
     }
 }
 
-/// Builds a `POST /workspace/revoke` request with a raw JSON body.
-fn revoke_request(body: String) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri("/workspace/revoke")
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .expect("static request parts are valid")
-}
-
 #[tokio::test]
 async fn a_revoke_over_http_removes_the_root() {
     let (workspace, dir) = granted_dir();
-    let router = routes(workspace.clone());
     let root = simplified(dir.path());
     let body = serde_json::json!({ "path": root }).to_string();
-    let response = router
-        .oneshot(revoke_request(body))
-        .await
-        .expect("the router is infallible");
+    let response = send(&workspace, json_request("POST", "/workspace/revoke", body)).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = body_bytes(response).await;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("the body is JSON");
-    assert_eq!(json["revoked"], serde_json::json!(root));
+    assert_eq!(
+        json_body(response).await["revoked"],
+        serde_json::json!(root)
+    );
     assert_eq!(workspace.granted_roots(), Vec::<std::path::PathBuf>::new());
 }
 
@@ -149,25 +133,15 @@ async fn a_revoke_over_http_removes_the_root() {
 async fn an_unknown_root_revoke_answers_not_found() {
     let (workspace, _dir) = granted_dir();
     let outside = tempfile::TempDir::new().expect("outside tempdir");
-    let router = routes(workspace);
     let body = serde_json::json!({ "path": outside.path() }).to_string();
-    let response = router
-        .oneshot(revoke_request(body))
-        .await
-        .expect("the router is infallible");
+    let response = send(&workspace, json_request("POST", "/workspace/revoke", body)).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let bytes = body_bytes(response).await;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("the body is JSON");
-    assert_eq!(json["error"]["code"], "not_granted");
+    assert_eq!(json_body(response).await["error"]["code"], "not_granted");
 }
 
 #[tokio::test]
 async fn a_malformed_revoke_body_answers_bad_request() {
     let (workspace, _dir) = granted_dir();
-    let router = routes(workspace);
-    let response = router
-        .oneshot(revoke_request("{".to_owned()))
-        .await
-        .expect("the router is infallible");
+    let response = send(&workspace, json_request("POST", "/workspace/revoke", "{")).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

@@ -7,13 +7,13 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::broadcast;
+use workshop_protocol::StatusBarUpdate;
 
 use super::*;
 use crate::{
     CatalogSinkAdapter, MenuSinkAdapter, Registration, StatusSink, StatusSinkAdapter,
     traits::{CatalogSink, MenuSink},
 };
-use workshop_protocol::StatusBarUpdate;
 
 /// A registry wired with recording sinks: status and catalog frames go
 /// to broadcast receivers, menu mutator calls to a shared log.
@@ -89,121 +89,77 @@ fn menu_calls(recording: &Recording) -> Vec<String> {
         .clone()
 }
 
-#[tokio::test]
-async fn a_status_update_reaches_the_sink_at_info_severity() {
-    let mut recording = wired();
-    recording.push.push_status_update(
-        "Connected to gateway",
-        "the probe answered",
-        Activity::General,
-    );
-    let update = recording
-        .status_rx
-        .recv()
-        .await
-        .expect("the update reaches the sink");
-    assert_eq!(
-        update,
-        StatusBarUpdate {
-            label: "Connected to gateway".to_string(),
-            description: "the probe answered".to_string(),
-            busy: false,
-            severity: Severity::Info,
-            activity: Activity::General,
-        }
-    );
+/// Status-push intent under test.
+#[derive(Clone, Copy)]
+enum StatusIntent {
+    Update,
+    Failure,
+    Activity,
+    Busy,
+    Idle,
 }
 
-#[tokio::test]
-async fn a_failure_reaches_the_sink_at_error_severity() {
-    let mut recording = wired();
-    recording
-        .push
-        .push_failure("Connection lost", "the gateway hung up", Activity::General);
-    let update = recording
-        .status_rx
-        .recv()
-        .await
-        .expect("the update reaches the sink");
-    assert_eq!(
-        update,
-        StatusBarUpdate {
-            label: "Connection lost".to_string(),
-            description: "the gateway hung up".to_string(),
-            busy: false,
-            severity: Severity::Error,
-            activity: Activity::General,
-        }
-    );
-}
+/// `(case_label, intent, activity, expected_busy, expected_severity)`.
+const STATUS_INTENT_CASES: &[(&str, StatusIntent, Activity, bool, Severity)] = {
+    use Activity as A;
+    use Severity as S;
+    use StatusIntent as I;
+    &[
+        ("update_general", I::Update, A::General, false, S::Info),
+        ("failure_general", I::Failure, A::General, false, S::Error),
+        ("activity_gen", I::Activity, A::Generating, false, S::Debug),
+        ("activity_think", I::Activity, A::Thinking, false, S::Debug),
+        ("busy_general", I::Busy, A::General, true, S::Info),
+        ("busy_thinking", I::Busy, A::Thinking, true, S::Info),
+        ("idle_resting", I::Idle, A::General, false, S::Info),
+    ]
+};
 
 #[tokio::test]
-async fn an_activity_pulse_reaches_the_sink_at_debug_severity() {
+async fn every_status_intent_reaches_the_sink_with_its_wire_fields() {
     let mut recording = wired();
-    recording.push.push_activity(
-        "Streaming response...",
-        "a gateway response chunk",
-        Activity::Generating,
-    );
-    let update = recording
-        .status_rx
-        .recv()
-        .await
-        .expect("the update reaches the sink");
-    assert_eq!(
-        update,
-        StatusBarUpdate {
-            label: "Streaming response...".to_string(),
-            description: "a gateway response chunk".to_string(),
-            busy: false,
-            severity: Severity::Debug,
-            activity: Activity::Generating,
-        }
-    );
-}
-
-#[tokio::test]
-async fn busy_reaches_the_sink_as_an_info_frame_with_the_busy_flag_set() {
-    let mut recording = wired();
-    recording
-        .push
-        .push_busy("Downloading model", "ggml-large-v3.bin", Activity::General);
-    let update = recording
-        .status_rx
-        .recv()
-        .await
-        .expect("the update reaches the sink");
-    assert_eq!(
-        update,
-        StatusBarUpdate {
-            label: "Downloading model".to_string(),
-            description: "ggml-large-v3.bin".to_string(),
-            busy: true,
-            severity: Severity::Info,
-            activity: Activity::General,
-        }
-    );
-}
-
-#[tokio::test]
-async fn idle_reaches_the_sink_as_the_resting_update() {
-    let mut recording = wired();
-    recording.push.push_idle();
-    let update = recording
-        .status_rx
-        .recv()
-        .await
-        .expect("the update reaches the sink");
-    assert_eq!(
-        update,
-        StatusBarUpdate {
-            label: "Ready".to_string(),
-            description: "idle".to_string(),
-            busy: false,
-            severity: Severity::Info,
-            activity: Activity::General,
-        }
-    );
+    for &(case_label, intent, activity, busy, severity) in STATUS_INTENT_CASES {
+        let (exp_label, exp_desc) = match intent {
+            StatusIntent::Update => {
+                recording
+                    .push
+                    .push_status_update(case_label, "detail", activity);
+                (case_label, "detail")
+            }
+            StatusIntent::Failure => {
+                recording.push.push_failure(case_label, "detail", activity);
+                (case_label, "detail")
+            }
+            StatusIntent::Activity => {
+                recording.push.push_activity(case_label, "detail", activity);
+                (case_label, "detail")
+            }
+            StatusIntent::Busy => {
+                recording.push.push_busy(case_label, "detail", activity);
+                (case_label, "detail")
+            }
+            StatusIntent::Idle => {
+                recording.push.push_idle();
+                ("Ready", "idle")
+            }
+        };
+        let update = recording
+            .status_rx
+            .recv()
+            .await
+            .unwrap_or_else(|err| panic!("{case_label}: update reaches sink: {err}"));
+        assert_eq!(
+            update,
+            StatusBarUpdate {
+                label: exp_label.to_string(),
+                description: exp_desc.to_string(),
+                busy,
+                severity,
+                activity,
+            },
+            "{case_label}"
+        );
+    }
 }
 
 #[tokio::test]

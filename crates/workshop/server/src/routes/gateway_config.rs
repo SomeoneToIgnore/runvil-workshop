@@ -11,17 +11,18 @@
 //! a non-loopback `Host` is refused; the workshop listener itself binds
 //! loopback only, which keeps the whole proxy unreachable from the LAN.
 
-use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
+use axum::{Json, Router};
+use serde::Serialize;
+use workshop_gateway::ForwardedResponse;
+use workshop_support::{DEFAULT_DEADLINE, with_deadline};
 
 use crate::app::AppState;
 use crate::error::AppError;
-use workshop_gateway::ForwardedResponse;
-use workshop_support::{DEFAULT_DEADLINE, with_deadline};
 
 /// The gateway-config panel routes. The origin probe is local and
 /// instant, so it has the default deadline. The forward route and the two
@@ -103,14 +104,16 @@ fn relay(forwarded: ForwardedResponse, cache_control: Option<&'static str>) -> R
 /// Answers the gateway's base URL, so the workshop UI can point the
 /// config panel's iframe at `<origin>/config/?mode=panel`.
 async fn gateway_origin(State(state): State<AppState>) -> Response {
+    #[derive(Serialize)]
+    struct Origin<'a> {
+        origin: &'a str,
+    }
+
     let gateway = state.gateway_snapshot();
-    let body = serde_json::json!({ "origin": gateway.base_url() });
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+    Json(Origin {
+        origin: gateway.base_url(),
+    })
+    .into_response()
 }
 
 /// Proxies the config SPA's index page from the gateway so the panel
@@ -153,14 +156,14 @@ async fn gateway_forward(
     method: Method,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    let path = format!("/{path}");
-    if !forward_allowed(&method, &path) {
+    let mut path_and_query = format!("/{path}");
+    if !forward_allowed(&method, &path_and_query) {
         return Err(AppError::ForwardDenied);
     }
-    let path_and_query = match query {
-        Some(query) => format!("{path}?{query}"),
-        None => path,
-    };
+    if let Some(query) = query {
+        path_and_query.push('?');
+        path_and_query.push_str(&query);
+    }
     // The axum and reqwest method types come from potentially different
     // `http` crate versions, so the conversion goes through the name; a
     // name reqwest cannot represent is refused rather than forwarded.
@@ -172,7 +175,7 @@ async fn gateway_forward(
         .forward(
             method,
             &path_and_query,
-            (!body.is_empty()).then(|| body.to_vec()),
+            (!body.is_empty()).then(|| Vec::from(body)),
         )
         .await
         .map_err(AppError::Gateway)?;

@@ -2,12 +2,15 @@
 //! the off-executor atomic rewrite on every put.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
-use workshop_support::StateBucketValue;
+use tokio::task::spawn_blocking;
+use workshop_support::{StateBucketValue, write_atomic};
 
 use crate::error::UserStateError;
 
@@ -33,7 +36,7 @@ pub(crate) const USER_STATE_FILE: &str = "ui-state.json";
 #[derive(Debug)]
 pub struct UserStateStore {
     /// Where the document persists: `state_dir/ui-state.json`.
-    path: PathBuf,
+    path: Arc<Path>,
     /// The current document, under the single writer's lock. The lock is
     /// held across the write so two puts cannot land their rewrites out
     /// of order.
@@ -47,8 +50,46 @@ impl UserStateStore {
     /// the first put.
     #[must_use]
     pub fn new(state_dir: &Path) -> Self {
-        let path = state_dir.join(USER_STATE_FILE);
-        let state = load_document(&path);
+        let path: Arc<Path> = Arc::from(state_dir.join(USER_STATE_FILE));
+        let state = match fs::read(&path) {
+            Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+                Ok(Value::Object(document)) => document,
+                Ok(other) => {
+                    let found = match other {
+                        Value::Null => "null",
+                        Value::Bool(_) => "boolean",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                        Value::Object(_) => "object",
+                    };
+                    tracing::warn!(
+                        path = %path.display(),
+                        found,
+                        "user state is not a JSON object; starting with no state"
+                    );
+                    Map::new()
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "user state corrupt; starting with no state"
+                    );
+                    Map::new()
+                }
+            },
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "user state unreadable; starting with no state"
+                    );
+                }
+                Map::new()
+            }
+        };
         Self {
             path,
             state: Mutex::new(state),
@@ -60,8 +101,8 @@ impl UserStateStore {
     pub async fn all(&self) -> BTreeMap<&'static str, Option<Value>> {
         let state = self.state.lock().await;
         USER_STATE_KEYS
-            .iter()
-            .map(|key| (*key, state.get(*key).cloned()))
+            .into_iter()
+            .map(|key| (key, state.get(key).cloned()))
             .collect()
     }
 
@@ -74,18 +115,22 @@ impl UserStateStore {
     /// Returns [`UserStateError::Io`] when the write fails.
     pub async fn put(&self, put: StateBucketValue) -> Result<(), UserStateError> {
         let key = put.key();
+        let value = put.into_value();
         let mut state = self.state.lock().await;
-        state.insert(key.to_owned(), put.into_value());
+        if let Some(slot) = state.get_mut(key) {
+            *slot = value;
+        } else {
+            state.insert(key.to_owned(), value);
+        }
         // Serializing a map of already-parsed values cannot fail; a
         // failure here is a serde_json invariant break, reported as I/O
         // rather than panicking the server.
         let bytes =
             serde_json::to_vec(&*state).map_err(|error| UserStateError::Io(error.into()))?;
-        let path = self.path.clone();
-        let written =
-            tokio::task::spawn_blocking(move || workshop_support::write_atomic(&path, &bytes))
-                .await
-                .unwrap_or_else(|join| Err(io::Error::other(join)));
+        let path = Arc::clone(&self.path);
+        let written = spawn_blocking(move || write_atomic(&path, &bytes))
+            .await
+            .unwrap_or_else(|join| Err(io::Error::other(join)));
         drop(state);
         written.map_err(|error| {
             tracing::warn!(
@@ -95,58 +140,6 @@ impl UserStateStore {
             );
             UserStateError::Io(error)
         })
-    }
-}
-
-/// Loads the document at `path`. A missing file is the ordinary "no
-/// state yet" and is silent; an unreadable file, one that does not parse,
-/// or one whose top level is not an object is corrupt state: logged once
-/// and read as empty, to be replaced whole by the next put.
-fn load_document(path: &Path) -> Map<String, Value> {
-    let raw = match std::fs::read(path) {
-        Ok(raw) => raw,
-        Err(error) => {
-            if error.kind() != io::ErrorKind::NotFound {
-                tracing::warn!(
-                    %error,
-                    path = %path.display(),
-                    "user state unreadable; starting with no state"
-                );
-            }
-            return Map::new();
-        }
-    };
-    match serde_json::from_slice::<Value>(&raw) {
-        Ok(Value::Object(document)) => document,
-        Ok(other) => {
-            tracing::warn!(
-                path = %path.display(),
-                found = other_kind(&other),
-                "user state is not a JSON object; starting with no state"
-            );
-            Map::new()
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                path = %path.display(),
-                "user state corrupt; starting with no state"
-            );
-            Map::new()
-        }
-    }
-}
-
-/// The JSON kind of a value that is not the object the document requires,
-/// for the corrupt-shape warning.
-fn other_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
     }
 }
 

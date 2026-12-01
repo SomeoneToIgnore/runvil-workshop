@@ -11,10 +11,9 @@ use runvil::harness::{
 use runvil::ids::Provenance;
 use runvil::{BoxFuture, Error, RunSeed, Timestamp};
 
+use super::*;
 use crate::state::FailureKind;
 use crate::table::Conversations;
-
-use super::*;
 
 fn meta() -> RunMeta {
     RunMeta {
@@ -89,7 +88,7 @@ fn watched(refuse: bool) -> (Conversation, Arc<Watching>, Arc<dyn RunRecorder>) 
         held_at_append: Mutex::new(Vec::new()),
         refuse,
     });
-    let tee = conversation.recorder(inner.clone());
+    let tee = conversation.recorder(Arc::clone(&inner));
     (conversation, inner, tee)
 }
 

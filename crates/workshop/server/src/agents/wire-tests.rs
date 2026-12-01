@@ -1,11 +1,4 @@
-//! Wire-shape pins for the agent-session frames: each outbound frame
-//! against its exact JSON, the inbound requests against their variants
-//! and refusals, and both directions against the shared fixture the SPA
-//! suite (`crates/workshop/ui/test/agent-wire-fixtures.mjs`) asserts, so a
-//! wire drift on either side fails that side's fixture test. Only the main
-//! chain's inbox events and its run's end frame: the operator's message as
-//! `user_message`, the wait for it as `awaiting_input`, and the end as
-//! `run_ended`.
+//! Wire-shape pins for the agent-session frames and shared SPA fixture parity.
 
 use std::path::Path;
 
@@ -13,32 +6,26 @@ use runvil::ToolId;
 use runvil::event::{Event, ReplyOrigin};
 use runvil::ids::{ChainId, Provenance, RoundId, TaskId};
 use runvil::metrics::{CallMetrics, ClientTiming, LlamaTimings, ToolCallEvent, Usage, VllmMetrics};
+use serde_json::{Value, json};
 use workshop_protocol::InputResponse;
 
 use super::*;
 
-/// Parses the shared fixture into one object keyed by case name.
-fn agent_fixture() -> serde_json::Value {
+fn agent_fixture() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent-frames.json");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("the fixture {} is readable: {error}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("the fixture is valid JSON: {error}"))
 }
 
-/// The root task's zeroth sequence: the provenance every test event
-/// holds, since the wire does not expose it.
 fn provenance() -> Provenance {
     Provenance::new(TaskId::from(ChainId::root()), 0)
 }
 
-/// The provenance of the first task the main chain spawned.
 fn task_provenance() -> Provenance {
     Provenance::new(TaskId::from(ChainId::root().child(0)), 0)
 }
 
-/// The operator's message in the `chat` section, as it entered the main
-/// chain's inbox: the fixture's `agent_event_minimal` entry as the Engine
-/// event it projects from.
 fn operator_message(text: &str) -> Event {
     Event::InboxMessage {
         section: "chat".to_owned(),
@@ -47,9 +34,6 @@ fn operator_message(text: &str) -> Event {
     }
 }
 
-/// The main chain parked on its empty inbox in the `chat` section: the
-/// fixture's `agent_event_awaiting` entry as the Engine event it projects
-/// from.
 fn awaiting() -> Event {
     Event::InboxWaiting {
         section: "chat".to_owned(),
@@ -57,9 +41,6 @@ fn awaiting() -> Event {
     }
 }
 
-/// The run's end in the `chat` section, reported under the main chain:
-/// the fixture's `agent_event_run_ended` entry as the Engine event it
-/// projects from.
 fn run_succeeded() -> Event {
     Event::RunSucceeded {
         section: "chat".to_owned(),
@@ -67,19 +48,25 @@ fn run_succeeded() -> Event {
     }
 }
 
-/// The fixture's `agent_event_stamped` entry as the Engine event it
-/// projects from, every metrics section populated.
-fn stamped_fixture_event() -> Event {
+fn assistant_reply(text: &str, finish_reason: Option<&str>, metrics: Option<CallMetrics>) -> Event {
     Event::AssistantReply {
         section: "chat".to_owned(),
         provenance: provenance(),
         turn: 2,
         round: RoundId::new(1),
-        text: "hello".to_owned(),
-        finish_reason: Some("stop".to_owned()),
+        text: text.to_owned(),
+        finish_reason: finish_reason.map(str::to_owned),
         model: "llama-3".to_owned(),
         origin: ReplyOrigin::Chat,
-        metrics: Some(
+        metrics,
+    }
+}
+
+fn stamped_fixture_event() -> Event {
+    assistant_reply(
+        "hello",
+        Some("stop"),
+        Some(
             CallMetrics::new()
                 .with_usage(Some(
                     Usage::new(7, 3, 10)
@@ -105,210 +92,9 @@ fn stamped_fixture_event() -> Event {
                         .with_mean_itl_ms(Some(8.25)),
                 )),
         ),
-    }
+    )
 }
 
-/// Serializes one frame to its JSON value.
-fn wire(frame: &impl Serialize) -> serde_json::Value {
-    serde_json::to_value(frame).expect("the frame serializes")
-}
-
-#[test]
-fn an_agents_frame_serializes_the_discovered_names() {
-    assert_eq!(
-        wire(&AgentsFrame::new(vec![
-            "chat".to_owned(),
-            "research".to_owned()
-        ])),
-        serde_json::json!({"type": "agents", "agents": ["chat", "research"]}),
-        "the wire shape matches the workshop protocol's frame taxonomy"
-    );
-}
-
-#[test]
-fn an_agent_session_frame_serializes_its_id_and_agent() {
-    assert_eq!(
-        wire(&AgentSessionFrame::new(
-            "a1b2".to_owned(),
-            "chat".to_owned()
-        )),
-        serde_json::json!({"type": "agent_session", "session": "a1b2", "agent": "chat"}),
-    );
-}
-
-#[test]
-fn an_agent_event_frame_has_its_log_index_and_optional_reply_id() {
-    let event = operator_message("hi");
-    let plain = wire(&AgentEventFrame::new(3, None, &event).expect("an operator message frames"));
-    assert_eq!(plain["type"], "agent_event");
-    assert_eq!(plain["index"], 3, "the frame reports the entry's log index");
-    assert!(
-        plain.get("reply").is_none(),
-        "an absent reply id is omitted from the wire, not serialized as null"
-    );
-    assert_eq!(
-        plain["event"],
-        serde_json::json!({
-            "kind": "user_message", "section": "chat", "turn": 0, "content": "hi",
-        }),
-        "the entry serializes in its ACP-labelled wire shape"
-    );
-    let stamped =
-        wire(&AgentEventFrame::new(4, Some(1), &event).expect("an operator message frames"));
-    assert_eq!(
-        stamped["reply"], 1,
-        "a superseding event is stamped with the same reply id as its deltas"
-    );
-}
-
-#[test]
-fn the_main_chains_inbox_events_frame_as_the_operators_message_and_the_wait_for_it() {
-    let message = wire(
-        &AgentEventFrame::new(1, None, &operator_message("two words"))
-            .expect("the main chain's message frames"),
-    );
-    assert_eq!(
-        message["event"],
-        serde_json::json!({
-            "kind": "user_message", "section": "chat", "turn": 0, "content": "two words",
-        }),
-        "a message in the main chain's inbox is the operator's, framed on turn 0"
-    );
-    let waiting =
-        wire(&AgentEventFrame::new(0, None, &awaiting()).expect("the main chain's wait frames"));
-    assert_eq!(
-        waiting["event"],
-        serde_json::json!({
-            "kind": "awaiting_input", "section": "chat", "turn": 0, "content": "",
-        }),
-        "the main chain parking on its empty inbox is the wait for the operator"
-    );
-}
-
-#[test]
-fn the_main_chains_run_end_frames_as_run_ended_with_empty_content() {
-    let failed = Event::RunFailed {
-        section: "chat".to_owned(),
-        provenance: provenance(),
-    };
-    for event in [run_succeeded(), failed] {
-        let frame = wire(&AgentEventFrame::new(5, None, &event).expect("the run's end frames"));
-        assert_eq!(
-            frame["event"],
-            serde_json::json!({
-                "kind": "run_ended", "section": "chat", "turn": 0, "content": "",
-            }),
-            "a run that returned or failed takes no more messages: {event:?}"
-        );
-    }
-    let foreign = Event::RunSucceeded {
-        section: "Worker".to_owned(),
-        provenance: task_provenance(),
-    };
-    assert!(
-        AgentEventFrame::new(0, None, &foreign).is_none(),
-        "only the main chain reports the run's end, as only its inbox frames"
-    );
-}
-
-#[test]
-fn a_tasks_inbox_events_have_no_wire_shape() {
-    let message = Event::InboxMessage {
-        section: "Worker".to_owned(),
-        provenance: task_provenance(),
-        text: "also cover the tests".to_owned(),
-    };
-    let waiting = Event::InboxWaiting {
-        section: "Worker".to_owned(),
-        provenance: task_provenance(),
-    };
-    for event in [message, waiting] {
-        assert!(
-            AgentEventFrame::new(0, None, &event).is_none(),
-            "a task's inbox is its owner's business, never the operator's: {event:?}"
-        );
-    }
-}
-
-#[test]
-fn an_agent_event_frame_renders_tool_call_batches_and_skips_lifecycle_events() {
-    let batch = Event::AssistantToolCalls {
-        section: "chat".to_owned(),
-        provenance: provenance(),
-        turn: 1,
-        round: RoundId::new(0),
-        model: "llama-3".to_owned(),
-        calls: vec![ToolCallEvent::new(
-            "call_1",
-            "read_file",
-            serde_json::json!({ "path": "notes.txt" }),
-        )],
-    };
-    let frame = wire(&AgentEventFrame::new(0, Some(0), &batch).expect("a tool-call batch frames"));
-    assert_eq!(frame["event"]["kind"], "tool_call");
-    assert_eq!(
-        frame["event"]["content"],
-        r#"[{"id":"call_1","name":"read_file","arguments":{"path":"notes.txt"}}]"#,
-        "a batch renders as the JSON array of its calls in one string field"
-    );
-    assert_eq!(frame["event"]["model"], "llama-3");
-
-    let lifecycle = Event::SectionStarted {
-        section: "chat".to_owned(),
-        provenance: provenance(),
-    };
-    assert!(
-        AgentEventFrame::new(1, None, &lifecycle).is_none(),
-        "a lifecycle event has no wire label and never frames"
-    );
-}
-
-#[test]
-fn an_agent_event_frame_keeps_the_model_on_thinking_and_the_call_id_on_tool_results() {
-    let thinking = Event::Thinking {
-        section: "chat".to_owned(),
-        provenance: provenance(),
-        turn: 2,
-        round: RoundId::new(1),
-        model: "llama-3".to_owned(),
-        text: "weighing the options".to_owned(),
-    };
-    let thought =
-        wire(&AgentEventFrame::new(5, Some(2), &thinking).expect("a thinking event frames"));
-    assert_eq!(
-        thought["event"],
-        serde_json::json!({
-            "kind": "agent_thought", "section": "chat", "turn": 2,
-            "content": "weighing the options", "model": "llama-3",
-        }),
-        "a thinking block keeps its model and omits the tool-call id"
-    );
-
-    let result = tool_result("call_7", "read_file", "files/read", None, "the file's text");
-    let update = wire(&AgentEventFrame::new(6, None, &result).expect("a tool-result event frames"));
-    assert_eq!(
-        update["event"],
-        serde_json::json!({
-            "kind": "tool_call_update", "section": "chat", "turn": 2,
-            "content": "the file's text", "tool_call_id": "call_7",
-        }),
-        "a tool result keeps the id it answers and its content, and omits the model"
-    );
-}
-
-#[test]
-fn a_scripts_tool_result_stays_a_tool_call_update() {
-    let result = tool_result("", "fetch", "web/fetch", Some("runvil"), "the page");
-    let frame = wire(&AgentEventFrame::new(7, None, &result).expect("a tool-result event frames"));
-    assert_eq!(
-        frame["event"]["kind"], "tool_call_update",
-        "only a message in the main chain's inbox is the operator's message"
-    );
-}
-
-/// An untrusted tool result in the `chat` section on turn 2, answering
-/// `tool_call_id` (empty for a script's call) under `alias`, bound to the
-/// tool `tool` of a Pack from `vendor`.
 fn tool_result(
     tool_call_id: &str,
     alias: &str,
@@ -329,87 +115,251 @@ fn tool_result(
     }
 }
 
+fn wire(frame: &impl Serialize) -> Value {
+    serde_json::to_value(frame).expect("the frame serializes")
+}
+
 #[test]
-fn an_agent_delta_frame_is_stamped_with_its_superseding_reply_id() {
-    assert_eq!(
-        wire(&AgentDeltaFrame::new(
-            AgentDeltaKind::Text,
-            "po".to_owned(),
-            2
-        )),
-        serde_json::json!({"type": "agent_delta", "kind": "text", "content": "po", "reply": 2}),
-    );
-    assert_eq!(
-        wire(&AgentDeltaFrame::new(
-            AgentDeltaKind::Reasoning,
-            "hmm".to_owned(),
-            2
-        )),
-        serde_json::json!({
-            "type": "agent_delta", "kind": "reasoning", "content": "hmm", "reply": 2,
-        }),
-    );
+fn agent_event_projections_match_wire_contract() {
+    let cases: [(&str, u64, Option<u64>, Event, Value); 11] = [
+        (
+            "user_message_plain",
+            3,
+            None,
+            operator_message("two words"),
+            json!({"kind": "user_message", "section": "chat", "turn": 0, "content": "two words"}),
+        ),
+        (
+            "user_message_stamped",
+            4,
+            Some(1),
+            operator_message("hi"),
+            json!({"kind": "user_message", "section": "chat", "turn": 0, "content": "hi"}),
+        ),
+        (
+            "awaiting_input",
+            0,
+            None,
+            awaiting(),
+            json!({"kind": "awaiting_input", "section": "chat", "turn": 0, "content": ""}),
+        ),
+        (
+            "run_succeeded",
+            5,
+            None,
+            run_succeeded(),
+            json!({"kind": "run_ended", "section": "chat", "turn": 0, "content": ""}),
+        ),
+        (
+            "run_failed",
+            5,
+            None,
+            Event::RunFailed {
+                section: "chat".to_owned(),
+                provenance: provenance(),
+            },
+            json!({"kind": "run_ended", "section": "chat", "turn": 0, "content": ""}),
+        ),
+        (
+            "assistant_reply_minimal_omits_optional_fields",
+            8,
+            None,
+            assistant_reply("bare", None, None),
+            json!({"kind": "agent_message", "section": "chat", "turn": 2, "content": "bare", "model": "llama-3"}),
+        ),
+        (
+            "assistant_reply_finish_reason_without_metrics",
+            9,
+            Some(4),
+            assistant_reply("cut", Some("length"), None),
+            json!({"kind": "agent_message", "section": "chat", "turn": 2, "content": "cut", "model": "llama-3", "finish_reason": "length"}),
+        ),
+        (
+            "tool_call_batch",
+            0,
+            Some(0),
+            Event::AssistantToolCalls {
+                section: "chat".to_owned(),
+                provenance: provenance(),
+                turn: 1,
+                round: RoundId::new(0),
+                model: "llama-3".to_owned(),
+                calls: vec![ToolCallEvent::new(
+                    "call_1",
+                    "read_file",
+                    json!({ "path": "notes.txt" }),
+                )],
+            },
+            json!({
+                "kind": "tool_call", "section": "chat", "turn": 1, "model": "llama-3",
+                "content": r#"[{"id":"call_1","name":"read_file","arguments":{"path":"notes.txt"}}]"#,
+            }),
+        ),
+        (
+            "thinking_keeps_model_and_omits_tool_call_id",
+            5,
+            Some(2),
+            Event::Thinking {
+                section: "chat".to_owned(),
+                provenance: provenance(),
+                turn: 2,
+                round: RoundId::new(1),
+                model: "llama-3".to_owned(),
+                text: "weighing the options".to_owned(),
+            },
+            json!({"kind": "agent_thought", "section": "chat", "turn": 2, "content": "weighing the options", "model": "llama-3"}),
+        ),
+        (
+            "tool_result_keeps_call_id_and_omits_model",
+            6,
+            None,
+            tool_result("call_7", "read_file", "files/read", None, "the file's text"),
+            json!({"kind": "tool_call_update", "section": "chat", "turn": 2, "content": "the file's text", "tool_call_id": "call_7"}),
+        ),
+        (
+            "script_tool_result_stays_tool_call_update",
+            7,
+            None,
+            tool_result("", "fetch", "web/fetch", Some("runvil"), "the page"),
+            json!({"kind": "tool_call_update", "section": "chat", "turn": 2, "content": "the page", "tool_call_id": ""}),
+        ),
+    ];
+
+    for (label, index, reply, event, expected_event) in cases {
+        let frame = AgentEventFrame::new(index, reply, &event)
+            .unwrap_or_else(|| panic!("{label}: event must project onto a wire frame"));
+        let mut expected = json!({"type": "agent_event", "index": index, "event": expected_event});
+        if let Some(reply_id) = reply {
+            expected["reply"] = json!(reply_id);
+        }
+        assert_eq!(wire(&frame), expected, "{label}");
+    }
+}
+
+#[test]
+fn non_wire_events_do_not_frame() {
+    let cases: [(&str, Event); 5] = [
+        (
+            "task_inbox_message",
+            Event::InboxMessage {
+                section: "Worker".to_owned(),
+                provenance: task_provenance(),
+                text: "also cover the tests".to_owned(),
+            },
+        ),
+        (
+            "task_inbox_waiting",
+            Event::InboxWaiting {
+                section: "Worker".to_owned(),
+                provenance: task_provenance(),
+            },
+        ),
+        (
+            "task_run_succeeded",
+            Event::RunSucceeded {
+                section: "Worker".to_owned(),
+                provenance: task_provenance(),
+            },
+        ),
+        (
+            "task_run_failed",
+            Event::RunFailed {
+                section: "Worker".to_owned(),
+                provenance: task_provenance(),
+            },
+        ),
+        (
+            "lifecycle_section_started",
+            Event::SectionStarted {
+                section: "chat".to_owned(),
+                provenance: provenance(),
+            },
+        ),
+    ];
+
+    for (label, event) in cases {
+        assert!(
+            AgentEventFrame::new(0, None, &event).is_none(),
+            "{label}: non-wire event must not frame"
+        );
+    }
 }
 
 #[test]
 fn each_request_frame_parses_into_its_variant() {
     let cases = [
         (
-            serde_json::json!({"type": "launch", "agent": "chat"}),
+            "launch",
+            json!({"type": "launch", "agent": "chat"}),
             SessionRequest::Launch {
                 agent: "chat".to_owned(),
             },
         ),
         (
-            serde_json::json!({"type": "attach", "session": "a1b2"}),
+            "attach",
+            json!({"type": "attach", "session": "a1b2"}),
             SessionRequest::Attach {
                 session: "a1b2".to_owned(),
             },
         ),
         (
-            serde_json::json!({"type": "cancel"}),
+            "cancel_bare",
+            json!({"type": "cancel"}),
             SessionRequest::Cancel,
         ),
         (
-            serde_json::json!({"type": "cancel", "id": 4}),
+            "cancel_with_id",
+            json!({"type": "cancel", "id": 4}),
             SessionRequest::Cancel,
         ),
     ];
-    for (frame, expected) in cases {
-        assert_eq!(SessionRequest::parse(&frame), Ok(expected), "{frame}");
+    for (label, frame, expected) in cases {
+        assert_eq!(
+            SessionRequest::parse(&frame),
+            Ok(expected),
+            "{label}: {frame}"
+        );
     }
 }
 
 #[test]
 fn malformed_request_frames_are_refused_with_the_socket_messages() {
-    let unknown = "unknown frame type; expected \"launch\", \"attach\", \"input_response\", \
-                   or \"cancel\"";
-    let cases = [
+    const UNKNOWN: &str = "unknown frame type; expected \"launch\", \"attach\", \
+                           \"input_response\", or \"cancel\"";
+    const CASES: &[(&str, &str, &str)] = &[
         (
-            serde_json::json!({"type": "launch"}),
+            "launch-missing-agent",
+            r#"{"type":"launch"}"#,
             "launch frame without an agent name",
         ),
         (
-            serde_json::json!({"type": "launch", "agent": 7}),
+            "launch-numeric-agent",
+            r#"{"type":"launch","agent":7}"#,
             "launch frame without an agent name",
         ),
         (
-            serde_json::json!({"type": "attach"}),
+            "attach-missing-session",
+            r#"{"type":"attach"}"#,
             "attach frame without a session id",
         ),
         (
-            serde_json::json!({"type": "attach", "session": null}),
+            "attach-null-session",
+            r#"{"type":"attach","session":null}"#,
             "attach frame without a session id",
         ),
-        (serde_json::json!({"type": "mystery"}), unknown),
-        (serde_json::json!({"agent": "chat"}), unknown),
-        (serde_json::json!({"type": 7}), unknown),
-        (serde_json::json!(["cancel"]), unknown),
-        (serde_json::json!("cancel"), unknown),
+        ("unknown-type", r#"{"type":"mystery"}"#, UNKNOWN),
+        ("missing-type", r#"{"agent":"chat"}"#, UNKNOWN),
+        ("numeric-type", r#"{"type":7}"#, UNKNOWN),
+        ("array-frame", r#"["cancel"]"#, UNKNOWN),
+        ("string-frame", r#""cancel""#, UNKNOWN),
     ];
-    for (frame, message) in cases {
-        let refusal = SessionRequest::parse(&frame).expect_err("the frame is refused");
-        assert_eq!(refusal.to_string(), message, "{frame}");
+    for &(label, raw, expected) in CASES {
+        let frame: Value =
+            serde_json::from_str(raw).unwrap_or_else(|e| panic!("{label}: valid JSON: {e}"));
+        let Err(refusal) = SessionRequest::parse(&frame) else {
+            panic!("{label}: {frame} must be refused");
+        };
+        assert_eq!(refusal.to_string(), expected, "{label}: {frame}");
     }
 }
 
@@ -439,20 +389,24 @@ fn the_shared_fixture_pins_exactly_the_agreed_case_list() {
             "input_response",
             "launch",
         ],
-        "both suites pin exactly the same case list, so a case added on \
-         one side fails the other"
+        "both suites pin exactly the same case list, so a case added on one side fails the other"
     );
 }
 
 #[test]
 fn server_to_client_agent_frames_match_the_shared_fixture() {
-    // Each typed frame serializes to its fixture entry, compared as
-    // values so key order in the file is free.
     let fixture = agent_fixture();
-    let agents = AgentsFrame::new(vec!["chat".to_owned(), "research".to_owned()]);
-    assert_eq!(wire(&agents), fixture["agents"]);
-    let session = AgentSessionFrame::new("a1b2".to_owned(), "chat".to_owned());
-    assert_eq!(wire(&session), fixture["agent_session"]);
+    assert_eq!(
+        wire(&AgentsFrame::new(vec![
+            "chat".to_owned(),
+            "research".to_owned()
+        ])),
+        fixture["agents"]
+    );
+    assert_eq!(
+        wire(&AgentSessionFrame::new("a1b2", "chat")),
+        fixture["agent_session"]
+    );
     assert_eq!(
         wire(&AgentEventFrame::new(3, None, &operator_message("hi"))),
         fixture["agent_event_minimal"]
@@ -470,10 +424,22 @@ fn server_to_client_agent_frames_match_the_shared_fixture() {
         fixture["agent_event_stamped"],
         "the event serializes in its wire shape, metrics and all"
     );
-    let text = AgentDeltaFrame::new(AgentDeltaKind::Text, "po".to_owned(), 2);
-    assert_eq!(wire(&text), fixture["agent_delta_text"]);
-    let reasoning = AgentDeltaFrame::new(AgentDeltaKind::Reasoning, "hmm".to_owned(), 2);
-    assert_eq!(wire(&reasoning), fixture["agent_delta_reasoning"]);
+    assert_eq!(
+        wire(&AgentDeltaFrame::new(
+            AgentDeltaKind::Text,
+            "po".to_owned(),
+            2
+        )),
+        fixture["agent_delta_text"]
+    );
+    assert_eq!(
+        wire(&AgentDeltaFrame::new(
+            AgentDeltaKind::Reasoning,
+            "hmm".to_owned(),
+            2
+        )),
+        fixture["agent_delta_reasoning"]
+    );
 }
 
 #[test]

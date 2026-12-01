@@ -5,28 +5,11 @@
 //! registered background task hands the server that close as its
 //! shutdown lever.
 
-use super::*;
-
 use workshop_registry::Registry;
 
+use super::*;
 use crate::handles::register_tasks;
-use crate::workspace_file::WorkspaceFile;
-
-/// The sorted names of every entry directly inside `dir`.
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .expect("the directory lists")
-        .map(|entry| {
-            entry
-                .expect("entry reads")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
-}
+use crate::test_support::{file_grants, names_in};
 
 #[tokio::test]
 async fn close_backing_on_an_ephemeral_workspace_is_a_no_op() {
@@ -81,17 +64,8 @@ async fn close_backing_leaves_one_file_and_no_sidecar() {
         vec![root.clone()],
         "the confinement grants stand; only the mirror was let go"
     );
-    let file = WorkspaceFile::open(&file_path)
-        .await
-        .expect("the closed file reopens on its own");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
     assert_eq!(
-        contents
-            .grants
-            .into_iter()
-            .map(|grant| grant.path)
-            .collect::<Vec<_>>(),
+        file_grants(&file_path).await,
         vec![root],
         "the grant persisted before the close is in the file"
     );

@@ -1,14 +1,5 @@
-//! Mapping a local directory into a run's filesystem: a directory mapped
-//! under `/_runvil` reads through the mapping, is reached by listing down
-//! from the root, refuses writes, leaves the in-memory root writable, and
-//! is visible to a prompt that runs over the filesystem. The file tools
-//! and the shell of such a prompt change nothing under the mapping, and
-//! the shell still writes a file of the in-memory root beside it. Two
-//! directories mapped one after the other are both visible, as the guide
-//! and the C drive are with both switches on. Every test uses a local
-//! directory it makes, so none depends on the language guide's files or
-//! on a path on any one machine, but for the one that maps a drive's
-//! root, which runs on Windows alone.
+//! Mapping local directories read-only into a run's VFS while leaving
+//! the in-memory root writable.
 
 use std::error::Error;
 use std::path::Path;
@@ -16,104 +7,109 @@ use std::path::Path;
 use runvil::vfs::{Access, FileType, Origin, VfsError, VfsRef};
 use workshop_registry::Registry;
 
-use super::mount_at;
+use crate::agents::tests::{BASHKIT_LIBRARY, STD_LIBRARY, plugin_dir_of, run_prompt_over, serving};
 #[cfg(windows)]
-use super::{C_DRIVE_MOUNT, C_DRIVE_SOURCE};
-use crate::agents::server_host;
-use crate::agents::tests::{BASHKIT_LIBRARY, plugin_dir, plugin_dir_of, run_prompt_over, serving};
+use crate::agents::{C_DRIVE_MOUNT, C_DRIVE_SOURCE};
+use crate::agents::{mount_at, server_host};
 
-/// What a test returns: any error from setup or from the VFS fails it.
 type Outcome = Result<(), Box<dyn Error>>;
 
-/// Where the local directory is mapped.
 const MOUNT: &str = "/_runvil/test";
-
-/// The one page the local directory holds.
 const PAGE: &str = "hello.md";
-
-/// What that page says.
 const TEXT: &str = "# Hello from a local page\n";
 
-/// A directory holding the one page.
-fn local_directory() -> Result<tempfile::TempDir, Box<dyn Error>> {
+const OTHER_MOUNT: &str = "/c";
+const OTHER_PAGE: &str = "other.md";
+const OTHER_TEXT: &str = "# Hello from another page\n";
+
+fn dir_with_file(name: &str, text: &str) -> Result<tempfile::TempDir, Box<dyn Error>> {
     let directory = tempfile::tempdir().map_err(|e| format!("create a temp dir: {e}"))?;
-    let page = directory.path().join(PAGE);
-    std::fs::write(&page, TEXT).map_err(|e| format!("write {}: {e}", page.display()))?;
+    let page = directory.path().join(name);
+    std::fs::write(&page, text).map_err(|e| format!("write {}: {e}", page.display()))?;
     Ok(directory)
 }
 
-/// The filesystem with `source` mapped to [`MOUNT`].
-fn filesystem_with(source: &Path) -> VfsRef {
+fn mounted(source: &Path) -> VfsRef {
     mount_at(VfsRef::default(), MOUNT, source)
 }
 
-/// A run's access over the filesystem with `source` mapped to [`MOUNT`].
-fn access_with(source: &Path) -> Result<Access, VfsError> {
-    filesystem_with(source).acquire(Origin::new("local mapping test"))
+fn list_names(access: &Access, path: &str) -> Result<Vec<String>, VfsError> {
+    Ok(access.list(path)?.into_iter().map(|e| e.name).collect())
+}
+
+#[track_caller]
+fn assert_read_only(access: &Access, path: &str, bytes: &[u8]) {
+    let written = access.write(path, bytes);
+    assert!(
+        matches!(written, Err(VfsError::ReadOnly { .. })),
+        "{path}: {written:?}"
+    );
+}
+
+fn assert_dir_unchanged(dir: &Path) -> Outcome {
+    let page = dir.join(PAGE);
+    let text =
+        std::fs::read_to_string(&page).map_err(|e| format!("read {}: {e}", page.display()))?;
+    assert_eq!(text, TEXT, "the page is as it was");
+    assert!(!dir.join("new.md").exists());
+    Ok(())
+}
+
+async fn run_mapped_prompt(
+    test: &str,
+    library: &str,
+    prompt: &str,
+    vfs: VfsRef,
+) -> Result<String, Box<dyn Error>> {
+    let (plugins, _library) = plugin_dir_of(test, library);
+    let host = server_host(
+        serving(prompt),
+        &Registry::new(),
+        None,
+        Some(plugins.path()),
+    );
+    match run_prompt_over(host, vfs).await {
+        Ok(Ok(final_text)) => Ok(final_text),
+        result => Err(format!("the prompt did not complete: {result:?}").into()),
+    }
 }
 
 #[test]
 fn a_page_of_the_directory_reads_through_the_mapping() -> Outcome {
-    let directory = local_directory()?;
-    let access = access_with(directory.path())?;
+    let directory = dir_with_file(PAGE, TEXT)?;
+    let access = mounted(directory.path()).acquire(Origin::new("local mapping test"))?;
 
     assert_eq!(access.read_string(&format!("{MOUNT}/{PAGE}"))?, TEXT);
-    let names: Vec<String> = access
-        .list(MOUNT)?
-        .into_iter()
-        .map(|entry| entry.name)
-        .collect();
-    assert_eq!(names, [PAGE]);
+    assert_eq!(list_names(&access, MOUNT)?, [PAGE]);
     Ok(())
 }
 
 #[test]
 fn listing_down_from_the_root_reaches_the_directory() -> Outcome {
-    let directory = local_directory()?;
-    let access = access_with(directory.path())?;
-    let names = |path: &str| -> Result<Vec<String>, VfsError> {
-        Ok(access
-            .list(path)?
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect())
-    };
+    let directory = dir_with_file(PAGE, TEXT)?;
+    let access = mounted(directory.path()).acquire(Origin::new("local mapping test"))?;
 
-    // The in-memory root holds nothing, so the mapping is the only way down.
-    assert_eq!(names("/")?, ["_runvil"]);
-    assert_eq!(names("/_runvil")?, ["test"]);
-    assert_eq!(names(MOUNT)?, [PAGE]);
+    assert_eq!(list_names(&access, "/")?, ["_runvil"]);
+    assert_eq!(list_names(&access, "/_runvil")?, ["test"]);
+    assert_eq!(list_names(&access, MOUNT)?, [PAGE]);
     assert_eq!(access.stat("/_runvil")?.file_type, FileType::Directory);
     Ok(())
 }
 
 #[test]
 fn the_mapping_refuses_a_write_and_leaves_the_page_alone() -> Outcome {
-    let directory = local_directory()?;
-    let access = access_with(directory.path())?;
+    let directory = dir_with_file(PAGE, TEXT)?;
+    let access = mounted(directory.path()).acquire(Origin::new("local mapping test"))?;
 
-    let created = access.write(&format!("{MOUNT}/new.md"), b"new");
-    assert!(
-        matches!(created, Err(VfsError::ReadOnly { .. })),
-        "{created:?}"
-    );
-    let replaced = access.write(&format!("{MOUNT}/{PAGE}"), b"changed");
-    assert!(
-        matches!(replaced, Err(VfsError::ReadOnly { .. })),
-        "{replaced:?}"
-    );
-    let page = directory.path().join(PAGE);
-    let text =
-        std::fs::read_to_string(&page).map_err(|e| format!("read {}: {e}", page.display()))?;
-    assert_eq!(text, TEXT);
-    assert!(!directory.path().join("new.md").exists());
-    Ok(())
+    assert_read_only(&access, &format!("{MOUNT}/new.md"), b"new");
+    assert_read_only(&access, &format!("{MOUNT}/{PAGE}"), b"changed");
+    assert_dir_unchanged(directory.path())
 }
 
 #[test]
 fn the_in_memory_root_stays_writable_beside_the_mapping() -> Outcome {
-    let directory = local_directory()?;
-    let access = access_with(directory.path())?;
+    let directory = dir_with_file(PAGE, TEXT)?;
+    let access = mounted(directory.path()).acquire(Origin::new("local mapping test"))?;
 
     access.write("/scratch.txt", b"kept")?;
     assert_eq!(access.read_string("/scratch.txt")?, "kept");
@@ -122,9 +118,9 @@ fn the_in_memory_root_stays_writable_beside_the_mapping() -> Outcome {
 
 #[test]
 fn a_directory_that_cannot_be_mapped_leaves_the_run_its_root() -> Outcome {
-    let directory = local_directory()?;
+    let directory = dir_with_file(PAGE, TEXT)?;
     let missing = directory.path().join("no-such-directory");
-    let access = access_with(&missing)?;
+    let access = mounted(&missing).acquire(Origin::new("local mapping test"))?;
 
     assert!(!access.exists(MOUNT)?, "nothing is mapped");
     access.write("/scratch.txt", b"kept")?;
@@ -132,28 +128,11 @@ fn a_directory_that_cannot_be_mapped_leaves_the_run_its_root() -> Outcome {
     Ok(())
 }
 
-/// Where a second local directory is mapped.
-const OTHER_MOUNT: &str = "/c";
-
-/// The one page the second local directory holds.
-const OTHER_PAGE: &str = "other.md";
-
-/// What that page says.
-const OTHER_TEXT: &str = "# Hello from another page\n";
-
-/// A second directory, holding its own page.
-fn other_directory() -> Result<tempfile::TempDir, Box<dyn Error>> {
-    let directory = tempfile::tempdir().map_err(|e| format!("create a temp dir: {e}"))?;
-    let page = directory.path().join(OTHER_PAGE);
-    std::fs::write(&page, OTHER_TEXT).map_err(|e| format!("write {}: {e}", page.display()))?;
-    Ok(directory)
-}
-
 #[test]
 fn two_directories_mapped_one_after_the_other_are_both_visible() -> Outcome {
-    let first = local_directory()?;
-    let second = other_directory()?;
-    let access = mount_at(filesystem_with(first.path()), OTHER_MOUNT, second.path())
+    let first = dir_with_file(PAGE, TEXT)?;
+    let second = dir_with_file(OTHER_PAGE, OTHER_TEXT)?;
+    let access = mount_at(mounted(first.path()), OTHER_MOUNT, second.path())
         .acquire(Origin::new("two mappings test"))?;
 
     assert_eq!(access.read_string(&format!("{MOUNT}/{PAGE}"))?, TEXT);
@@ -161,25 +140,13 @@ fn two_directories_mapped_one_after_the_other_are_both_visible() -> Outcome {
         access.read_string(&format!("{OTHER_MOUNT}/{OTHER_PAGE}"))?,
         OTHER_TEXT
     );
-    let names: Vec<String> = access
-        .list("/")?
-        .into_iter()
-        .map(|entry| entry.name)
-        .collect();
-    assert_eq!(names, ["_runvil", "c"], "the root lists both ways down");
-
-    let written = access.write(&format!("{OTHER_MOUNT}/new.md"), b"new");
-    assert!(
-        matches!(written, Err(VfsError::ReadOnly { .. })),
-        "{written:?}"
-    );
+    assert_eq!(list_names(&access, "/")?, ["_runvil", "c"]);
+    assert_read_only(&access, &format!("{OTHER_MOUNT}/new.md"), b"new");
     access.write("/scratch.txt", b"kept")?;
     assert_eq!(access.read_string("/scratch.txt")?, "kept");
     Ok(())
 }
 
-/// The root of a drive maps as any directory does, which is what the C
-/// drive switch relies on. A machine with no C drive has nothing to map.
 #[cfg(windows)]
 #[test]
 fn a_drives_root_maps_read_only_like_any_directory() -> Outcome {
@@ -189,28 +156,17 @@ fn a_drives_root_maps_read_only_like_any_directory() -> Outcome {
     }
     let access =
         mount_at(VfsRef::default(), C_DRIVE_MOUNT, root).acquire(Origin::new("drive root test"))?;
-
     assert_eq!(access.stat(C_DRIVE_MOUNT)?.file_type, FileType::Directory);
-    assert!(
-        !access.list(C_DRIVE_MOUNT)?.is_empty(),
-        "the drive's root lists its entries"
-    );
-    let written = access.write(&format!("{C_DRIVE_MOUNT}/runvil-test.tmp"), b"x");
-    assert!(
-        matches!(written, Err(VfsError::ReadOnly { .. })),
-        "{written:?}"
-    );
+    assert!(!access.list(C_DRIVE_MOUNT)?.is_empty());
+    assert_read_only(&access, &format!("{C_DRIVE_MOUNT}/runvil-test.tmp"), b"x");
     Ok(())
 }
 
-/// A prompt that lists `/_runvil` and reads the mapped page with the `std`
-/// file tools, and returns both answers.
 const PROMPT: &str = r"---
 name: sees-the-mapping
 description: lists and reads a mapped directory
 runvil: 0
-uses:
-  - std
+uses: [std]
 ---
 
 ## Only
@@ -224,40 +180,27 @@ return listing .. '\n' .. page
 
 #[tokio::test]
 async fn a_prompt_sees_the_directory_mapped_under_the_runvil_mount() -> Outcome {
-    let directory = local_directory()?;
-    // The std Plugin is a library, which the Host loads from a directory.
-    let (plugins, _library) = plugin_dir("sees-the-mapping");
-    let host = server_host(
-        serving(PROMPT),
-        &Registry::new(),
-        None,
-        Some(plugins.path()),
-    );
-
-    let result = run_prompt_over(host, filesystem_with(directory.path())).await;
-
-    let Ok(Ok(final_text)) = result else {
-        return Err(format!("the prompt did not complete: {result:?}").into());
-    };
-    assert!(
-        final_text.contains("  - test/"),
-        "the prompt lists the mapping under /_runvil: {final_text}"
-    );
+    let directory = dir_with_file(PAGE, TEXT)?;
+    let final_text = run_mapped_prompt(
+        "sees-the-mapping",
+        STD_LIBRARY,
+        PROMPT,
+        mounted(directory.path()),
+    )
+    .await?;
+    assert!(final_text.contains("  - test/"), "{final_text}");
     assert!(
         final_text.contains("     1|# Hello from a local page"),
-        "the prompt reads the mapped page: {final_text}"
+        "{final_text}"
     );
     Ok(())
 }
 
-/// A prompt that asks the three `std` tools that change files to change
-/// the mapped directory, and returns each refusal on a line of its own.
 const CHANGING_PROMPT: &str = r"---
 name: changes-the-mapping
 description: tries to change a mapped directory
 runvil: 0
-uses:
-  - std
+uses: [std]
 ---
 
 ## Only
@@ -269,9 +212,7 @@ local function refused(tool, arguments)
 end
 return table.concat({
   refused('std/write', { path = '/_runvil/test/new.md', contents = 'new' }),
-  refused('std/replace', {
-    path = '/_runvil/test/hello.md', old_string = 'Hello', new_string = 'Goodbye',
-  }),
+  refused('std/replace', { path = '/_runvil/test/hello.md', old_string = 'Hello', new_string = 'Goodbye' }),
   refused('std/rm', { path = '/_runvil/test/hello.md' }),
 }, '\n')
 ```
@@ -279,20 +220,15 @@ return table.concat({
 
 #[tokio::test]
 async fn the_file_tools_change_nothing_under_the_mapping() -> Outcome {
-    let directory = local_directory()?;
-    let (plugins, _library) = plugin_dir("changes-the-mapping");
-    let host = server_host(
-        serving(CHANGING_PROMPT),
-        &Registry::new(),
-        None,
-        Some(plugins.path()),
-    );
+    let directory = dir_with_file(PAGE, TEXT)?;
+    let final_text = run_mapped_prompt(
+        "changes-the-mapping",
+        STD_LIBRARY,
+        CHANGING_PROMPT,
+        mounted(directory.path()),
+    )
+    .await?;
 
-    let result = run_prompt_over(host, filesystem_with(directory.path())).await;
-
-    let Ok(Ok(final_text)) = result else {
-        return Err(format!("the prompt did not complete: {result:?}").into());
-    };
     let refusals: Vec<&str> = final_text.lines().collect();
     assert_eq!(refusals.len(), 3, "one line for each tool: {final_text}");
     for (refusal, path) in refusals.iter().zip([
@@ -302,20 +238,12 @@ async fn the_file_tools_change_nothing_under_the_mapping() -> Outcome {
     ]) {
         assert!(
             refusal.ends_with(&format!("{path} is served read-only and cannot change")),
-            "the tool answers with the mapping's refusal: {refusal}"
+            "{refusal}"
         );
     }
-    let page = directory.path().join(PAGE);
-    let text =
-        std::fs::read_to_string(&page).map_err(|e| format!("read {}: {e}", page.display()))?;
-    assert_eq!(text, TEXT, "the page is as it was");
-    assert!(!directory.path().join("new.md").exists());
-    Ok(())
+    assert_dir_unchanged(directory.path())
 }
 
-/// A prompt that asks the shell to make a file in the mapped directory,
-/// to remove its page, and to make a file in the in-memory root, and
-/// returns what the shell answers.
 const CHANGING_SHELL_PROMPT: &str = r#"---
 name: shells-into-the-mapping
 description: tries to change a mapped directory with the shell
@@ -336,44 +264,35 @@ return tools.call('bash/shell', {
 
 #[tokio::test]
 async fn the_shell_changes_nothing_under_the_mapping_and_writes_beside_it() -> Outcome {
-    let directory = local_directory()?;
-    let vfs = filesystem_with(directory.path());
-    let (plugins, _library) = plugin_dir_of("shells-into-the-mapping", BASHKIT_LIBRARY);
-    let host = server_host(
-        serving(CHANGING_SHELL_PROMPT),
-        &Registry::new(),
-        None,
-        Some(plugins.path()),
-    );
+    let directory = dir_with_file(PAGE, TEXT)?;
+    let vfs = mounted(directory.path());
+    let final_text = run_mapped_prompt(
+        "shells-into-the-mapping",
+        BASHKIT_LIBRARY,
+        CHANGING_SHELL_PROMPT,
+        vfs.clone(),
+    )
+    .await?;
 
-    let result = run_prompt_over(host, vfs.clone()).await;
-
-    let Ok(Ok(final_text)) = result else {
-        return Err(format!("the prompt did not complete: {result:?}").into());
-    };
     assert!(
         final_text.contains("```\nwrite 1\nremove 1\nkept\n"),
-        "the write and the removal under the mapping both fail, and the shell writes and \
-         reads a file of the in-memory root: {final_text}"
+        "{final_text}"
     );
     for path in ["/_runvil/test/new.md", "/_runvil/test/hello.md"] {
         assert!(
             final_text.contains(&format!("{path} is served read-only and cannot change\n")),
-            "the shell prints the mapping's refusal of {path}: {final_text}"
+            "{final_text}"
         );
     }
-    let page = directory.path().join(PAGE);
-    let text =
-        std::fs::read_to_string(&page).map_err(|e| format!("read {}: {e}", page.display()))?;
-    assert_eq!(text, TEXT, "the page is as it was");
-    assert!(!directory.path().join("new.md").exists());
-    let access = vfs.acquire(Origin::new("check"))?;
-    assert_eq!(access.read_string("/scratch.txt")?, "kept\n");
+    assert_dir_unchanged(directory.path())?;
+    assert_eq!(
+        vfs.acquire(Origin::new("check"))?
+            .read_string("/scratch.txt")?,
+        "kept\n"
+    );
     Ok(())
 }
 
-/// A prompt that lists the root and reads a page of each mapped
-/// directory with the shell, and returns what the shell answers.
 const SHELL_PROMPT: &str = r"---
 name: shells-over-the-mappings
 description: reads two mapped directories with the shell
@@ -392,28 +311,23 @@ return tools.call('bash/shell', {
 
 #[tokio::test]
 async fn the_shell_reads_two_directories_mapped_into_its_run() -> Outcome {
-    let first = local_directory()?;
-    let second = other_directory()?;
-    let vfs = mount_at(filesystem_with(first.path()), OTHER_MOUNT, second.path());
-    let (plugins, _library) = plugin_dir_of("shells-over-the-mappings", BASHKIT_LIBRARY);
-    let host = server_host(
-        serving(SHELL_PROMPT),
-        &Registry::new(),
-        None,
-        Some(plugins.path()),
-    );
+    let first = dir_with_file(PAGE, TEXT)?;
+    let second = dir_with_file(OTHER_PAGE, OTHER_TEXT)?;
+    let vfs = mount_at(mounted(first.path()), OTHER_MOUNT, second.path());
+    let final_text = run_mapped_prompt(
+        "shells-over-the-mappings",
+        BASHKIT_LIBRARY,
+        SHELL_PROMPT,
+        vfs,
+    )
+    .await?;
 
-    let result = run_prompt_over(host, vfs).await;
-
-    let Ok(Ok(final_text)) = result else {
-        return Err(format!("the prompt did not complete: {result:?}").into());
-    };
     assert!(
         final_text.contains(
             "Exit code: 0\n\nCommand output:\n\n```\n_runvil\nc\n# Hello from another page\n\
              # Hello from a local page\n```"
         ),
-        "the shell lists both mappings at the root and reads a page of each: {final_text}"
+        "{final_text}"
     );
     Ok(())
 }

@@ -74,6 +74,8 @@ fn an_unreadable_chat_md_surfaces_its_error_rather_than_the_built_in() {
     );
 }
 
+const REFUSED_NAMES: &[&str] = &["ghost", "hidden", "../echo", "echo.md", "", "sub/echo"];
+
 #[test]
 fn a_launch_loads_only_a_name_the_agent_menu_lists() {
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -86,7 +88,7 @@ fn a_launch_loads_only_a_name_the_agent_menu_lists() {
             "# echo".to_owned()
         )
     );
-    for refused in ["ghost", "hidden", "../echo", "echo.md"] {
+    for &refused in REFUSED_NAMES {
         let error = load_agent(dir.path(), refused)
             .expect_err("a name the menu does not list never reaches the filesystem");
         assert!(
@@ -96,7 +98,7 @@ fn a_launch_loads_only_a_name_the_agent_menu_lists() {
         assert_eq!(
             error.to_string(),
             format!("unknown agent {refused:?}: not in the agents directory"),
-            "the refusal keeps its text"
+            "{refused:?}: refusal keeps its text"
         );
     }
 }

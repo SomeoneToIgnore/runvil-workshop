@@ -19,20 +19,24 @@
 //! layout is view state and persists through the UI-state buckets
 //! (`workshop-user-state` and the workspace file).
 
-mod memory;
-
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::runtime::Handle;
 use tokio::sync::broadcast;
-
 use workshop_protocol::WorkbenchSnapshot;
-use workshop_support::RetainedBus;
+use workshop_support::{RetainedBus, write_atomic};
 
 use crate::catalog::CatalogBus;
 
-use self::memory::{MemoryWriter, PendingWrite, WORKSHOP_STATE_FILE, load_memory, store_pending};
+/// Name of the persisted server-state file, written in the server's
+/// state directory.
+const WORKSHOP_STATE_FILE: &str = "workshop-state.json";
 
 /// Ring capacity of the menu bus. Pushes follow user interactions and
 /// heartbeat transitions, so a handful of slots is generous.
@@ -101,39 +105,59 @@ fn describe_target(name: Option<&str>) -> String {
 }
 
 impl MenuState {
-    /// Applies the remembered-else-first selection rule for `profile`:
-    /// the remembered model when `models` still holds it, else the first
-    /// catalog model. Records the choice in per-profile memory and
-    /// returns its pending write when a model was selected. Shared by
-    /// [`MenuBus::finish_switch`] and [`MenuBus::restore_selection`].
+    /// Applies the remembered-else-first selection rule for the active
+    /// profile: the remembered model when `models` still holds it, else
+    /// the first catalog model. Records the choice in per-profile memory
+    /// and returns its pending write when a profile is active and a model
+    /// was selected; with no active profile, selects the first catalog
+    /// model without touching memory. Shared by [`MenuBus::finish_switch`]
+    /// and [`MenuBus::restore_selection`].
     #[must_use]
-    fn select_for_profile(
-        &mut self,
-        profile: String,
-        models: &[serde_json::Value],
-    ) -> Option<PendingWrite> {
-        self.selected_model = self
-            .last_selected
-            .get(&profile)
+    fn select_for_profile(&mut self, models: &[Value]) -> Option<PendingWrite> {
+        let Self {
+            active,
+            selected_model,
+            last_selected,
+            memory,
+            ..
+        } = self;
+        let Some(profile) = active.as_deref() else {
+            *selected_model = first_model_id(models);
+            return None;
+        };
+        *selected_model = last_selected
+            .get(profile)
             .filter(|id| models_contain(models, id))
             .cloned()
             .or_else(|| first_model_id(models));
-        let id = self.selected_model.clone()?;
-        self.remember(profile, id)
+        let id = selected_model.as_deref()?;
+        remember(last_selected, memory, profile, id)
     }
+}
 
-    /// Records `id` as the remembered model for `profile` and snapshots
-    /// the serialized memory as a [`PendingWrite`] for the caller to
-    /// perform once the state lock is released - the mutators run on the
-    /// async runtime, and file IO under the guard would block the
-    /// executor. `None` when persistence is disabled.
-    #[must_use]
-    fn remember(&mut self, profile: String, id: String) -> Option<PendingWrite> {
-        self.last_selected.insert(profile, id);
-        let memory = self.memory.as_mut()?;
-        let payload = serde_json::json!({ "last_selected": &self.last_selected });
-        Some(memory.pending(payload.to_string().into_bytes()))
+/// Records `id` as the remembered model for `profile` and snapshots
+/// the serialized memory as a [`PendingWrite`] for the caller to
+/// perform once the state lock is released - the mutators run on the
+/// async runtime, and file IO under the guard would block the
+/// executor. `None` when persistence is disabled.
+#[must_use]
+fn remember(
+    last_selected: &mut HashMap<String, String>,
+    memory: &mut Option<MemoryWriter>,
+    profile: &str,
+    id: &str,
+) -> Option<PendingWrite> {
+    if let Some(entry) = last_selected.get_mut(profile) {
+        if entry != id {
+            entry.clear();
+            entry.push_str(id);
+        }
+    } else {
+        last_selected.insert(profile.to_owned(), id.to_owned());
     }
+    let memory = memory.as_mut()?;
+    let payload = serde_json::json!({ "last_selected": &*last_selected });
+    Some(memory.pending(payload.to_string().into_bytes()))
 }
 
 /// A refused menu mutation. A refusal is a state to report, not an error
@@ -216,14 +240,20 @@ impl MenuBus {
     /// current catalog; the refused selection is not applied.
     pub fn set_selected(&self, id: &str) -> Result<(), MenuRefusal> {
         if !self.catalog_has(id) {
-            return Err(MenuRefusal::UnknownModel { id: id.to_string() });
+            return Err(MenuRefusal::UnknownModel { id: id.to_owned() });
         }
         let mut state = self.lock_state();
-        state.selected_model = Some(id.to_string());
-        let pending = state
-            .active
-            .clone()
-            .and_then(|profile| state.remember(profile, id.to_string()));
+        let MenuState {
+            active,
+            selected_model,
+            last_selected,
+            memory,
+            ..
+        } = &mut *state;
+        *selected_model = Some(id.to_owned());
+        let pending = active
+            .as_deref()
+            .and_then(|profile| remember(last_selected, memory, profile, id));
         self.publish(&state);
         drop(state);
         store_pending(pending);
@@ -268,20 +298,16 @@ impl MenuBus {
             tracing::warn!("finish_switch with no switch in flight; ignored");
             return;
         };
-        let mut pending = None;
-        if outcome == SwitchOutcome::Completed {
+        let pending = if outcome == SwitchOutcome::Completed {
             let models = self.catalog_models();
-            match target {
-                SwitchTarget::Profile(profile) => {
-                    state.active = Some(profile.clone());
-                    pending = state.select_for_profile(profile, &models);
-                }
-                SwitchTarget::NoProfile => {
-                    state.active = None;
-                    state.selected_model = first_model_id(&models);
-                }
-            }
-        }
+            state.active = match target {
+                SwitchTarget::Profile(profile) => Some(profile),
+                SwitchTarget::NoProfile => None,
+            };
+            state.select_for_profile(&models)
+        } else {
+            None
+        };
         self.publish(&state);
         drop(state);
         store_pending(pending);
@@ -302,14 +328,7 @@ impl MenuBus {
             return;
         }
         let models = self.catalog_models();
-        let pending = if let Some(profile) = state.active.clone() {
-            state.select_for_profile(profile, &models)
-        } else {
-            // No active profile means no memory to consult and none to
-            // record; fall straight back to the first catalog model.
-            state.selected_model = first_model_id(&models);
-            None
-        };
+        let pending = state.select_for_profile(&models);
         if state.selected_model.is_none() {
             return;
         }
@@ -406,7 +425,7 @@ impl MenuBus {
     }
 
     /// The current catalog's models array, empty before the first push.
-    fn catalog_models(&self) -> Vec<serde_json::Value> {
+    fn catalog_models(&self) -> Vec<Value> {
         self.catalog
             .latest()
             .map_or_else(Vec::new, |push| push.models)
@@ -414,20 +433,145 @@ impl MenuBus {
 }
 
 /// Whether the catalog `models` array holds an entry whose `id` is `id`.
-fn models_contain(models: &[serde_json::Value], id: &str) -> bool {
+fn models_contain(models: &[Value], id: &str) -> bool {
     models
         .iter()
-        .any(|model| model.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        .any(|model| model.get("id").and_then(Value::as_str) == Some(id))
 }
 
 /// The `id` of the first catalog entry, when there is one.
-fn first_model_id(models: &[serde_json::Value]) -> Option<String> {
-    models.iter().find_map(|model| {
-        model
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    })
+fn first_model_id(models: &[Value]) -> Option<String> {
+    models
+        .iter()
+        .find_map(|model| model.get("id").and_then(Value::as_str).map(str::to_owned))
+}
+
+/// The memory file's writer: where the memory persists, the sequence the
+/// next snapshot takes, and the write gate its pending writes share. It
+/// lives in the menu state, so snapshots take their sequences under the
+/// state lock, in the order their contents were captured.
+#[derive(Debug)]
+struct MemoryWriter {
+    /// Where the memory persists.
+    path: PathBuf,
+    /// The sequence of the last snapshot taken; 0 before the first.
+    last_taken: u64,
+    /// Shared with every pending write; see [`PendingWrite`].
+    gate: Arc<Mutex<u64>>,
+}
+
+impl MemoryWriter {
+    /// A writer for the memory file at `path`, with nothing taken or
+    /// written yet.
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            last_taken: 0,
+            gate: Arc::default(),
+        }
+    }
+
+    /// Takes `bytes` as the newest snapshot awaiting its write.
+    fn pending(&mut self, bytes: Vec<u8>) -> PendingWrite {
+        self.last_taken += 1;
+        PendingWrite {
+            path: self.path.clone(),
+            bytes,
+            sequence: self.last_taken,
+            gate: Arc::clone(&self.gate),
+        }
+    }
+}
+
+/// One serialized memory snapshot awaiting its write: the bytes, path,
+/// and sequence are captured under the state lock, and the write runs
+/// after the guard drops, off the async executor.
+#[derive(Debug)]
+struct PendingWrite {
+    /// Where the memory persists.
+    path: PathBuf,
+    /// The serialized [`WORKSHOP_STATE_FILE`] contents.
+    bytes: Vec<u8>,
+    /// The snapshot's place in capture order, starting at 1.
+    sequence: u64,
+    /// The memory file's write gate: held across each write so writes
+    /// never interleave, it holds the sequence of the last snapshot
+    /// written, 0 before the first.
+    gate: Arc<Mutex<u64>>,
+}
+
+/// The persisted shape of [`WORKSHOP_STATE_FILE`]. Server state only:
+/// the UI's panel layout is view state and persists through the UI-state
+/// buckets (`workshop-user-state` and the workspace file), never here.
+#[derive(Debug, Deserialize)]
+struct StoredState {
+    /// Remembered model selection per profile name.
+    last_selected: HashMap<String, String>,
+}
+
+/// Loads the per-profile model memory. A missing, unreadable, or corrupt
+/// file means "no memory yet": logged and tolerated.
+fn load_memory(path: &Path) -> HashMap<String, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "workshop state unreadable; starting with no model memory"
+                );
+            }
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str::<StoredState>(&raw) {
+        Ok(stored) => stored.last_selected,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "workshop state corrupt; starting with no model memory"
+            );
+            HashMap::new()
+        }
+    }
+}
+
+/// Performs a pending memory write off the async executor. On a runtime
+/// the file IO moves to the blocking pool and completes in the
+/// background - the memory file is a best-effort cache, so no caller
+/// awaits it. Outside a runtime (the unit tests drive the mutators
+/// synchronously) the write runs inline instead.
+fn store_pending(pending: Option<PendingWrite>) {
+    let Some(pending) = pending else { return };
+    match Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(move || store_memory(&pending));
+        }
+        Err(_) => store_memory(&pending),
+    }
+}
+
+/// Writes one per-profile model-memory snapshot through the shared
+/// atomic-write helper, so a crash mid-write cannot leave a truncated
+/// [`WORKSHOP_STATE_FILE`]. Pending writes reach the blocking pool in
+/// no guaranteed order, so the gate serializes them and skips a snapshot
+/// no newer than the last one written: the newest snapshot wins. A
+/// failed write costs the memory, not the process: logged and tolerated.
+fn store_memory(pending: &PendingWrite) {
+    let mut last_written = pending.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    if pending.sequence <= *last_written {
+        return;
+    }
+    match write_atomic(&pending.path, &pending.bytes) {
+        Ok(()) => *last_written = pending.sequence,
+        Err(error) => tracing::warn!(
+            %error,
+            path = %pending.path.display(),
+            "workshop state write failed; model memory not persisted"
+        ),
+    }
 }
 
 #[cfg(test)]

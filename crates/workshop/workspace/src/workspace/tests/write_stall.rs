@@ -19,7 +19,7 @@ fn an_armed_stall_holds_only_the_next_write_until_released() {
     let writer = {
         let workspace = workspace.clone();
         let file = file.clone();
-        thread::spawn(move || workspace.write_file(&file, "late", None))
+        thread::spawn(move || workspace.write_file(&file, "late".to_owned(), None))
     };
     thread::sleep(Duration::from_millis(50));
     assert!(
@@ -41,7 +41,7 @@ fn an_armed_stall_holds_only_the_next_write_until_released() {
 
     let (done_tx, done_rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = done_tx.send(workspace.write_file(&file, "next", Some(&written.token)));
+        let _ = done_tx.send(workspace.write_file(&file, "next".to_owned(), Some(&written.token)));
     });
     let next = done_rx
         .recv_timeout(UNHELD_WRITE_LIMIT)

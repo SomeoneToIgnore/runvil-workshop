@@ -1,19 +1,22 @@
 //! What the server's two WebSocket endpoints share: the frame-sending
-//! helpers, the cross-site upgrade refusal, and [`SocketState`], the
-//! route state both the `/ws` workshop socket
+//! helpers, the generic broadcast forwarder, and [`SocketState`], the
+//! route state shared by the `/ws` workshop socket
 //! ([`crate::workshop_socket`]) and the sessions subsystem's routes
-//! ([`crate::agents`]) wrap. Neither of those modules imports the other;
-//! both import this one.
+//! ([`crate::agents`]).
 
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Response};
-
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use workshop_gateway::{GatewayHandles, GatewayHealth, GatewaySnapshot};
-use workshop_protocol::{ErrorEnvelope, ErrorFrame};
+use workshop_protocol::ErrorFrame;
 use workshop_registry::{Push, Registry};
+
+use crate::agents::AgentSessions;
 
 /// The route state every socket route draws from: the subsystem registry
 /// its handles are read through, and the server's WebSocket origin
@@ -70,34 +73,61 @@ impl SocketState {
             .map(|handles| handles.binding().snapshot())
     }
 
+    /// The agent-session opener behind `/agents/ws`, or `None` while
+    /// the sessions subsystem has not registered.
+    pub(crate) fn agents(&self) -> Option<AgentSessions> {
+        self.registry
+            .state::<AgentSessions>()
+            .map(|agents| (*agents).clone())
+    }
+
     /// The server's WebSocket origin policy, applied to every upgrade.
     pub(crate) fn origin_allowed(&self, headers: &HeaderMap) -> bool {
         (self.origin_allowed)(headers)
     }
 }
 
-/// The 403 refusal every WebSocket upgrade answers a foreign `Origin`
-/// with: the same `cross_site` envelope the server's guard middleware
-/// renders for plain HTTP requests.
-pub(crate) fn cross_site_refusal() -> Response {
-    let envelope = ErrorEnvelope::new("cross-site request refused", "cross_site");
-    // Serializing the envelope cannot fail: two strings only.
-    let body = serde_json::to_string(&envelope)
-        .unwrap_or_else(|_| "cross-site request refused".to_string());
-    (
-        axum::http::StatusCode::FORBIDDEN,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response()
+/// Serializes one wire frame to JSON text; returns `None` only if
+/// serialization fails (which cannot happen for the crate's wire shapes).
+pub(crate) fn encode_frame<F: Serialize>(frame: &F) -> Option<String> {
+    serde_json::to_string(frame).ok()
+}
+
+/// Forwards one broadcast delivery as a JSON frame when `encode` yields
+/// `Some`, drops the receiver on `Closed`, and logs skipped items on
+/// `Lagged`. A `false` return means the client is gone.
+pub(crate) async fn forward_broadcast<T>(
+    received: Result<T, RecvError>,
+    rx: &mut Option<broadcast::Receiver<T>>,
+    socket: &mut WebSocket,
+    stream: &str,
+    encode: impl FnOnce(T) -> Option<String>,
+) -> bool {
+    let text = match received {
+        Ok(item) => {
+            let Some(text) = encode(item) else {
+                return true;
+            };
+            text
+        }
+        Err(RecvError::Lagged(skipped)) => {
+            tracing::debug!(skipped, stream, "broadcast receiver lagged; skipped items");
+            return true;
+        }
+        Err(RecvError::Closed) => {
+            *rx = None;
+            return true;
+        }
+    };
+    socket.send(Message::Text(text.into())).await.is_ok()
 }
 
 /// Sends one JSON text frame; a false return means the client is gone.
-pub(crate) async fn send_frame<F: serde::Serialize>(socket: &mut WebSocket, frame: &F) -> bool {
+pub(crate) async fn send_frame<F: Serialize>(socket: &mut WebSocket, frame: &F) -> bool {
     // Serializing the protocol frames cannot fail: strings, integers, and
     // JSON values only. A frame that somehow cannot serialize is skipped,
     // which is not a gone client.
-    let Ok(text) = serde_json::to_string(frame) else {
+    let Some(text) = encode_frame(frame) else {
         return true;
     };
     socket.send(Message::Text(text.into())).await.is_ok()
@@ -107,7 +137,7 @@ pub(crate) async fn send_frame<F: serde::Serialize>(socket: &mut WebSocket, fram
 /// `id` when there is one, ignoring a dead client.
 pub(crate) async fn send_error(
     socket: &mut WebSocket,
-    id: Option<&serde_json::Value>,
+    id: Option<&Value>,
     message: impl Into<String>,
 ) {
     let _ = send_frame(socket, &ErrorFrame::new(message.into(), id)).await;

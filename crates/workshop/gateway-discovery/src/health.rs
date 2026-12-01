@@ -5,17 +5,11 @@
 //! The `Host` header is the bound loopback address, matching the gateway's
 //! loopback `Host` allowlist.
 
-use std::io::{Read, Write as _};
+use std::io::{self, Read, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::CancellationToken;
-
-mod connection;
-
-#[cfg(test)]
-use connection::probe_connection;
-pub(crate) use connection::{probe_connection_cancellable, probe_connection_until};
 
 /// Delay between probes while the server comes up.
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
@@ -70,7 +64,7 @@ pub enum ProbeError {
         operation: &'static str,
         /// The underlying I/O error.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// The status line was not a 200.
@@ -79,18 +73,6 @@ pub enum ProbeError {
         /// The response's first line.
         status_line: String,
     },
-}
-
-/// The outcome of one bearer-key probe.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyProbe {
-    /// A 2xx answer: the key is accepted.
-    Accepted,
-    /// A non-2xx answer: the key is rejected (or the route is gone).
-    Rejected,
-    /// The server could not be queried at all.
-    Unreachable,
 }
 
 /// The combined readiness and authority proof for one connection.
@@ -104,6 +86,15 @@ pub(crate) enum ConnectionProbe {
     HealthFailed,
     /// Health answered but the bearer was rejected.
     KeyRejected,
+}
+
+/// One coherent proof attempt over one TCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionAttempt {
+    Accepted,
+    HealthFailed,
+    KeyRejected,
+    ProofIncomplete,
 }
 
 /// Connects within the one absolute attempt deadline.
@@ -138,7 +129,7 @@ fn remaining(deadline: Instant) -> Result<Duration, ProbeError> {
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| ProbeError::Io {
             operation: "validation deadline elapsed",
-            source: std::io::Error::from(std::io::ErrorKind::TimedOut),
+            source: io::Error::from(io::ErrorKind::TimedOut),
         })
 }
 
@@ -239,37 +230,12 @@ fn wait_for_health_cancellable_with_start(
 
 fn probe_health_until(address: &str, deadline: Instant) -> Result<(), ProbeError> {
     let head = request_head_until(address, "GET", "/health", None, deadline)?;
-    let status_ok = head
-        .split_whitespace()
-        .nth(1)
-        .is_some_and(|code| code == "200");
-    if status_ok {
+    if response_status(&head) == Some(200) {
         return Ok(());
     }
     Err(ProbeError::UnexpectedStatus {
         status_line: head.lines().next().unwrap_or("<empty>").to_owned(),
     })
-}
-
-/// Issues one `GET {path}` presenting `api_key` as the bearer token and
-/// classifies the answer.
-#[cfg(test)]
-fn probe_bearer(address: &str, path: &str, api_key: &str) -> KeyProbe {
-    match request_head(address, "GET", path, Some(api_key)) {
-        Ok(head) => {
-            let accepted = head
-                .split_whitespace()
-                .nth(1)
-                .and_then(|code| code.parse::<u16>().ok())
-                .is_some_and(|code| (200..300).contains(&code));
-            if accepted {
-                KeyProbe::Accepted
-            } else {
-                KeyProbe::Rejected
-            }
-        }
-        Err(_) => KeyProbe::Unreachable,
-    }
 }
 
 /// One HTTP/1.0 request returning the response head. The `Host` header
@@ -281,17 +247,13 @@ pub(crate) fn request_head(
     path: &str,
     bearer: Option<&str>,
 ) -> Result<String, ProbeError> {
-    request_head_with_timeout(address, method, path, bearer, ATTEMPT_TIMEOUT)
-}
-
-fn request_head_with_timeout(
-    address: &str,
-    method: &str,
-    path: &str,
-    bearer: Option<&str>,
-    timeout: Duration,
-) -> Result<String, ProbeError> {
-    request_head_until(address, method, path, bearer, Instant::now() + timeout)
+    request_head_until(
+        address,
+        method,
+        path,
+        bearer,
+        Instant::now() + ATTEMPT_TIMEOUT,
+    )
 }
 
 pub(crate) fn request_head_until(
@@ -305,23 +267,16 @@ pub(crate) fn request_head_until(
         .parse::<SocketAddr>()
         .map_err(|source| ProbeError::Io {
             operation: "parse the loopback address",
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
+            source: io::Error::new(io::ErrorKind::InvalidInput, source),
         })?;
     let mut stream = connect_until(&socket, deadline)?;
-    let mut request = format!("{method} {path} HTTP/1.0\r\nHost: {address}\r\n");
-    if let Some(key) = bearer {
-        request.push_str("Authorization: Bearer ");
-        request.push_str(key);
-        request.push_str("\r\n");
-    }
-    request.push_str("\r\n");
-    configure_stream(&stream, deadline)?;
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|source| ProbeError::Io {
-            operation: "write the request",
-            source,
-        })?;
+    write_http_request(
+        &mut stream,
+        format!("{method} {path} HTTP/1.0\r\nHost: {address}\r\n"),
+        bearer,
+        "write the request",
+        deadline,
+    )?;
     let mut buffer = [0u8; 256];
     configure_stream(&stream, deadline)?;
     let read = stream.read(&mut buffer).map_err(|source| ProbeError::Io {
@@ -329,6 +284,218 @@ pub(crate) fn request_head_until(
         source,
     })?;
     Ok(String::from_utf8_lossy(&buffer[..read]).into_owned())
+}
+
+/// Proves one connection within the caller's absolute deadline.
+pub(crate) fn probe_connection_until(
+    address: &str,
+    bearer_path: &str,
+    bearer: &str,
+    deadline: Instant,
+) -> ConnectionProbe {
+    probe_connection_with_probe(
+        address,
+        bearer_path,
+        bearer,
+        deadline,
+        &CancellationToken::new(),
+        ATTEMPT_TIMEOUT,
+        probe_connection_once,
+    )
+}
+
+/// Proves one connection while observing supervisor cancellation.
+pub(crate) fn probe_connection_cancellable(
+    address: &str,
+    bearer_path: &str,
+    bearer: &str,
+    health_budget: Duration,
+    cancellation: &CancellationToken,
+) -> ConnectionProbe {
+    probe_connection_with_probe(
+        address,
+        bearer_path,
+        bearer,
+        Instant::now() + health_budget,
+        cancellation,
+        CANCELLABLE_ATTEMPT_TIMEOUT,
+        probe_connection_once,
+    )
+}
+
+fn probe_connection_with_probe(
+    address: &str,
+    bearer_path: &str,
+    bearer: &str,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+    attempt_timeout: Duration,
+    mut probe: impl FnMut(&str, &str, &str, Instant) -> ConnectionAttempt,
+) -> ConnectionProbe {
+    loop {
+        let attempt_deadline = (Instant::now() + attempt_timeout).min(deadline);
+        let Some(attempt) =
+            cancellation.run_if_active(|| probe(address, bearer_path, bearer, attempt_deadline))
+        else {
+            return ConnectionProbe::Canceled;
+        };
+        match attempt {
+            ConnectionAttempt::Accepted => return ConnectionProbe::Accepted,
+            ConnectionAttempt::KeyRejected => return ConnectionProbe::KeyRejected,
+            ConnectionAttempt::ProofIncomplete => return ConnectionProbe::HealthFailed,
+            ConnectionAttempt::HealthFailed if Instant::now() >= deadline => {
+                return ConnectionProbe::HealthFailed;
+            }
+            ConnectionAttempt::HealthFailed if cancellation.wait_timeout(RETRY_INTERVAL) => {
+                return ConnectionProbe::Canceled;
+            }
+            ConnectionAttempt::HealthFailed => {}
+        }
+    }
+}
+
+/// Checks health and bearer acceptance over one socket. Once health has
+/// succeeded, any socket loss fails the proof instead of reconnecting to a
+/// potentially different endpoint.
+fn probe_connection_once(
+    address: &str,
+    bearer_path: &str,
+    bearer: &str,
+    deadline: Instant,
+) -> ConnectionAttempt {
+    let Ok(socket) = address.parse::<SocketAddr>() else {
+        return ConnectionAttempt::HealthFailed;
+    };
+    let Ok(mut stream) = connect_until(&socket, deadline) else {
+        return ConnectionAttempt::HealthFailed;
+    };
+    if write_request(&mut stream, address, "/health", None, false, deadline).is_err() {
+        return ConnectionAttempt::HealthFailed;
+    }
+    let Some(health_head) = read_framed_response_head(&mut stream, deadline) else {
+        return ConnectionAttempt::HealthFailed;
+    };
+    if response_status(&health_head) != Some(200) {
+        return ConnectionAttempt::HealthFailed;
+    }
+    if write_request(
+        &mut stream,
+        address,
+        bearer_path,
+        Some(bearer),
+        true,
+        deadline,
+    )
+    .is_err()
+    {
+        return ConnectionAttempt::ProofIncomplete;
+    }
+    let Some(bearer_head) = read_framed_response_head(&mut stream, deadline) else {
+        return ConnectionAttempt::ProofIncomplete;
+    };
+    if response_status(&bearer_head).is_some_and(|code| (200..300).contains(&code)) {
+        ConnectionAttempt::Accepted
+    } else {
+        ConnectionAttempt::KeyRejected
+    }
+}
+
+/// Writes one GET request, retaining or closing the connection as directed.
+fn write_request(
+    stream: &mut TcpStream,
+    address: &str,
+    path: &str,
+    bearer: Option<&str>,
+    close: bool,
+    deadline: Instant,
+) -> Result<(), ProbeError> {
+    let connection = if close { "close" } else { "keep-alive" };
+    write_http_request(
+        stream,
+        format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: {connection}\r\n"),
+        bearer,
+        "write the validation request",
+        deadline,
+    )
+}
+
+/// Appends optional bearer authorization and the terminating blank line,
+/// then writes the request within `deadline`.
+fn write_http_request(
+    stream: &mut TcpStream,
+    mut request: String,
+    bearer: Option<&str>,
+    operation: &'static str,
+    deadline: Instant,
+) -> Result<(), ProbeError> {
+    if let Some(key) = bearer {
+        request.push_str("Authorization: Bearer ");
+        request.push_str(key);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    configure_stream(stream, deadline)?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|source| ProbeError::Io { operation, source })
+}
+
+/// Reads one response head and drains its fixed-length body so the next
+/// response starts at a framing boundary on the same socket.
+fn read_framed_response_head(stream: &mut TcpStream, deadline: Instant) -> Option<String> {
+    let mut response = Vec::with_capacity(512);
+    let header_end = loop {
+        if let Some(end) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            break end + 4;
+        }
+        if response.len() >= RESPONSE_HEAD_LIMIT {
+            return None;
+        }
+        let mut buffer = [0_u8; 512];
+        let available = RESPONSE_HEAD_LIMIT - response.len();
+        let chunk = available.min(buffer.len());
+        configure_stream(stream, deadline).ok()?;
+        let read = stream.read(&mut buffer[..chunk]).ok()?;
+        if read == 0 {
+            return None;
+        }
+        response.extend_from_slice(&buffer[..read]);
+    };
+    let head = String::from_utf8_lossy(&response[..header_end]);
+    let content_length: usize = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().ok())
+            .flatten()
+    })?;
+    if content_length > RESPONSE_BODY_LIMIT {
+        return None;
+    }
+    let body_already_read = response.len() - header_end;
+    if body_already_read > content_length {
+        return None;
+    }
+    if body_already_read < content_length {
+        let mut remaining = content_length - body_already_read;
+        let mut buffer = [0_u8; 512];
+        while remaining > 0 {
+            let chunk_len = remaining.min(buffer.len());
+            configure_stream(stream, deadline).ok()?;
+            let read = stream.read(&mut buffer[..chunk_len]).ok()?;
+            if read == 0 {
+                return None;
+            }
+            remaining -= read;
+        }
+    }
+    Some(head.into_owned())
+}
+
+/// Parses the three-digit response status.
+pub(crate) fn response_status(head: &str) -> Option<u16> {
+    head.split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! The same-origin rule's cases: exact match, absent Origin, normalization,
 //! and every mismatch that must fail closed.
 
-use super::*;
+use super::super::same_origin_authority_allowed;
 
 #[test]
 fn a_native_client_with_a_valid_request_authority_is_admitted() {

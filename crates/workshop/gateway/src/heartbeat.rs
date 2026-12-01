@@ -31,12 +31,13 @@
 use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
-
+use tokio::task::JoinHandle;
+use tokio::time;
 use workshop_protocol::{Activity, Severity, StatusBarUpdate};
 use workshop_registry::Push;
 use workshop_support::ReconnectBackoff;
 
-use crate::binding::{GatewayBinding, GatewaySnapshot};
+use crate::binding::GatewayBinding;
 use crate::progress::{Ended, Signals, until};
 use crate::refresh::{refresh_catalog, refresh_profiles};
 
@@ -63,19 +64,14 @@ pub fn join_status(
     if update.label != CONNECTED_LABEL && update.label != UNREACHABLE_LABEL {
         return Some(update);
     }
-    let reachable = health.is_reachable();
+    let (label, description) = if health.is_reachable() {
+        ("Ready", "idle")
+    } else {
+        (UNREACHABLE_LABEL, UNREACHABLE_DESCRIPTION)
+    };
     Some(StatusBarUpdate {
-        label: if reachable {
-            "Ready"
-        } else {
-            UNREACHABLE_LABEL
-        }
-        .to_owned(),
-        description: if reachable {
-            "idle".to_owned()
-        } else {
-            UNREACHABLE_DESCRIPTION.to_owned()
-        },
+        label: label.to_owned(),
+        description: description.to_owned(),
         busy: false,
         severity: Severity::Info,
         activity: Activity::General,
@@ -139,15 +135,15 @@ impl Default for GatewayHealth {
     }
 }
 
-/// A running heartbeat task.
+/// A running background gateway task handle (heartbeat or progress subscriber).
 ///
 /// [`Heartbeat::shutdown`] signals the loop to stop and awaits the task.
 /// Dropping the handle without shutting down still stops the task at its
 /// next select point, because the closed channel resolves the stop branch.
 #[derive(Debug)]
 pub struct Heartbeat {
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) stop: Option<oneshot::Sender<()>>,
+    pub(crate) task: Option<JoinHandle<()>>,
 }
 
 impl Heartbeat {
@@ -162,7 +158,7 @@ impl Heartbeat {
     }
 }
 
-/// Spawns the heartbeat loop against `client`, reporting transitions
+/// Spawns the heartbeat loop against `gateway`, reporting transitions
 /// through `push` and publishing reachability to `health` and to the
 /// menu behind `push`, which recomputes `chat_ready` from it. A
 /// transition to reachable - boot's first probe included - refreshes the
@@ -191,27 +187,11 @@ pub fn spawn(
     }
 }
 
-/// Which menu sources have converged since the gateway last became
-/// reachable, and whether the selection restore has run.
-#[derive(Default)]
-struct RefreshState {
-    profiles_ready: bool,
-    catalog_ready: bool,
-    selection_restored: bool,
-}
-
-/// What the probe loop has learned about the current binding: the last
-/// probe verdict and which menu sources have converged. A replaced
-/// binding starts it over.
-#[derive(Default)]
-struct BindingState {
-    last: Option<bool>,
-    refresh: RefreshState,
-}
-
-/// The probe loop: repeats [`cycle`] until the stop signal or an
-/// exhausted backoff budget ends it. A replaced binding restarts the
-/// cycle from the top with fresh state.
+/// The probe loop: waits out the probe interval, probes health, announces
+/// transitions, refreshes incomplete menu sources, and restores selection
+/// until the stop signal or an exhausted backoff budget ends it. Every wait
+/// goes through [`until`], so the stop signal and a replaced binding end
+/// the pass early; a replaced binding restarts with fresh state.
 async fn run(
     gateway: &GatewayBinding,
     push: &Push,
@@ -226,159 +206,108 @@ async fn run(
         reachable: None,
         gateway_changed: &mut gateway_changed,
     };
-    let mut state = BindingState::default();
-    loop {
-        match cycle(
-            gateway,
-            push,
-            health,
-            interval,
-            backoff,
-            &mut signals,
-            &mut state,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(Ended::Stop) => break,
-            // With no reachability watch armed, `Lost` never arrives.
-            Err(Ended::Rebind | Ended::Lost) => state = BindingState::default(),
+    'rebind: loop {
+        let mut last: Option<bool> = None;
+        let mut profiles_ready = false;
+        let mut catalog_ready = false;
+        let mut selection_restored = false;
+        loop {
+            if let Some(was_reachable) = last {
+                let wait = if was_reachable {
+                    interval
+                } else if let Some(delay) = backoff.next_delay() {
+                    delay
+                } else {
+                    push.push_failure(
+                        "Gateway reconnect stopped",
+                        "the reconnect budget is exhausted; restart the workshop to retry",
+                        Activity::General,
+                    );
+                    return;
+                };
+                match until(time::sleep(wait), &mut signals).await {
+                    Ok(()) => {}
+                    Err(Ended::Stop) => return,
+                    Err(Ended::Rebind | Ended::Lost) => continue 'rebind,
+                }
+            }
+            let snapshot = gateway.snapshot();
+            let generation = snapshot.generation();
+            let reachable = match until(snapshot.client().health(), &mut signals).await {
+                Ok(reachable) => reachable,
+                Err(Ended::Stop) => return,
+                Err(Ended::Rebind | Ended::Lost) => continue 'rebind,
+            };
+            if gateway.generation() != generation {
+                continue 'rebind;
+            }
+            health.publish(reachable);
+            if last.replace(reachable) != Some(reachable) {
+                // The menu recomputes chat_ready from reachability, so the
+                // verdict feeds it before any slower refresh work below.
+                push.menu().set_gateway_reachable(reachable);
+                if reachable {
+                    push.push_status_update(
+                        CONNECTED_LABEL,
+                        "the gateway answers its health probe",
+                        Activity::General,
+                    );
+                } else {
+                    push.push_status_update(
+                        UNREACHABLE_LABEL,
+                        UNREACHABLE_DESCRIPTION,
+                        Activity::General,
+                    );
+                }
+            }
+            if !reachable {
+                profiles_ready = false;
+                catalog_ready = false;
+                selection_restored = false;
+                continue;
+            }
+            if !profiles_ready || !catalog_ready {
+                // All menu state is server-owned and reaches the UI via socket
+                // pushes - the UI fetches nothing on boot - so every transition
+                // into reachable (re)populates the profile state and the model
+                // catalog, retrying either incomplete source on healthy ticks.
+                let refresh = async {
+                    match (profiles_ready, catalog_ready) {
+                        (false, false) => {
+                            (profiles_ready, catalog_ready) = tokio::join!(
+                                refresh_profiles(snapshot.client(), push),
+                                refresh_catalog(snapshot.client(), push)
+                            );
+                        }
+                        (false, true) => {
+                            profiles_ready = refresh_profiles(snapshot.client(), push).await;
+                        }
+                        (true, false) => {
+                            catalog_ready = refresh_catalog(snapshot.client(), push).await;
+                        }
+                        (true, true) => {}
+                    }
+                };
+                match until(refresh, &mut signals).await {
+                    Ok(()) => {}
+                    Err(Ended::Stop) => return,
+                    Err(Ended::Rebind | Ended::Lost) => continue 'rebind,
+                }
+            }
+            if profiles_ready && catalog_ready && !selection_restored {
+                // A fresh boot has no selection, so restore the remembered
+                // model for the now-known active profile (else the first
+                // catalog model); a reconnect whose selection survived the
+                // outage is a no-op. This branch runs exactly once per
+                // reachable convergence because both readiness facts remain
+                // true.
+                push.menu().restore_selection();
+                selection_restored = true;
+            }
         }
     }
 }
 
-/// One pass of the probe loop, in named phases: wait out the probe
-/// interval, probe the health endpoint, announce a transition, refresh
-/// stale menu sources, and restore the selection. Every wait goes through
-/// [`until`], so the stop signal and a replaced binding end the pass
-/// early.
-async fn cycle(
-    gateway: &GatewayBinding,
-    push: &Push,
-    health: &GatewayHealth,
-    interval: Duration,
-    backoff: &ReconnectBackoff,
-    signals: &mut Signals<'_>,
-    state: &mut BindingState,
-) -> Result<(), Ended> {
-    await_probe_interval(state.last, interval, backoff, push, signals).await?;
-    let snapshot = gateway.snapshot();
-    let generation = snapshot.generation();
-    let reachable = until(snapshot.client().health(), signals).await?;
-    if gateway.generation() != generation {
-        return Err(Ended::Rebind);
-    }
-    announce_transition(push, health, reachable, &mut state.last);
-    let refresh = &mut state.refresh;
-    if !reachable {
-        *refresh = RefreshState::default();
-        return Ok(());
-    }
-    if !refresh.profiles_ready || !refresh.catalog_ready {
-        until(
-            refresh_incomplete_sources(&snapshot, push, refresh),
-            signals,
-        )
-        .await?;
-    }
-    if refresh.profiles_ready && refresh.catalog_ready && !refresh.selection_restored {
-        // A fresh boot has no selection, so restore the remembered
-        // model for the now-known active profile (else the first
-        // catalog model); a reconnect whose selection survived the
-        // outage is a no-op. This branch runs exactly once per reachable
-        // convergence because both readiness facts remain true.
-        push.menu().restore_selection();
-        refresh.selection_restored = true;
-    }
-    Ok(())
-}
-
-/// The wait before a probe: skipped on the first, `interval` while the
-/// gateway answered last time (measured from the previous probe's
-/// completion, so a slow probe never bunches into a catch-up burst), and
-/// the backoff's next delay while it did not, ending the loop when the
-/// backoff's budget exhausts.
-async fn await_probe_interval(
-    last: Option<bool>,
-    interval: Duration,
-    backoff: &ReconnectBackoff,
-    push: &Push,
-    signals: &mut Signals<'_>,
-) -> Result<(), Ended> {
-    let Some(reachable) = last else {
-        return Ok(());
-    };
-    let wait = if reachable {
-        interval
-    } else if let Some(delay) = backoff.next_delay() {
-        delay
-    } else {
-        push.push_failure(
-            "Gateway reconnect stopped",
-            "the reconnect budget is exhausted; restart the workshop to retry",
-            Activity::General,
-        );
-        return Err(Ended::Stop);
-    };
-    until(tokio::time::sleep(wait), signals).await
-}
-
-/// Publishes the probe outcome and, when it differs from the last
-/// verdict, reports the transition to the menu and the status bar.
-fn announce_transition(
-    push: &Push,
-    health: &GatewayHealth,
-    reachable: bool,
-    last: &mut Option<bool>,
-) {
-    health.publish(reachable);
-    let transitioned = *last != Some(reachable);
-    *last = Some(reachable);
-    if transitioned {
-        // The menu recomputes chat_ready from reachability, so the
-        // verdict feeds it before any slower refresh work below.
-        push.menu().set_gateway_reachable(reachable);
-        if reachable {
-            push.push_status_update(
-                CONNECTED_LABEL,
-                "the gateway answers its health probe",
-                Activity::General,
-            );
-        } else {
-            push.push_status_update(
-                UNREACHABLE_LABEL,
-                UNREACHABLE_DESCRIPTION,
-                Activity::General,
-            );
-        }
-    }
-}
-
-/// Refreshes only the gateway-owned menu sources that have not converged.
-/// All menu state is server-owned and reaches the UI via socket pushes -
-/// the UI fetches nothing on boot - so every transition into reachable,
-/// boot's first probe included, (re)populates the profile state and the
-/// model catalog. Healthy ticks independently repeat either refresh until
-/// both sources are populated, because health and one ready source do not
-/// imply the other source is ready; the probe interval bounds retries and
-/// keeps this from becoming a busy loop.
-async fn refresh_incomplete_sources(
-    snapshot: &GatewaySnapshot,
-    push: &Push,
-    refresh: &mut RefreshState,
-) {
-    match (refresh.profiles_ready, refresh.catalog_ready) {
-        (false, false) => {
-            (refresh.profiles_ready, refresh.catalog_ready) = tokio::join!(
-                refresh_profiles(snapshot.client(), push),
-                refresh_catalog(snapshot.client(), push)
-            );
-        }
-        (false, true) => refresh.profiles_ready = refresh_profiles(snapshot.client(), push).await,
-        (true, false) => refresh.catalog_ready = refresh_catalog(snapshot.client(), push).await,
-        (true, true) => {}
-    }
-}
 #[cfg(test)]
 #[path = "heartbeat-tests.rs"]
 mod tests;

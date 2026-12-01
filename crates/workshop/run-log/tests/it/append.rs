@@ -2,38 +2,40 @@
 
 use std::num::NonZeroU32;
 
-use runvil::{Error, ErrorCode, ErrorFact, RunSeed, SourceLoc, Timestamp};
+use runvil::{Error, ErrorCode, ErrorFact, RunSeed, SourceLoc};
 use serde_json::json;
-use workshop_run_log::{LogError, Record, RecordFilter, RecordKind, RunId, RunLog, RunMeta};
+use workshop_run_log::{LogError, RecordFilter, RecordKind, RunId, RunLog, RunMeta};
 
-/// Every record of a run, in loop order.
-const ALL: RecordFilter = RecordFilter {
-    kind: None,
-    last: None,
-};
+use crate::support::{AGENT, ALL, connect, meta, record, record_with, reopen};
 
-/// The agent the Host launched, stored beside the Harness's metadata.
-const AGENT: &str = "chat";
+use RecordKind::{Answer, Effect, Event};
 
-/// A run's opening row as the Harness would write it.
-fn meta() -> RunMeta {
-    RunMeta {
-        seed: RunSeed::from_bytes([0xfe; 32]),
-        flags: 0,
-        started_at: Timestamp::from_unix_millis(1_700_000_000_000),
-    }
-}
+type FilterCase = (
+    &'static str,
+    Option<RecordKind>,
+    Option<u32>,
+    &'static [(&'static str, u32)],
+);
 
-/// One record of `kind` on task 0 at `task_seq`.
-fn record(kind: RecordKind, task_seq: u32, effect_id: Option<u64>) -> Record {
-    Record {
-        task_id: "0".to_owned(),
-        task_seq,
-        kind,
-        effect_id,
-        payload: json!({ "task_seq": task_seq }),
-    }
-}
+const FILTER_CASES: &[FilterCase] = &[
+    (
+        "all_events",
+        Some(Event),
+        None,
+        &[("0", 0), ("0.0", 1), ("0.0", 0), ("0", 2)],
+    ),
+    ("all_effects", Some(Effect), None, &[("0", 1)]),
+    ("absent_answer", Some(Answer), None, &[]),
+    ("last_two_any", None, Some(2), &[("0.0", 0), ("0", 2)]),
+    ("last_one_event", Some(Event), Some(1), &[("0", 2)]),
+    ("last_zero", None, Some(0), &[]),
+    (
+        "last_over_total",
+        None,
+        Some(10),
+        &[("0", 0), ("0.0", 1), ("0", 1), ("0.0", 0), ("0", 2)],
+    ),
+];
 
 #[tokio::test]
 async fn a_new_log_has_neither_a_name_nor_a_prompt_hash_column() {
@@ -41,25 +43,19 @@ async fn a_new_log_has_neither_a_name_nor_a_prompt_hash_column() {
     let path = dir.path().join("runs.db");
     drop(RunLog::open(&path).await.unwrap());
 
-    let database = turso::Builder::new_local(path.to_str().unwrap())
-        .build()
-        .await
-        .unwrap();
-    let conn = database.connect().unwrap();
+    let conn = connect(&path).await;
     let mut rows = conn.query("PRAGMA table_info(runs)", ()).await.unwrap();
     let mut columns = Vec::new();
     while let Some(row) = rows.next().await.unwrap() {
         columns.push(row.get::<String>(1).unwrap());
     }
     assert!(
-        columns.iter().any(|column| column == "agent"),
-        "the pragma lists the runs table's columns: {columns:?}"
+        columns.iter().any(|c| c == "agent"),
+        "runs columns: {columns:?}"
     );
     assert!(
-        !columns
-            .iter()
-            .any(|column| column == "name" || column == "prompt_hash"),
-        "the runs table holds neither the run's name nor a prompt hash: {columns:?}"
+        !columns.iter().any(|c| c == "name" || c == "prompt_hash"),
+        "no name or prompt_hash column: {columns:?}"
     );
 }
 
@@ -68,15 +64,15 @@ async fn a_run_with_three_records_round_trips_through_an_in_memory_log() {
     let mut log = RunLog::in_memory().await.unwrap();
     let run = log.begin_run(meta(), AGENT).await.unwrap();
 
-    log.append(run, record(RecordKind::Effect, 0, Some(7)))
-        .await
-        .unwrap();
-    log.append(run, record(RecordKind::Answer, 1, Some(7)))
-        .await
-        .unwrap();
-    log.append(run, record(RecordKind::Event, 2, None))
-        .await
-        .unwrap();
+    for (kind, task_seq, effect_id) in [
+        (RecordKind::Effect, 0, Some(7)),
+        (RecordKind::Answer, 1, Some(7)),
+        (RecordKind::Event, 2, None),
+    ] {
+        log.append(run, record(kind, task_seq, effect_id))
+            .await
+            .unwrap();
+    }
 
     let row = log.run(run).await.unwrap();
     assert_eq!(row.id, run);
@@ -87,16 +83,16 @@ async fn a_run_with_three_records_round_trips_through_an_in_memory_log() {
 
     let records = log.records(run, ALL).await.unwrap();
     assert_eq!(records.len(), 3);
-    let kinds: Vec<RecordKind> = records.iter().map(|stored| stored.record.kind).collect();
-    assert_eq!(
-        kinds,
-        [RecordKind::Effect, RecordKind::Answer, RecordKind::Event]
+    assert!(
+        records
+            .iter()
+            .map(|stored| (stored.record.kind, stored.record.effect_id))
+            .eq([
+                (RecordKind::Effect, Some(7)),
+                (RecordKind::Answer, Some(7)),
+                (RecordKind::Event, None),
+            ])
     );
-    let effect_ids: Vec<Option<u64>> = records
-        .iter()
-        .map(|stored| stored.record.effect_id)
-        .collect();
-    assert_eq!(effect_ids, [Some(7), Some(7), None]);
     for (index, stored) in records.iter().enumerate() {
         let task_seq = u32::try_from(index).unwrap();
         assert_eq!(stored.record.task_id, "0");
@@ -113,23 +109,22 @@ async fn seq_is_assigned_in_call_order_and_strictly_increases() {
 
     let mut seqs = Vec::new();
     for task_seq in 0..5 {
-        let seq = log
-            .append(run, record(RecordKind::Event, task_seq, None))
-            .await
-            .unwrap();
-        seqs.push(seq);
+        seqs.push(
+            log.append(run, record(RecordKind::Event, task_seq, None))
+                .await
+                .unwrap()
+                .get(),
+        );
     }
-    let raw: Vec<u64> = seqs.iter().map(|seq| seq.get()).collect();
-    assert_eq!(raw, [0, 1, 2, 3, 4]);
-
-    let stored: Vec<u64> = log
-        .records(run, ALL)
-        .await
-        .unwrap()
-        .iter()
-        .map(|stored| stored.seq.get())
-        .collect();
-    assert_eq!(stored, raw);
+    assert_eq!(seqs, [0, 1, 2, 3, 4]);
+    assert!(
+        log.records(run, ALL)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.seq.get())
+            .eq(seqs)
+    );
 }
 
 #[tokio::test]
@@ -155,66 +150,32 @@ async fn seq_is_per_run_so_two_runs_each_start_at_zero() {
 async fn a_filter_selects_by_kind_and_keeps_the_last_n() {
     let mut log = RunLog::in_memory().await.unwrap();
     let run = log.begin_run(meta(), AGENT).await.unwrap();
-    // Two tasks interleaved (the main walk and its first child); records
-    // come back in loop order, not in any one task's `task_seq` order.
-    let appended = [
+    // Two tasks interleaved; records come back in loop order.
+    for (task_id, task_seq, kind) in [
         ("0", 0, RecordKind::Event),
         ("0.0", 1, RecordKind::Event),
         ("0", 1, RecordKind::Effect),
         ("0.0", 0, RecordKind::Event),
         ("0", 2, RecordKind::Event),
-    ];
-    for (task_id, task_seq, kind) in appended {
-        let mut record = record(kind, task_seq, None);
-        record.task_id = task_id.to_owned();
-        log.append(run, record).await.unwrap();
+    ] {
+        let rec = record_with(
+            task_id,
+            task_seq,
+            kind,
+            None,
+            json!({ "task_seq": task_seq }),
+        );
+        log.append(run, rec).await.unwrap();
     }
-    let positions = |records: Vec<workshop_run_log::StoredRecord>| -> Vec<(String, u32)> {
-        records
-            .into_iter()
-            .map(|stored| (stored.record.task_id, stored.record.task_seq))
-            .collect()
-    };
-    let expected = |positions: &[(&str, u32)]| -> Vec<(String, u32)> {
-        positions
+
+    for &(label, kind, last, expected) in FILTER_CASES {
+        let records = log.records(run, RecordFilter { kind, last }).await.unwrap();
+        let actual: Vec<(&str, u32)> = records
             .iter()
-            .map(|(task, seq)| ((*task).to_owned(), *seq))
-            .collect()
-    };
-
-    let events = RecordFilter {
-        kind: Some(RecordKind::Event),
-        ..ALL
-    };
-    let all_events = log.records(run, events.clone()).await.unwrap();
-    assert_eq!(
-        positions(all_events),
-        expected(&[("0", 0), ("0.0", 1), ("0.0", 0), ("0", 2)])
-    );
-
-    let last_two = log
-        .records(
-            run,
-            RecordFilter {
-                last: Some(2),
-                ..ALL
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(positions(last_two), expected(&[("0.0", 0), ("0", 2)]));
-
-    let last_event = log
-        .records(
-            run,
-            RecordFilter {
-                last: Some(1),
-                ..events
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(positions(last_event), expected(&[("0", 2)]));
+            .map(|s| (s.record.task_id.as_str(), s.record.task_seq))
+            .collect();
+        assert_eq!(actual, expected, "{label}");
+    }
 }
 
 #[tokio::test]
@@ -251,7 +212,7 @@ async fn a_failed_run_keeps_its_code_and_located_message() {
     assert_eq!(read.located_message(), error.located_message());
     assert!(
         read.located_message().ends_with("(at prompt.md:7)"),
-        "the location reads back inside the message: {read:?}"
+        "location in message: {read:?}"
     );
     assert_eq!(
         read.prose,
@@ -284,11 +245,12 @@ async fn a_run_ends_exactly_once() {
     let run = log.begin_run(meta(), AGENT).await.unwrap();
     log.end_run(run, Err(Error::canceled())).await.unwrap();
 
-    let again = log.end_run(run, Err(Error::canceled())).await;
-    assert!(matches!(again, Err(LogError::RunEnded(id)) if id == run));
-
-    let late = log.append(run, record(RecordKind::Event, 0, None)).await;
-    assert!(matches!(late, Err(LogError::RunEnded(id)) if id == run));
+    assert!(
+        matches!(log.end_run(run, Err(Error::canceled())).await, Err(LogError::RunEnded(id)) if id == run)
+    );
+    assert!(
+        matches!(log.append(run, record(RecordKind::Event, 0, None)).await, Err(LogError::RunEnded(id)) if id == run)
+    );
 }
 
 #[tokio::test]
@@ -296,40 +258,35 @@ async fn an_unknown_run_is_refused() {
     let mut log = RunLog::in_memory().await.unwrap();
     let ghost = RunId::from_raw(41);
 
-    let appended = log.append(ghost, record(RecordKind::Event, 0, None)).await;
-    assert!(matches!(appended, Err(LogError::UnknownRun(id)) if id == ghost));
-
-    let ended = log.end_run(ghost, Err(Error::canceled())).await;
-    assert!(matches!(ended, Err(LogError::UnknownRun(id)) if id == ghost));
-
-    let read = log.run(ghost).await;
-    assert!(matches!(read, Err(LogError::UnknownRun(id)) if id == ghost));
+    assert!(
+        matches!(log.append(ghost, record(RecordKind::Event, 0, None)).await, Err(LogError::UnknownRun(id)) if id == ghost)
+    );
+    assert!(
+        matches!(log.end_run(ghost, Err(Error::canceled())).await, Err(LogError::UnknownRun(id)) if id == ghost)
+    );
+    assert!(matches!(log.run(ghost).await, Err(LogError::UnknownRun(id)) if id == ghost));
 }
 
 #[tokio::test]
 async fn a_32_byte_seed_survives_a_run_log_round_trip() {
-    // Distinct bytes from a leading `07` to a trailing `ff`, so a dropped
-    // leading zero, a swapped pair, or a sign bit shows.
+    // Distinct bytes from leading `07` to trailing `ff`.
     let seed = RunSeed::from_bytes(std::array::from_fn(|i| u8::try_from(i * 8 + 7).unwrap()));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runs.db");
-    let run = {
-        let mut log = RunLog::open(&path).await.unwrap();
-        let meta = RunMeta { seed, ..meta() };
-        log.begin_run(meta, AGENT).await.unwrap()
-    };
+    let run = reopen(&path)
+        .await
+        .begin_run(RunMeta { seed, ..meta() }, AGENT)
+        .await
+        .unwrap();
 
-    let log = RunLog::open(&path).await.unwrap();
-    let read = log.run(run).await.unwrap().meta.seed;
-    assert_eq!(read.as_bytes(), seed.as_bytes());
+    let log = reopen(&path).await;
+    assert_eq!(
+        log.run(run).await.unwrap().meta.seed.as_bytes(),
+        seed.as_bytes()
+    );
     drop(log);
 
-    let raw = turso::Builder::new_local(path.to_str().unwrap())
-        .build()
-        .await
-        .unwrap()
-        .connect()
-        .unwrap();
+    let raw = connect(&path).await;
     let mut rows = raw
         .query("SELECT seed FROM runs WHERE run_id = ?1", (run.get(),))
         .await
@@ -349,8 +306,7 @@ async fn a_32_byte_seed_survives_a_run_log_round_trip() {
     .unwrap();
     drop(raw);
 
-    let log = RunLog::open(&path).await.unwrap();
-    let refused = log.run(run).await;
+    let refused = reopen(&path).await.run(run).await;
     assert!(
         matches!(&refused, Err(LogError::Corrupt(message)) if message.contains("seed")),
         "a malformed seed is a read error naming the column: {refused:?}"
@@ -363,7 +319,7 @@ async fn a_log_on_disk_keeps_its_rows_across_reopen() {
     let path = dir.path().join("runs.db");
 
     let run = {
-        let mut log = RunLog::open(&path).await.unwrap();
+        let mut log = reopen(&path).await;
         let run = log.begin_run(meta(), AGENT).await.unwrap();
         log.append(run, record(RecordKind::Event, 0, None))
             .await
@@ -372,7 +328,7 @@ async fn a_log_on_disk_keeps_its_rows_across_reopen() {
         run
     };
 
-    let log = RunLog::open(&path).await.unwrap();
+    let log = reopen(&path).await;
     let row = log.run(run).await.unwrap();
     assert!(matches!(row.result, Some(Err(error)) if error.is_canceled()));
     assert_eq!(log.records(run, ALL).await.unwrap().len(), 1);

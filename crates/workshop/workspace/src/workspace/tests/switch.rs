@@ -13,19 +13,11 @@ use std::task::Poll;
 use std::time::Duration;
 
 use super::*;
-
-use crate::workspace_file::WorkspaceFile;
+use crate::test_support::{file_grants, wal_of};
 
 /// Polls `future` exactly once from the calling task.
 async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
-}
-
-/// The `-wal` sidecar the database keeps beside `path`.
-fn wal_of(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push("-wal");
-    PathBuf::from(name)
 }
 
 /// A workspace file at `path` holding exactly the grants in `roots`,
@@ -41,23 +33,6 @@ async fn file_with_grants(path: &Path, roots: &[&Path]) {
             .expect("the grant lands");
     }
     writer.close_backing().await;
-}
-
-/// The grant paths the file at `path` holds, read straight from disk
-/// through a fresh handle, sorted.
-async fn grants_on_disk(path: &Path) -> Vec<PathBuf> {
-    let file = WorkspaceFile::open(path)
-        .await
-        .expect("the workspace file reopens from disk");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
-    let mut grants: Vec<PathBuf> = contents
-        .grants
-        .into_iter()
-        .map(|grant| grant.path)
-        .collect();
-    grants.sort();
-    grants
 }
 
 #[tokio::test]
@@ -86,9 +61,7 @@ async fn concurrent_opens_of_one_new_file_share_one_handle_and_keep_the_wal() {
         .grant_and_persist(dir.path())
         .await
         .expect("the grant lands after the opens");
-    let live = workspace
-        .backing_file_for_test()
-        .expect("the backing is installed");
+    let live = workspace.backing_file().expect("the backing is installed");
     drop(workspace);
     assert!(
         wal_of(&b).is_file(),
@@ -96,7 +69,7 @@ async fn concurrent_opens_of_one_new_file_share_one_handle_and_keep_the_wal() {
     );
     live.close().await;
     assert_eq!(
-        grants_on_disk(&b).await,
+        file_grants(&b).await,
         vec![root],
         "the grant made after the concurrent opens survives on disk"
     );
@@ -111,8 +84,10 @@ async fn reloading_the_current_file_cannot_outlive_a_switch_to_another() {
     let in_b = tempfile::TempDir::new().expect("tempdir");
     file_with_grants(&a, &[in_a.path()]).await;
     file_with_grants(&b, &[in_b.path()]).await;
-    let expected_a = grants_on_disk(&a).await;
-    let expected_b = grants_on_disk(&b).await;
+    let mut expected_a = file_grants(&a).await;
+    expected_a.sort();
+    let mut expected_b = file_grants(&b).await;
+    expected_b.sort();
 
     // The interleaving depends on where each open first yields, so run
     // both orders several times; the invariant must hold after each.
@@ -193,8 +168,8 @@ async fn a_grant_racing_a_workspace_open_never_answers_success_and_then_loses_th
 
     let in_memory = workspace.granted_roots().contains(&root);
     workspace.close_backing().await;
-    let in_a = grants_on_disk(&a).await.contains(&root);
-    let in_b = grants_on_disk(&b).await.contains(&root);
+    let in_a = file_grants(&a).await.contains(&root);
+    let in_b = file_grants(&b).await.contains(&root);
     if open_ran_first {
         assert!(
             in_memory && in_b,
@@ -257,8 +232,8 @@ async fn a_revoke_racing_a_workspace_open_leaves_memory_and_the_open_file_agreei
 
     let in_memory = workspace.granted_roots().contains(&root);
     workspace.close_backing().await;
-    let in_a = grants_on_disk(&a).await.contains(&root);
-    let in_b = grants_on_disk(&b).await.contains(&root);
+    let in_a = file_grants(&a).await.contains(&root);
+    let in_b = file_grants(&b).await.contains(&root);
     if open_ran_first {
         assert!(
             !in_memory && !in_b,
@@ -276,62 +251,73 @@ async fn a_revoke_racing_a_workspace_open_leaves_memory_and_the_open_file_agreei
     );
 }
 
-#[tokio::test]
-async fn a_revoke_after_close_backing_is_refused_and_keeps_the_root_granted() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let a = home.path().join("a.rvwork");
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let workspace = Workspace::new();
-    workspace.save_as(&a).await.expect("save as creates");
-    let root = workspace
-        .grant_and_persist(dir.path())
-        .await
-        .expect("the grant lands");
-
-    workspace.close_backing().await;
-
-    let refused = workspace.revoke_and_persist(&root).await;
-    assert!(
-        matches!(refused, Err(WorkspaceError::WorkspaceFileFailed { .. })),
-        "a revoke after the shutdown close must answer the closed mapping, got {refused:?}"
-    );
-    assert_eq!(
-        workspace.granted_roots(),
-        vec![root.clone()],
-        "the refused revoke removed the root from memory"
-    );
-    assert_eq!(
-        grants_on_disk(&a).await,
-        vec![root],
-        "the file closed at shutdown keeps the root"
-    );
+#[derive(Clone, Copy)]
+enum PostCloseOp {
+    Grant,
+    Revoke,
+    Open,
+    SaveAs,
+    Duplicate,
 }
 
+const POST_CLOSE_OPS: &[(&str, PostCloseOp)] = &[
+    ("grant", PostCloseOp::Grant),
+    ("revoke", PostCloseOp::Revoke),
+    ("open", PostCloseOp::Open),
+    ("save_as", PostCloseOp::SaveAs),
+    ("duplicate", PostCloseOp::Duplicate),
+];
+
 #[tokio::test]
-async fn a_grant_after_close_backing_is_refused_and_leaves_the_root_ungranted() {
+async fn operations_after_close_backing_are_refused_and_leave_memory_and_disk_unchanged() {
     let home = tempfile::TempDir::new().expect("tempdir");
     let a = home.path().join("a.rvwork");
-    let dir = tempfile::TempDir::new().expect("tempdir");
+    let b = home.path().join("b.rvwork");
+    let c = home.path().join("c.rvwork");
+    let d = home.path().join("d.rvwork");
+    let kept = tempfile::TempDir::new().expect("tempdir");
+    let extra = tempfile::TempDir::new().expect("tempdir");
+    file_with_grants(&b, &[]).await;
+
     let workspace = Workspace::new();
     workspace.save_as(&a).await.expect("save as creates");
-
+    let kept_root = workspace
+        .grant_and_persist(kept.path())
+        .await
+        .expect("the grant lands");
     workspace.close_backing().await;
 
-    let refused = workspace.grant_and_persist(dir.path()).await;
-    assert!(
-        matches!(refused, Err(WorkspaceError::WorkspaceFileFailed { .. })),
-        "a grant after the shutdown close must answer the closed mapping, got {refused:?}"
-    );
-    assert_eq!(
-        workspace.granted_roots(),
-        Vec::<PathBuf>::new(),
-        "the refused grant added the root to memory"
-    );
-    assert_eq!(
-        grants_on_disk(&a).await,
-        Vec::<PathBuf>::new(),
-        "the file closed at shutdown gained the refused grant"
-    );
+    for &(label, op) in POST_CLOSE_OPS {
+        let outcome = match op {
+            PostCloseOp::Grant => workspace.grant_and_persist(extra.path()).await.map(|_| ()),
+            PostCloseOp::Revoke => workspace.revoke_and_persist(&kept_root).await.map(|_| ()),
+            PostCloseOp::Open => workspace.open_file(&b).await,
+            PostCloseOp::SaveAs => workspace.save_as(&c).await,
+            PostCloseOp::Duplicate => workspace.duplicate(&d).await,
+        };
+        assert!(
+            matches!(outcome, Err(WorkspaceError::WorkspaceFileFailed { .. })),
+            "{label}: expected WorkspaceFileFailed after close_backing, got {outcome:?}"
+        );
+        assert_eq!(
+            workspace.granted_roots(),
+            vec![kept_root.clone()],
+            "{label}: in-memory grants stand"
+        );
+        assert_eq!(
+            workspace.current().await.path,
+            None,
+            "{label}: no backing installed after close"
+        );
+        assert_eq!(
+            file_grants(&a).await,
+            vec![kept_root.clone()],
+            "{label}: closed file on disk stands"
+        );
+        assert!(!c.exists(), "{label}: save_as created no file");
+        assert!(!d.exists(), "{label}: duplicate created no file");
+        assert!(!wal_of(&b).exists(), "{label}: open left no wal beside b");
+    }
 }
 
 #[tokio::test]
@@ -345,11 +331,10 @@ async fn a_revoke_by_the_stored_key_lands_after_the_folder_becomes_a_link_elsewh
     let root = workspace.grant(&folder).expect("grant the folder");
 
     fs::remove_dir(&folder).expect("remove the granted folder");
-    if !jail::link_dir(&elsewhere, &folder) {
-        jail::symlink_unavailable(
-            std::env::var_os("CI").is_some(),
-            "directory link creation failed",
-        );
+    if !jail::require_link(
+        jail::link_dir(&elsewhere, &folder),
+        "directory link creation failed",
+    ) {
         return;
     }
 
@@ -361,42 +346,6 @@ async fn a_revoke_by_the_stored_key_lands_after_the_folder_becomes_a_link_elsewh
         .expect("the stored key revokes its grant");
     assert_eq!(revoked, root);
     assert_eq!(workspace.granted_roots(), Vec::<PathBuf>::new());
-}
-
-#[tokio::test]
-async fn a_switch_after_close_backing_is_refused_and_opens_nothing() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let a = home.path().join("a.rvwork");
-    let b = home.path().join("b.rvwork");
-    let c = home.path().join("c.rvwork");
-    let d = home.path().join("d.rvwork");
-    file_with_grants(&b, &[]).await;
-    let workspace = Workspace::new();
-    workspace.save_as(&a).await.expect("save as creates");
-
-    workspace.close_backing().await;
-
-    let refused = |result: Result<(), WorkspaceError>, what: &str| {
-        assert!(
-            matches!(result, Err(WorkspaceError::WorkspaceFileFailed { .. })),
-            "{what} after the shutdown close must answer the closed mapping"
-        );
-    };
-    refused(workspace.open_file(&b).await, "open");
-    refused(workspace.save_as(&c).await, "save as");
-    refused(workspace.duplicate(&d).await, "duplicate");
-
-    assert_eq!(
-        workspace.current().await.path,
-        None,
-        "no switch installed a backing after the close"
-    );
-    assert!(!c.exists(), "save as after the close created a file");
-    assert!(!d.exists(), "duplicate after the close created a file");
-    assert!(
-        !wal_of(&b).exists(),
-        "open after the close left b's wal sidecar behind"
-    );
 }
 
 #[tokio::test]
@@ -415,7 +364,7 @@ async fn close_backing_waits_for_an_in_flight_open() {
     // take `a`, and the open would then install `b` for nobody to close.
     let workspace = Workspace::new();
     workspace.open_file(&a).await.expect("a opens");
-    let held = workspace.hold_switches_for_test().await;
+    let held = workspace.switches.lock().await;
     let opener = workspace.clone();
     let target = b.clone();
     let open = tokio::spawn(async move { opener.open_file(&target).await });

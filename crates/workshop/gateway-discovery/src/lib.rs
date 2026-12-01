@@ -72,6 +72,8 @@ mod peer;
 mod shutdown;
 mod stale;
 mod sys;
+#[cfg(test)]
+mod test_support;
 mod validated;
 
 pub use crate::cancellation::CancellationToken;

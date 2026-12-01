@@ -33,7 +33,21 @@ pub(crate) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 
 /// Reads one coherent image and creation time from an open process handle.
 fn query_identity(handle: HANDLE) -> Option<ProcessIdentity> {
-    let image = query_image_path(handle)?;
+    // The long-path ceiling: QueryFullProcessImageNameW fails rather than
+    // truncates when the buffer is too small, so one max-sized buffer
+    // needs no grow loop.
+    const BUFFER_LEN: u32 = 32768;
+    let mut buffer = vec![0u16; BUFFER_LEN as usize];
+    let mut size = BUFFER_LEN;
+    // SAFETY: `buffer` is valid for `size` UTF-16 code units and `size`
+    // starts at its length; on success the call writes the path length
+    // back into `size`, never exceeding the buffer.
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &raw mut size) };
+    if ok == 0 {
+        return None;
+    }
+    let length = usize::try_from(size).ok()?;
+    let image = PathBuf::from(OsString::from_wide(buffer.get(..length)?));
     let mut creation = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -57,23 +71,4 @@ fn query_identity(handle: HANDLE) -> Option<ProcessIdentity> {
     }
     let started = u128::from(creation.dwHighDateTime) << 32 | u128::from(creation.dwLowDateTime);
     Some(ProcessIdentity::new(image, started))
-}
-
-/// Reads the image path from an open process handle.
-fn query_image_path(handle: HANDLE) -> Option<PathBuf> {
-    // The long-path ceiling: QueryFullProcessImageNameW fails rather than
-    // truncates when the buffer is too small, so one max-sized buffer
-    // needs no grow loop.
-    const BUFFER_LEN: u32 = 32768;
-    let mut buffer = vec![0u16; BUFFER_LEN as usize];
-    let mut size = BUFFER_LEN;
-    // SAFETY: `buffer` is valid for `size` UTF-16 code units and `size`
-    // starts at its length; on success the call writes the path length
-    // back into `size`, never exceeding the buffer.
-    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &raw mut size) };
-    if ok == 0 {
-        return None;
-    }
-    let length = usize::try_from(size).ok()?;
-    Some(PathBuf::from(OsString::from_wide(buffer.get(..length)?)))
 }

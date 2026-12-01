@@ -2,8 +2,7 @@
 //! client's bounds rather than hang its caller.
 
 use super::*;
-
-use crate::test_gateway::stalled_gateway;
+use crate::test_support::stalled_gateway;
 
 /// A client against `base_url` whose bounds are tight enough to trip
 /// inside a test.

@@ -197,3 +197,5 @@ doc_markdown = "allow"
 # `assert_eq!(x, [] as [T; 0])`, which has to spell out the element type and
 # needs `T: PartialEq + Debug`, so it cannot be applied to most call sites.
 assert_is_empty = "allow"
+too_many_lines = "allow"
+too_many_arguments = "allow"

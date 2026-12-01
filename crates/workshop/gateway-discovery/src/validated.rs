@@ -3,7 +3,6 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::health::{self, ConnectionProbe};
@@ -115,15 +114,17 @@ impl ValidatedConnection {
         image_name: &str,
         deadline: Instant,
     ) -> Result<Self, StaleReason> {
-        validate_before_with(
+        validate_core(
             connection,
             image_name,
-            deadline,
+            Some(deadline),
+            None,
             process_identity,
-            |address, bearer, deadline| {
+            |address, bearer| {
                 health::probe_connection_until(address, KEY_PROBE_PATH, bearer, deadline)
             },
         )
+        .map_err(stale_reason)
     }
 
     pub(crate) fn validate_named_cancellable(
@@ -220,6 +221,13 @@ impl fmt::Debug for ValidatedConnection {
     }
 }
 
+fn stale_reason(error: ValidationError) -> StaleReason {
+    match error {
+        ValidationError::Stale(reason) => reason,
+        ValidationError::Canceled => StaleReason::HealthFailed,
+    }
+}
+
 /// Performs one validation while allowing deterministic observation and
 /// network seams in unit tests. Production passes only the platform process
 /// observer and the private shared probe.
@@ -229,108 +237,97 @@ fn validate_with(
     observe_process: impl FnMut(u32) -> Option<ProcessIdentity>,
     prove_connection: impl FnOnce(&str, &str, Instant) -> ConnectionProbe,
 ) -> Result<ValidatedConnection, StaleReason> {
-    validate_before_with(
+    let deadline = Instant::now() + LIVENESS_BUDGET;
+    validate_core(
         connection,
         image_name,
-        Instant::now() + LIVENESS_BUDGET,
+        Some(deadline),
+        None,
         observe_process,
-        prove_connection,
+        |address, bearer| prove_connection(address, bearer, deadline),
     )
-}
-
-fn validate_before_with(
-    connection: GatewayDiscoveryFile,
-    image_name: &str,
-    deadline: Instant,
-    mut observe_process: impl FnMut(u32) -> Option<ProcessIdentity>,
-    prove_connection: impl FnOnce(&str, &str, Instant) -> ConnectionProbe,
-) -> Result<ValidatedConnection, StaleReason> {
-    if Instant::now() >= deadline {
-        return Err(StaleReason::HealthFailed);
-    }
-    if connection.validation_error().is_some() {
-        return Err(StaleReason::Invalid);
-    }
-    let Some(before) = observe_process(connection.pid) else {
-        return Err(StaleReason::ProcessDead);
-    };
-    if !image_name_matches(&before.image, image_name) {
-        return Err(StaleReason::ImageMismatch);
-    }
-    if !connection.has_boot_identity() {
-        return Err(StaleReason::BootIdentityInvalid);
-    }
-    if Instant::now() >= deadline {
-        return Err(StaleReason::HealthFailed);
-    }
-    let address = format!("127.0.0.1:{}", connection.port);
-    match prove_connection(&address, &connection.api_key, deadline) {
-        ConnectionProbe::Canceled | ConnectionProbe::HealthFailed => {
-            return Err(StaleReason::HealthFailed);
-        }
-        ConnectionProbe::KeyRejected => return Err(StaleReason::KeyRejected),
-        ConnectionProbe::Accepted => {}
-    }
-    let Some(after) = observe_process(connection.pid) else {
-        return Err(StaleReason::ProcessChanged);
-    };
-    if before != after {
-        return Err(StaleReason::ProcessChanged);
-    }
-    Ok(ValidatedConnection {
-        connection,
-        process_identity: before,
-    })
+    .map_err(stale_reason)
 }
 
 fn validate_cancellable_with(
     connection: GatewayDiscoveryFile,
     image_name: &str,
     cancellation: &CancellationToken,
-    mut observe_process: impl FnMut(u32) -> Option<ProcessIdentity>,
+    observe_process: impl FnMut(u32) -> Option<ProcessIdentity>,
     prove_connection: impl FnOnce(&str, &str, Duration, &CancellationToken) -> ConnectionProbe,
 ) -> Result<ValidatedConnection, ValidationError> {
-    if cancellation.is_canceled() {
+    validate_core(
+        connection,
+        image_name,
+        None,
+        Some(cancellation),
+        observe_process,
+        |address, bearer| prove_connection(address, bearer, LIVENESS_BUDGET, cancellation),
+    )
+}
+
+fn validate_core(
+    connection: GatewayDiscoveryFile,
+    image_name: &str,
+    deadline: Option<Instant>,
+    cancellation: Option<&CancellationToken>,
+    mut observe_process: impl FnMut(u32) -> Option<ProcessIdentity>,
+    prove_connection: impl FnOnce(&str, &str) -> ConnectionProbe,
+) -> Result<ValidatedConnection, ValidationError> {
+    let pid = connection.pid;
+    let mut observe = || match cancellation {
+        Some(token) => token
+            .run_if_active(|| observe_process(pid))
+            .ok_or(ValidationError::Canceled),
+        None => Ok(observe_process(pid)),
+    };
+    if cancellation.is_some_and(CancellationToken::is_canceled) {
         return Err(ValidationError::Canceled);
+    }
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(StaleReason::HealthFailed.into());
     }
     if connection.validation_error().is_some() {
         return Err(StaleReason::Invalid.into());
     }
-    let Some(before_observation) = cancellation.run_if_active(|| observe_process(connection.pid))
-    else {
-        return Err(ValidationError::Canceled);
-    };
-    let Some(before) = before_observation else {
+    let Some(before) = observe()? else {
         return Err(StaleReason::ProcessDead.into());
     };
-    if cancellation.is_canceled() {
+    if cancellation.is_some_and(CancellationToken::is_canceled) {
         return Err(ValidationError::Canceled);
     }
-    if !image_name_matches(&before.image, image_name) {
+    if !before
+        .image
+        .file_name()
+        .is_some_and(|name| image_file_name_matches(name, image_name))
+    {
         return Err(StaleReason::ImageMismatch.into());
     }
     if !connection.has_boot_identity() {
         return Err(StaleReason::BootIdentityInvalid.into());
     }
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(StaleReason::HealthFailed.into());
+    }
     let address = format!("127.0.0.1:{}", connection.port);
-    let proof = prove_connection(&address, &connection.api_key, LIVENESS_BUDGET, cancellation);
-    if cancellation.is_canceled() || proof == ConnectionProbe::Canceled {
+    let proof = prove_connection(&address, &connection.api_key);
+    if cancellation.is_some_and(CancellationToken::is_canceled) {
         return Err(ValidationError::Canceled);
     }
     match proof {
-        ConnectionProbe::HealthFailed => return Err(StaleReason::HealthFailed.into()),
+        ConnectionProbe::Canceled if cancellation.is_some() => {
+            return Err(ValidationError::Canceled);
+        }
+        ConnectionProbe::Canceled | ConnectionProbe::HealthFailed => {
+            return Err(StaleReason::HealthFailed.into());
+        }
         ConnectionProbe::KeyRejected => return Err(StaleReason::KeyRejected.into()),
         ConnectionProbe::Accepted => {}
-        ConnectionProbe::Canceled => return Err(ValidationError::Canceled),
     }
-    let Some(after_observation) = cancellation.run_if_active(|| observe_process(connection.pid))
-    else {
-        return Err(ValidationError::Canceled);
-    };
-    let Some(after) = after_observation else {
+    let Some(after) = observe()? else {
         return Err(StaleReason::ProcessChanged.into());
     };
-    if cancellation.is_canceled() {
+    if cancellation.is_some_and(CancellationToken::is_canceled) {
         return Err(ValidationError::Canceled);
     }
     if before != after {
@@ -340,13 +337,6 @@ fn validate_cancellable_with(
         connection,
         process_identity: before,
     })
-}
-
-fn image_name_matches(image: &Path, expected: &str) -> bool {
-    let Some(name) = image.file_name() else {
-        return false;
-    };
-    image_file_name_matches(name, expected)
 }
 
 #[cfg(windows)]

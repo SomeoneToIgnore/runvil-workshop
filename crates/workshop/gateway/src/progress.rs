@@ -5,7 +5,7 @@
 //! barberpole plus the gateway's own text.
 //!
 //! The task follows the heartbeat's lifecycle posture: spawned with the
-//! server, stopped through its [`Subscriber`] handle inside the same
+//! server, stopped through its [`Heartbeat`] handle inside the same
 //! graceful-shutdown signal, and driven by the shared [`GatewayHealth`]
 //! verdict rather than by probes of its own. It subscribes while the
 //! gateway reads reachable and idles while it does not; a reconnect
@@ -17,33 +17,183 @@
 //! appeared still waits out its minimum visible time first, so a
 //! dropped stream cannot flash it.
 
-mod presenter;
-#[path = "progress-wire.rs"]
-mod wire;
-
-use std::future::Future;
+use std::future::{self, Future};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use serde::Deserialize;
 use tokio::sync::{oneshot, watch};
-use tokio::time::Instant;
-
+use tokio::time::{self, Instant};
+use workshop_protocol::Activity;
 use workshop_registry::Push;
 
-use crate::binding::{GatewayBinding, GatewaySnapshot};
-use crate::client::ProgressStream;
-use crate::heartbeat::GatewayHealth;
-pub(crate) use wire::Progress;
-
-#[cfg(test)]
-use presenter::{MIN_VISIBLE, SHOW_DELAY};
-use presenter::{Policy, Presenter};
+use crate::binding::GatewayBinding;
+use crate::heartbeat::{GatewayHealth, Heartbeat};
 
 /// How long a resubscribe waits when the stream ended while the gateway
 /// still reads reachable, so an endpoint that accepts and immediately
 /// closes cannot spin the loop. A reachability flip restarts at once;
 /// matched to the heartbeat's probe cadence.
 const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(5);
+
+/// How long the gateway must stay busy before the barberpole appears;
+/// work shorter than this never disturbs the status bar.
+const SHOW_DELAY: Duration = Duration::from_secs(1);
+
+/// How long the barberpole stays up once shown, so work that ends just
+/// past [`SHOW_DELAY`] reads as a completed activity.
+const MIN_VISIBLE: Duration = Duration::from_millis(500);
+
+/// The tooltip on every gateway busy frame.
+const DESCRIPTION: &str = "gateway activity";
+
+/// One snapshot of the Gateway's live activity (`GET /admin/progress` and
+/// the progress field in `GET /admin/status`).
+///
+/// Deserialization tolerates fields this type does not know, which is what
+/// lets a newer Gateway add one without breaking an older Workshop. There
+/// is no schema version. The text is user-visible, so a producer must never
+/// place a bearer key, API key, or other credential in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Progress {
+    /// Whether any activity is live. The UI shows an indeterminate
+    /// barberpole while this is set.
+    pub busy: bool,
+    /// The newest live activity's text, e.g. `"Downloading qwen3-8b.gguf
+    /// 45%"`; empty when idle.
+    pub text: String,
+}
+
+/// The two anti-flicker durations, injectable so the subscriber tests
+/// run against a live mock gateway without waiting out the production
+/// values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Policy {
+    /// Busy time before the barberpole appears.
+    show_delay: Duration,
+    /// Minimum time the barberpole stays up once shown.
+    min_visible: Duration,
+}
+
+impl Policy {
+    /// The production policy.
+    const DEFAULT: Self = Self {
+        show_delay: SHOW_DELAY,
+        min_visible: MIN_VISIBLE,
+    };
+}
+
+/// The gateway is busy: since when, and its newest text.
+#[derive(Debug)]
+struct Live {
+    since: Instant,
+    text: String,
+}
+
+/// The barberpole is up: since when, and the text last pushed.
+#[derive(Debug)]
+struct Shown {
+    at: Instant,
+    text: String,
+}
+
+/// The anti-flicker state machine over gateway snapshots.
+#[derive(Debug)]
+struct Presenter {
+    policy: Policy,
+    live: Option<Live>,
+    shown: Option<Shown>,
+}
+
+impl Presenter {
+    /// A presenter at rest: nothing live, nothing shown.
+    fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            live: None,
+            shown: None,
+        }
+    }
+
+    /// Records one decoded snapshot at `now` and pushes whatever
+    /// transition it calls for. A busy snapshot starts the show delay
+    /// (or replaces the live text); an idle snapshot ends the busy run
+    /// and starts the minimum-visible hold if the bar is up.
+    fn apply(&mut self, snapshot: Progress, now: Instant, push: &Push) {
+        if snapshot.busy {
+            match &mut self.live {
+                Some(live) => live.text = snapshot.text,
+                None => {
+                    self.live = Some(Live {
+                        since: now,
+                        text: snapshot.text,
+                    });
+                }
+            }
+        } else {
+            self.live = None;
+        }
+        self.settle(now, push);
+    }
+
+    /// Re-evaluates the deadlines at `now` without a new snapshot: the
+    /// show delay lapsing pushes the bar up, the minimum-visible hold
+    /// lapsing pushes it idle.
+    fn tick(&mut self, now: Instant, push: &Push) {
+        self.settle(now, push);
+    }
+
+    /// The next moment [`Presenter::tick`] can change state without a
+    /// snapshot: the show deadline while the gateway warms up, or the
+    /// earliest idle moment once the gateway went idle under a shown bar.
+    fn next_wake(&self) -> Option<Instant> {
+        match (&self.live, &self.shown) {
+            (Some(live), None) => Some(live.since + self.policy.show_delay),
+            (None, Some(shown)) => Some(shown.at + self.policy.min_visible),
+            (Some(_), Some(_)) | (None, None) => None,
+        }
+    }
+
+    /// The subscription is gone at `now`: progress from a gateway the
+    /// workshop can no longer hear is stale, so this reads as an idle
+    /// snapshot. Any pending show is forgotten, and a shown bar rests once
+    /// its minimum-visible hold has lapsed, the same hold an idle snapshot
+    /// gets; the subscriber keeps [`Presenter::next_wake`] armed between
+    /// subscriptions so the hold lapses on time.
+    fn detach(&mut self, now: Instant, push: &Push) {
+        self.live = None;
+        self.settle(now, push);
+    }
+
+    fn settle(&mut self, now: Instant, push: &Push) {
+        let Some(live) = &self.live else {
+            if let Some(shown) = &self.shown
+                && now.duration_since(shown.at) >= self.policy.min_visible
+            {
+                self.shown = None;
+                push.push_idle();
+            }
+            return;
+        };
+        match self.shown.as_mut() {
+            None => {
+                if now.duration_since(live.since) >= self.policy.show_delay {
+                    push.push_busy(live.text.clone(), DESCRIPTION, Activity::General);
+                    self.shown = Some(Shown {
+                        at: now,
+                        text: live.text.clone(),
+                    });
+                }
+            }
+            Some(shown) => {
+                if shown.text != live.text {
+                    push.push_busy(live.text.clone(), DESCRIPTION, Activity::General);
+                    shown.text.clone_from(&live.text);
+                }
+            }
+        }
+    }
+}
 
 /// The subscriber's durations, injectable so tests can shorten them.
 #[derive(Debug, Clone, Copy)]
@@ -62,34 +212,11 @@ impl Timing {
     };
 }
 
-/// A running subscriber task.
-///
-/// [`Subscriber::shutdown`] signals the task to stop and awaits it.
-/// Dropping the handle without shutting down still stops the task at its
-/// next select point, because the closed channel resolves the stop branch.
-#[derive(Debug)]
-pub(crate) struct Subscriber {
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Subscriber {
-    /// Signals the subscriber to stop and waits for its task to finish.
-    pub(crate) async fn shutdown(mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
-}
-
 /// Spawns the subscriber task against the gateway behind `gateway`,
 /// pushing busy and idle frames through `push` while `health` reads
 /// reachable.
 #[must_use]
-pub(crate) fn spawn(gateway: GatewayBinding, push: Push, health: GatewayHealth) -> Subscriber {
+pub(crate) fn spawn(gateway: GatewayBinding, push: Push, health: GatewayHealth) -> Heartbeat {
     spawn_with_timing(gateway, push, health, Timing::DEFAULT)
 }
 
@@ -99,12 +226,12 @@ fn spawn_with_timing(
     push: Push,
     health: GatewayHealth,
     timing: Timing,
-) -> Subscriber {
+) -> Heartbeat {
     let (stop, mut stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
         run(&gateway, &push, &health, timing, &mut stopped).await;
     });
-    Subscriber {
+    Heartbeat {
         stop: Some(stop),
         task: Some(task),
     }
@@ -141,11 +268,10 @@ impl Signals<'_> {
     }
 }
 
-/// The subscription loop, in named phases: idle while unreachable,
-/// subscribe, drive the subscription, and recover from its end. Every
-/// wait goes through [`until`] and [`ticking`], so the stop signal wins
-/// each select and the presenter's deadlines keep ticking between
-/// subscriptions.
+/// The subscription loop: idle while unreachable, subscribe, drive the
+/// subscription, and recover from its end. Every wait goes through
+/// [`until`] and [`ticking`], so the stop signal wins each select and the
+/// presenter's deadlines keep ticking between subscriptions.
 async fn run(
     gateway: &GatewayBinding,
     push: &Push,
@@ -162,139 +288,75 @@ async fn run(
     };
     let mut presenter = Presenter::new(timing.policy);
     loop {
-        if let Err(Ended::Stop) = idle_until_reachable(&mut signals, &mut presenter, push).await {
-            return;
+        while !signals.reachable_now() {
+            match until(
+                ticking(future::pending::<()>(), &mut presenter, push),
+                &mut signals,
+            )
+            .await
+            {
+                Err(Ended::Stop) => return,
+                Err(Ended::Lost | Ended::Rebind) | Ok(()) => {}
+            }
         }
         let snapshot = gateway.snapshot();
-        let stream = match subscribe(&snapshot, timing, &mut signals, &mut presenter, push).await {
-            Ok(stream) => stream,
+        let stream = match until(
+            ticking(snapshot.client().subscribe_progress(), &mut presenter, push),
+            &mut signals,
+        )
+        .await
+        {
             Err(Ended::Stop) => return,
             Err(Ended::Lost | Ended::Rebind) => continue,
-        };
-        let ended = drive_stream(stream, &mut signals, &mut presenter, push).await;
-        if let Err(Ended::Stop) = recover(ended, timing, &mut signals, &mut presenter, push).await {
-            return;
-        }
-    }
-}
-
-/// Idles while the gateway reads unreachable, waking on any control
-/// signal. Returns to proceed with a subscription, or on stop.
-async fn idle_until_reachable(
-    signals: &mut Signals<'_>,
-    presenter: &mut Presenter,
-    push: &Push,
-) -> Result<(), Ended> {
-    while !signals.reachable_now() {
-        match until(
-            ticking(std::future::pending::<()>(), presenter, push),
-            signals,
-        )
-        .await
-        {
-            Err(Ended::Stop) => return Err(Ended::Stop),
-            Err(Ended::Lost | Ended::Rebind) | Ok(()) => {}
-        }
-    }
-    Ok(())
-}
-
-/// Opens one progress subscription, waiting out the resubscribe delay and
-/// looping around when the endpoint declines. Returns the stream, or an
-/// [`Ended`] telling the loop to stop or loop around again.
-async fn subscribe(
-    snapshot: &GatewaySnapshot,
-    timing: Timing,
-    signals: &mut Signals<'_>,
-    presenter: &mut Presenter,
-    push: &Push,
-) -> Result<ProgressStream, Ended> {
-    match until(
-        ticking(snapshot.client().subscribe_progress(), presenter, push),
-        signals,
-    )
-    .await
-    {
-        Err(ended) => return Err(ended),
-        Ok(Ok(stream)) => return Ok(stream),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "gateway progress subscription failed");
-        }
-    }
-    // A declined subscription waits out the resubscribe delay, then loops
-    // around to try again.
-    match until(
-        ticking(
-            tokio::time::sleep(timing.resubscribe_delay),
-            presenter,
-            push,
-        ),
-        signals,
-    )
-    .await
-    {
-        Err(Ended::Stop) => Err(Ended::Stop),
-        Err(Ended::Lost | Ended::Rebind) | Ok(()) => Err(Ended::Lost),
-    }
-}
-
-/// Drives one subscription: every snapshot reaches the presenter, a
-/// malformed snapshot is skipped, and the stream's own end is reported.
-async fn drive_stream(
-    stream: ProgressStream,
-    signals: &mut Signals<'_>,
-    presenter: &mut Presenter,
-    push: &Push,
-) -> Ended {
-    tokio::pin!(stream);
-    loop {
-        match until(ticking(stream.next(), presenter, push), signals).await {
-            Err(ended) => break ended,
-            Ok(Some(Ok(snapshot))) => presenter.apply(snapshot, Instant::now(), push),
-            // One malformed snapshot or a terminal read failure; the
-            // stream itself decides which by continuing or ending.
-            Ok(Some(Err(error))) => {
-                tracing::warn!(%error, "gateway progress snapshot skipped");
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "gateway progress subscription failed");
+                match until(
+                    ticking(time::sleep(timing.resubscribe_delay), &mut presenter, push),
+                    &mut signals,
+                )
+                .await
+                {
+                    Err(Ended::Stop) => return,
+                    Err(Ended::Lost | Ended::Rebind) | Ok(()) => continue,
+                }
             }
-            Ok(None) => break Ended::Lost,
+        };
+        let ended = {
+            tokio::pin!(stream);
+            loop {
+                match until(ticking(stream.next(), &mut presenter, push), &mut signals).await {
+                    Err(ended) => break ended,
+                    Ok(Some(Ok(snapshot))) => presenter.apply(snapshot, Instant::now(), push),
+                    // One malformed snapshot or a terminal read failure; the
+                    // stream itself decides which by continuing or ending.
+                    Ok(Some(Err(error))) => {
+                        tracing::warn!(%error, "gateway progress snapshot skipped");
+                    }
+                    Ok(None) => break Ended::Lost,
+                }
+            }
+        };
+        match ended {
+            Ended::Stop => return,
+            Ended::Rebind => {
+                presenter.detach(Instant::now(), push);
+                continue;
+            }
+            Ended::Lost => presenter.detach(Instant::now(), push),
+        }
+        if signals.reachable_now() {
+            match until(
+                ticking(time::sleep(timing.resubscribe_delay), &mut presenter, push),
+                &mut signals,
+            )
+            .await
+            {
+                Err(Ended::Stop) => return,
+                Err(Ended::Lost | Ended::Rebind) | Ok(()) => {}
+            }
         }
     }
-}
-
-/// Handles a subscription's end: the bar rests because a subscription the
-/// workshop can no longer hear is stale, and - while still reachable - the
-/// loop waits out the resubscribe delay before subscribing again.
-async fn recover(
-    ended: Ended,
-    timing: Timing,
-    signals: &mut Signals<'_>,
-    presenter: &mut Presenter,
-    push: &Push,
-) -> Result<(), Ended> {
-    match ended {
-        Ended::Stop => return Err(Ended::Stop),
-        Ended::Rebind => {
-            presenter.detach(Instant::now(), push);
-            return Ok(());
-        }
-        Ended::Lost => presenter.detach(Instant::now(), push),
-    }
-    if signals.reachable_now() {
-        match until(
-            ticking(
-                tokio::time::sleep(timing.resubscribe_delay),
-                presenter,
-                push,
-            ),
-            signals,
-        )
-        .await
-        {
-            Err(Ended::Stop) => return Err(Ended::Stop),
-            Err(Ended::Lost | Ended::Rebind) | Ok(()) => {}
-        }
-    }
-    Ok(())
 }
 
 /// Awaits `future` with the control signals armed beside it. A control
@@ -323,7 +385,7 @@ async fn reachability_changed(
 ) -> Result<(), watch::error::RecvError> {
     match reachable {
         Some(reachable) => reachable.changed().await,
-        None => std::future::pending().await,
+        None => future::pending().await,
     }
 }
 
@@ -343,8 +405,8 @@ async fn ticking<F: Future>(future: F, presenter: &mut Presenter, push: &Push) -
 /// Waits for `at`, or forever when there is no pending deadline.
 async fn wake_at(at: Option<Instant>) {
     match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
+        Some(at) => time::sleep_until(at).await,
+        None => future::pending().await,
     }
 }
 

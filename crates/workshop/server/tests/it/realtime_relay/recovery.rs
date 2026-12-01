@@ -13,8 +13,16 @@ async fn browser_realtime_retry_reaches_the_new_port_and_key_without_workshop_re
         "the dead original sidecar produces the recoverable handshake failure"
     );
 
-    let replacement =
-        spawn_gateway(Router::new().route("/v1/realtime", get(recovered_upstream))).await;
+    let (replacement, _probe) = spawn_upstream(
+        "Bearer replacement-key",
+        vec![
+            r#"{"type":"session.created","session":{"id":"replacement"}}"#.to_owned(),
+            r#"{"type":"session.updated","session":{"include":["item.input_audio_transcription.hypothesis"]}}"#.to_owned(),
+        ],
+        false,
+        false,
+    )
+    .await;
     server.replace_gateway(&replacement, "replacement-key");
 
     let (mut socket, response) = tokio_tungstenite::connect_async(request_with(&url, None, None))

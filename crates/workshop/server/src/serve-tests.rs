@@ -1,251 +1,210 @@
 //! Server lifecycle tests: readiness, graceful shutdown under held connections, and port release.
 
-use super::*;
-
 use std::path::{Path, PathBuf};
 
-use workshop_support::{AgentsConfig, GatewayConfig, ServerConfig};
+use super::*;
+use crate::app::test_helpers::config_for;
+
+const TEST_GRACE: Duration = Duration::from_millis(200);
+
 fn test_config(bind: &str, state_dir: &Path) -> Config {
-    Config {
-        gateway: GatewayConfig {
-            base_url: "http://127.0.0.1:1".to_string(),
-            api_key: "test-key".to_string(),
-        },
-        server: ServerConfig {
-            bind: bind.to_string(),
-            state_dir: state_dir.to_path_buf(),
-        },
-        agents: AgentsConfig::default(),
-    }
+    let mut config = config_for("http://127.0.0.1:1", state_dir);
+    config.server.bind = bind.to_string();
+    config
 }
 
-#[tokio::test]
-async fn readiness_means_the_health_endpoint_answers() {
+fn spawn_with_grace(config: Config, grace: Duration) -> Result<ServerHandle, SpawnError> {
+    let gateway = ResolvedGateway::from_config(&config.gateway);
+    spawn_inner(config, Some(gateway), grace)
+}
+
+fn spawn_test_server(grace: Duration) -> (ServerHandle, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), SHUTDOWN_GRACE)
-        .expect("server spawns");
-    let url = server.url().to_string();
-    assert!(
-        url.starts_with("http://127.0.0.1:"),
-        "the URL names the bound loopback address: {url}"
-    );
-
-    let response = reqwest::get(format!("{url}/health"))
-        .await
-        .expect("the health endpoint answers once spawn returns");
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let body = response.text().await.expect("the health body reads");
-    assert_eq!(body, r#"{"status":"serving"}"#);
-
-    server.shutdown().expect("graceful shutdown succeeds");
+    let server =
+        spawn_with_grace(test_config("127.0.0.1:0", dir.path()), grace).expect("server spawns");
+    (server, dir)
 }
 
-/// The test config points the gateway at port 1, which never listens:
-/// the server must still boot and serve - the UI and its own health
-/// endpoint do not depend on the gateway, and the heartbeat reports
-/// the outage instead of failing startup.
-#[tokio::test]
-async fn the_server_boots_and_serves_the_ui_with_an_unreachable_gateway() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), SHUTDOWN_GRACE)
-        .expect("server spawns");
-    let url = server.url().to_string();
-
-    let health = reqwest::get(format!("{url}/health"))
-        .await
-        .expect("the health endpoint answers");
-    assert_eq!(health.status(), reqwest::StatusCode::OK);
-    let index = reqwest::get(format!("{url}/"))
-        .await
-        .expect("the UI answers");
-    assert_eq!(index.status(), reqwest::StatusCode::OK);
-
-    server.shutdown().expect("graceful shutdown succeeds");
+fn bind_address(server: &ServerHandle) -> &str {
+    server.url().strip_prefix("http://").expect("URL is http")
 }
 
-/// The `-wal` sidecar the workspace file's database keeps beside `path`
-/// while the file is open.
 fn wal_of(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push("-wal");
     PathBuf::from(name)
 }
 
-/// Authors a workspace file at `file` granting `root` in a previous
-/// "run", lets go of it, and points `state_dir`'s `last-workspace` at
-/// it. Returns the granted path.
-async fn point_at_authored_workspace(state_dir: &Path, file: &Path, root: &Path) -> PathBuf {
-    let author = workshop_workspace::Workspace::new();
-    let granted = author.grant(root).expect("grant the root");
-    author.save_as(file).await.expect("save as creates");
-    author.close_backing_for_test().await;
-    std::fs::write(
-        state_dir.join("last-workspace"),
-        file.to_string_lossy().as_bytes(),
-    )
-    .expect("the pointer writes");
-    granted
+/// A saved workspace file pointed to by `state_dir/last-workspace`, keeping
+/// all three tempdirs alive for the duration of the test.
+struct AuthoredWorkspace {
+    state_dir: tempfile::TempDir,
+    _home: tempfile::TempDir,
+    _root: tempfile::TempDir,
+    file: PathBuf,
+    granted: PathBuf,
 }
 
-/// The boot wiring itself, not a re-implementation of it: `serve_thread`
-/// must follow the `last-workspace` pointer before it signals readiness,
-/// so the first request over the real listener already sees the reopened
-/// file and its grants. Deleting the `reopen_last_workspace` call in
-/// `serve_thread` fails this test and nothing else.
-#[tokio::test]
-async fn spawn_reopens_the_pointed_workspace_before_readiness() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let root = tempfile::TempDir::new().expect("tempdir");
-    let file = home.path().join("mine.rvwork");
-    let granted = point_at_authored_workspace(state_dir.path(), &file, root.path()).await;
-
-    let server = spawn_with_grace(test_config("127.0.0.1:0", state_dir.path()), SHUTDOWN_GRACE)
-        .expect("server spawns");
-    let url = server.url().to_string();
-
-    let response = reqwest::get(format!("{url}/workspace/file/current"))
-        .await
-        .expect("the workspace file endpoint answers once spawn returns");
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let current: serde_json::Value = response.json().await.expect("the body is JSON");
-    assert_eq!(current["path"], serde_json::json!(file));
-    assert_eq!(current["name"], "mine");
-    assert_eq!(
-        current["grants"],
-        serde_json::json!([{ "path": granted, "exists": true }]),
-        "the file's grants are live on the first request after readiness"
-    );
-
-    server.shutdown().expect("graceful shutdown succeeds");
+impl AuthoredWorkspace {
+    async fn new() -> Self {
+        let state_dir = tempfile::TempDir::new().expect("tempdir");
+        let home = tempfile::TempDir::new().expect("tempdir");
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let file = home.path().join("mine.rvwork");
+        let author = workshop_workspace::Workspace::new();
+        let granted = author.grant(root.path()).expect("grant the root");
+        author.save_as(&file).await.expect("save as creates");
+        author.close_backing_for_test().await;
+        std::fs::write(
+            state_dir.path().join("last-workspace"),
+            file.to_string_lossy().as_bytes(),
+        )
+        .expect("pointer writes");
+        Self {
+            state_dir,
+            _home: home,
+            _root: root,
+            file,
+            granted,
+        }
+    }
 }
 
-/// A grace window short enough that the forced path proves itself in
-/// milliseconds instead of stalling the suite.
-const TEST_GRACE: Duration = Duration::from_millis(200);
-
-/// Connects a WebSocket to the workshop socket and returns it for the
-/// caller to hold open.
 async fn hold_ws_open(
-    url: &str,
+    server: &ServerHandle,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let address = url.strip_prefix("http://").expect("the URL is http");
-    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", bind_address(server)))
         .await
-        .expect("the chat socket connects");
+        .expect("chat socket connects");
     socket
 }
 
-/// Opens a raw connection and wedges it mid-request: the head promises
-/// a body that never fully arrives, so the handler waits on the body,
-/// no response begins, and the connection holds axum's graceful drain
-/// open until torn down. The head must pass the cross-site guard - a
-/// loopback `Host` and a JSON content type - or the guard answers 403
-/// without ever polling the body and nothing wedges.
-async fn wedge_http_connection(url: &str) -> tokio::net::TcpStream {
+async fn wedge_http_connection(server: &ServerHandle) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt as _;
 
-    let address = url.strip_prefix("http://").expect("the URL is http");
-    let mut wedged = tokio::net::TcpStream::connect(address)
+    let mut wedged = tokio::net::TcpStream::connect(bind_address(server))
         .await
-        .expect("the raw connection opens");
+        .expect("raw connection opens");
     wedged
         .write_all(
             b"POST /workspace/grant HTTP/1.1\r\nhost: 127.0.0.1\r\n\
               content-type: application/json\r\ncontent-length: 64\r\n\r\n{",
         )
         .await
-        .expect("the wedged request head sends");
-    // Give the accept loop and the handler a beat to pick the request
-    // up, so the connection is in-flight before shutdown begins.
+        .expect("wedged request head sends");
     tokio::time::sleep(Duration::from_millis(50)).await;
     wedged
 }
 
-/// A client that never closes its WebSocket must not park shutdown
-/// forever. The upgrade detaches the session from axum's graceful
-/// drain, so today this stop is even graceful; the assertion pins only
-/// the bound, which the watchdog keeps true however axum's connection
-/// tracking evolves.
+#[tokio::test]
+async fn readiness_means_the_health_endpoint_answers() {
+    let (server, _dir) = spawn_test_server(SHUTDOWN_GRACE);
+    let url = server.url().to_string();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+
+    let response = reqwest::get(format!("{url}/health"))
+        .await
+        .expect("health answers once spawn returns");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.text().await.expect("health body"),
+        r#"{"status":"serving"}"#
+    );
+    server.shutdown().expect("graceful shutdown succeeds");
+}
+
+#[tokio::test]
+async fn the_server_boots_and_serves_the_ui_with_an_unreachable_gateway() {
+    let (server, _dir) = spawn_test_server(SHUTDOWN_GRACE);
+    let url = server.url().to_string();
+    for path in ["/health", "/"] {
+        let response = reqwest::get(format!("{url}{path}"))
+            .await
+            .unwrap_or_else(|e| panic!("{path} answers: {e}"));
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
+    }
+    server.shutdown().expect("graceful shutdown succeeds");
+}
+
+#[tokio::test]
+async fn spawn_reopens_the_pointed_workspace_before_readiness() {
+    let authored = AuthoredWorkspace::new().await;
+    let server = spawn_with_grace(
+        test_config("127.0.0.1:0", authored.state_dir.path()),
+        SHUTDOWN_GRACE,
+    )
+    .expect("server spawns");
+
+    let response = reqwest::get(format!("{}/workspace/file/current", server.url()))
+        .await
+        .expect("workspace file endpoint answers once spawn returns");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let current: serde_json::Value = response.json().await.expect("JSON body");
+    assert_eq!(current["path"], serde_json::json!(authored.file));
+    assert_eq!(current["name"], "mine");
+    assert_eq!(
+        current["grants"],
+        serde_json::json!([{ "path": authored.granted, "exists": true }])
+    );
+    server.shutdown().expect("graceful shutdown succeeds");
+}
+
 #[tokio::test]
 async fn a_held_websocket_does_not_block_shutdown_past_the_grace_window() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), TEST_GRACE)
-        .expect("server spawns");
-    let _held = hold_ws_open(server.url()).await;
+    let (server, _dir) = spawn_test_server(TEST_GRACE);
+    let _held = hold_ws_open(&server).await;
 
     let begun = std::time::Instant::now();
     server
         .shutdown()
-        .expect("shutdown returns despite the held socket");
+        .expect("shutdown returns despite held socket");
     assert!(
         begun.elapsed() < Duration::from_secs(3),
-        "shutdown must return shortly after the grace window, took {:?}",
+        "took {:?}",
         begun.elapsed()
     );
 }
 
-/// A connection wedged mid-request does hold the graceful drain open,
-/// so the watchdog must abandon the wait at the window and report the
-/// stop as forced.
 #[tokio::test]
 async fn a_wedged_http_connection_is_forced_out_at_the_grace_window() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), TEST_GRACE)
-        .expect("server spawns");
-    let _wedged = wedge_http_connection(server.url()).await;
+    let (server, _dir) = spawn_test_server(TEST_GRACE);
+    let _wedged = wedge_http_connection(&server).await;
 
     let begun = std::time::Instant::now();
     let outcome = server
         .shutdown()
-        .expect("shutdown returns despite the wedged connection");
-    assert_eq!(
-        outcome,
-        Termination::Forced,
-        "an in-flight request cannot drain; the watchdog must force the stop"
-    );
+        .expect("shutdown returns despite wedged connection");
+    assert_eq!(outcome, Termination::Forced);
     assert!(
         begun.elapsed() < Duration::from_secs(3),
-        "shutdown must return shortly after the grace window, took {:?}",
+        "took {:?}",
         begun.elapsed()
     );
 }
 
 #[tokio::test]
 async fn an_idle_shutdown_completes_gracefully_without_spending_the_window() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), SHUTDOWN_GRACE)
-        .expect("server spawns");
-
+    let (server, _dir) = spawn_test_server(SHUTDOWN_GRACE);
     let begun = std::time::Instant::now();
-    let outcome = server.shutdown().expect("graceful shutdown succeeds");
     assert_eq!(
-        outcome,
-        Termination::Graceful,
-        "nothing held the drain open"
+        server.shutdown().expect("graceful shutdown"),
+        Termination::Graceful
     );
     assert!(
         begun.elapsed() < SHUTDOWN_GRACE,
-        "an idle server must stop before the watchdog matters, took {:?}",
+        "took {:?}",
         begun.elapsed()
     );
 }
 
 #[test]
 fn server_shutdown_permanently_closes_every_host_updater_clone() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), SHUTDOWN_GRACE)
-        .expect("server spawns");
+    let (server, _dir) = spawn_test_server(SHUTDOWN_GRACE);
     let updater = server.gateway_updater();
     let clone = updater.clone();
-
-    server.shutdown().expect("graceful shutdown succeeds");
-
+    server.shutdown().expect("graceful shutdown");
     assert!(updater.publication_closed());
-    assert!(
-        clone.publication_closed(),
-        "application teardown closes the shared publication state for every clone"
-    );
+    assert!(clone.publication_closed());
 }
 
 #[test]
@@ -267,55 +226,36 @@ fn server_handle_reports_the_identity_initially_published_into_state() {
     assert!(
         server
             .initial_gateway_identity()
-            .is_some_and(|published| published.same_boot(&identity)),
-        "the host can authenticate which launch candidate entered server state"
+            .is_some_and(|published| published.same_boot(&identity))
     );
-    server.shutdown().expect("graceful shutdown succeeds");
+    server.shutdown().expect("graceful shutdown");
 }
 
-/// The stopped barrier: when `shutdown` returns, the server is really
-/// gone - nothing listens on its address - even when the stop was
-/// forced.
 #[tokio::test]
 async fn the_stopped_barrier_reports_after_serving_has_ended() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), TEST_GRACE)
-        .expect("server spawns");
-    let address = server
-        .url()
-        .strip_prefix("http://")
-        .expect("the URL is http")
-        .to_string();
-    let _wedged = wedge_http_connection(server.url()).await;
+    let (server, _dir) = spawn_test_server(TEST_GRACE);
+    let address = bind_address(&server).to_string();
+    let _wedged = wedge_http_connection(&server).await;
 
-    let outcome = server.shutdown().expect("shutdown returns");
     assert_eq!(
-        outcome,
-        Termination::Forced,
-        "the wedged connection forces the stop"
+        server.shutdown().expect("shutdown returns"),
+        Termination::Forced
     );
-    let refused = tokio::net::TcpStream::connect(&address).await;
     assert!(
-        refused.is_err(),
-        "the stopped barrier resolves only after serving has ended, yet {address} accepted"
+        tokio::net::TcpStream::connect(&address).await.is_err(),
+        "{address} still accepted after shutdown"
     );
 }
 
 #[tokio::test]
 async fn shutdown_releases_the_bound_port() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let server = spawn_with_grace(test_config("127.0.0.1:0", dir.path()), SHUTDOWN_GRACE)
-        .expect("server spawns");
-    let address = server
-        .url()
-        .strip_prefix("http://")
-        .expect("the URL is http")
-        .to_string();
-    server.shutdown().expect("graceful shutdown succeeds");
+    let (server, _dir) = spawn_test_server(SHUTDOWN_GRACE);
+    let address = bind_address(&server).to_string();
+    server.shutdown().expect("graceful shutdown");
 
     let listener = tokio::net::TcpListener::bind(&address)
         .await
-        .expect("the port is free after shutdown");
+        .expect("port is free after shutdown");
     drop(listener);
 }
 
@@ -324,82 +264,80 @@ fn a_bind_conflict_fails_spawn_with_io_error() {
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blocker");
     let address = blocker.local_addr().expect("blocker address");
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let config = test_config(&address.to_string(), dir.path());
-    let error = spawn_with_grace(config, SHUTDOWN_GRACE).expect_err("a taken port must fail spawn");
+    let error = spawn_with_grace(
+        test_config(&address.to_string(), dir.path()),
+        SHUTDOWN_GRACE,
+    )
+    .expect_err("a taken port must fail spawn");
     assert!(
         matches!(error, SpawnError::Io(_)),
         "expected Io, got {error:?}"
     );
 }
 
-/// The listener binds before the pointed workspace reopens, so a taken
-/// port fails boot without ever opening the file: nothing is left
-/// holding it, and no `-wal` sidecar is stranded beside it.
 #[tokio::test]
 async fn a_bind_conflict_leaves_the_pointed_workspace_unopened() {
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blocker");
     let address = blocker.local_addr().expect("blocker address");
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let root = tempfile::TempDir::new().expect("tempdir");
-    let file = home.path().join("mine.rvwork");
-    point_at_authored_workspace(state_dir.path(), &file, root.path()).await;
+    let authored = AuthoredWorkspace::new().await;
 
-    let config = test_config(&address.to_string(), state_dir.path());
-    let error = spawn_with_grace(config, SHUTDOWN_GRACE).expect_err("a taken port must fail spawn");
+    let error = spawn_with_grace(
+        test_config(&address.to_string(), authored.state_dir.path()),
+        SHUTDOWN_GRACE,
+    )
+    .expect_err("a taken port must fail spawn");
     assert!(
         matches!(error, SpawnError::Io(_)),
         "expected Io, got {error:?}"
     );
     assert!(
-        !wal_of(&file).exists(),
-        "a failed bind opened the pointed workspace and stranded its wal sidecar"
+        !wal_of(&authored.file).exists(),
+        "failed bind stranded wal sidecar"
     );
 }
 
-/// `spawn` refuses a non-loopback bind address before the server thread
-/// starts: no state is composed, so the boot temp sweep never runs and
-/// the pointed workspace file is never opened.
 #[tokio::test]
 async fn a_non_loopback_bind_fails_spawn_before_state_is_composed() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let root = tempfile::TempDir::new().expect("tempdir");
-    let file = home.path().join("mine.rvwork");
-    point_at_authored_workspace(state_dir.path(), &file, root.path()).await;
-    // Residue the boot sweep would remove if state were composed.
-    let orphan = state_dir.path().join("workshop-state.json.42-7.rv-tmp");
-    std::fs::write(&orphan, "partial").expect("the simulated crash residue writes");
+    let authored = AuthoredWorkspace::new().await;
+    let orphan = authored
+        .state_dir
+        .path()
+        .join("workshop-state.json.42-7.rv-tmp");
+    std::fs::write(&orphan, "partial").expect("simulated crash residue writes");
 
-    let config = test_config("0.0.0.0:0", state_dir.path());
-    let error =
-        spawn_with_grace(config, SHUTDOWN_GRACE).expect_err("a non-loopback bind must fail spawn");
+    let error = spawn_with_grace(
+        test_config("0.0.0.0:0", authored.state_dir.path()),
+        SHUTDOWN_GRACE,
+    )
+    .expect_err("a non-loopback bind must fail spawn");
     assert!(
         matches!(&error, SpawnError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
-        "expected an InvalidInput Io error, got {error:?}"
+        "expected InvalidInput Io error, got {error:?}"
     );
+    assert!(orphan.exists(), "boot temp sweep ran before loopback check");
     assert!(
-        orphan.exists(),
-        "the boot temp sweep ran before the loopback check"
-    );
-    assert!(
-        !wal_of(&file).exists(),
-        "the pointed workspace was opened before the loopback check"
+        !wal_of(&authored.file).exists(),
+        "workspace opened before loopback check"
     );
 }
 
-/// The server may only ever bind to loopback: a wildcard or LAN address
-/// would expose the workshop to other machines. `reuse_bind` refuses those
-/// before it creates a socket, so the error is `InvalidInput` rather than
-/// a late bind failure.
 #[tokio::test]
 async fn non_loopback_binds_are_refused_with_invalid_input() {
-    for address in ["0.0.0.0:0", "[::]:0", "192.168.1.10:0"] {
-        let error = reuse_bind(address).expect_err("a non-loopback address must be refused");
+    const CASES: &[(&str, &str)] = &[
+        ("ipv4-wildcard", "0.0.0.0:0"),
+        ("ipv6-wildcard", "[::]:0"),
+        ("lan-ipv4", "192.168.1.10:0"),
+        ("private-ipv4", "10.0.0.1:0"),
+        ("link-local-ipv6", "[fe80::1]:0"),
+    ];
+    for &(label, address) in CASES {
+        let Err(error) = reuse_bind(address) else {
+            panic!("{label}: refusing {address} must fail");
+        };
         assert_eq!(
             error.kind(),
             std::io::ErrorKind::InvalidInput,
-            "refusing {address} must be an InvalidInput error"
+            "{label}: {address}"
         );
     }
 }
@@ -410,17 +348,10 @@ async fn a_loopback_address_binds() {
     drop(listener);
 }
 
-/// A runner without IPv6 may fail an `[::1]` bind for a platform reason,
-/// but the refusal itself must never be the loopback check, so the error
-/// kind is anything but `InvalidInput`.
 #[tokio::test]
 async fn an_ipv6_loopback_bind_is_not_refused_with_invalid_input() {
     match reuse_bind("[::1]:0") {
         Ok(listener) => drop(listener),
-        Err(error) => assert_ne!(
-            error.kind(),
-            std::io::ErrorKind::InvalidInput,
-            "an IPv6 loopback bind must not be refused with InvalidInput"
-        ),
+        Err(error) => assert_ne!(error.kind(), std::io::ErrorKind::InvalidInput),
     }
 }

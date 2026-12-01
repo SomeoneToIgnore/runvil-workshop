@@ -1,66 +1,57 @@
 //! The progress wire contract, pinned by golden JSON.
-//!
-//! Workshop only deserializes `Progress`, so this file pins the field names
-//! and their JSON types rather than a round trip. A rename on the Gateway's
-//! side, or a type change here, fails one of these assertions instead of
-//! silently leaving the status bar stuck.
 
 use super::*;
 
 #[test]
-fn the_canonical_document_decodes_to_the_two_fields() {
-    let snapshot: Progress =
-        serde_json::from_str(r#"{"busy":true,"text":"Downloading qwen3-8b.gguf 45%"}"#)
-            .expect("the canonical document decodes");
-    assert_eq!(
-        snapshot,
-        Progress {
-            busy: true,
-            text: "Downloading qwen3-8b.gguf 45%".to_owned(),
-        }
-    );
-}
+fn progress_wire_json_decodes_valid_documents_and_rejects_malformed_ones() {
+    const VALID: &[(&str, &str, bool, &str)] = &[
+        (
+            "canonical busy document",
+            r#"{"busy":true,"text":"Downloading qwen3-8b.gguf 45%"}"#,
+            true,
+            "Downloading qwen3-8b.gguf 45%",
+        ),
+        ("idle document", r#"{"busy":false,"text":""}"#, false, ""),
+        (
+            "tolerates unknown scalar field",
+            r#"{"busy":true,"text":"Loading","fraction":0.45}"#,
+            true,
+            "Loading",
+        ),
+        (
+            "tolerates unknown nested field",
+            r#"{"busy":false,"text":"","extra":{"nested":[1,2]}}"#,
+            false,
+            "",
+        ),
+    ];
+    const INVALID: &[(&str, &str)] = &[
+        ("missing text field", r#"{"busy":true}"#),
+        ("missing busy field", r#"{"text":"Loading"}"#),
+        ("empty object", "{}"),
+        ("busy is string", r#"{"busy":"yes","text":""}"#),
+        ("text is number", r#"{"busy":false,"text":7}"#),
+        ("null text", r#"{"busy":false,"text":null}"#),
+    ];
 
-#[test]
-fn an_idle_document_decodes_to_an_empty_text() {
-    let snapshot: Progress =
-        serde_json::from_str(r#"{"busy":false,"text":""}"#).expect("an idle document decodes");
-    assert_eq!(snapshot, Progress::default());
-}
-
-#[test]
-fn the_field_names_and_json_types_are_the_contract() {
-    // Pins the wire names and types through a decode of each, so a rename
-    // on either side fails here even if nobody updates a fixture.
-    //
-    // Both fields are required: the Gateway writes the whole snapshot on
-    // every event, so a document missing either one is malformed, and the
-    // decoder reports it rather than filling in a default.
-    for document in [r#"{"busy":true}"#, r#"{"text":"Loading"}"#] {
-        let decoded = serde_json::from_str::<Progress>(document);
-        assert!(
-            decoded.is_err(),
-            "both fields are required, so {document} must not decode: {decoded:?}"
+    for &(label, document, busy, text) in VALID {
+        let snapshot: Progress = serde_json::from_str(document)
+            .unwrap_or_else(|error| panic!("{label}: expected valid JSON: {error}"));
+        assert_eq!(
+            snapshot,
+            Progress {
+                busy,
+                text: text.to_owned(),
+            },
+            "{label}"
         );
     }
 
-    let wrong_type = serde_json::from_str::<Progress>(r#"{"busy":"yes","text":""}"#);
-    assert!(
-        wrong_type.is_err(),
-        "busy is a boolean, not a string: {wrong_type:?}"
-    );
-    let wrong_text = serde_json::from_str::<Progress>(r#"{"busy":false,"text":7}"#);
-    assert!(
-        wrong_text.is_err(),
-        "text is a string, not a number: {wrong_text:?}"
-    );
-}
-
-#[test]
-fn an_unknown_field_is_tolerated() {
-    // A newer Gateway adding a field must not break an older Workshop.
-    let snapshot: Progress =
-        serde_json::from_str(r#"{"busy":true,"text":"Loading","fraction":0.45}"#)
-            .expect("an unknown field is ignored");
-    assert_eq!(snapshot.text, "Loading");
+    for &(label, document) in INVALID {
+        let decoded = serde_json::from_str::<Progress>(document);
+        assert!(
+            decoded.is_err(),
+            "{label}: must fail to decode: {decoded:?}"
+        );
+    }
 }

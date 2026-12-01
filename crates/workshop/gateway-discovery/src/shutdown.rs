@@ -6,9 +6,10 @@
 //! `TcpStream` like the health probe, matching the crate's dependency diet -
 //! no HTTP client.
 
+use std::time::Instant;
+
 use crate::health::{self, ProbeError};
 use crate::{GatewayDiscoveryFile, ValidatedConnection};
-use std::time::Instant;
 
 /// The shutdown route's path on the gateway.
 const SHUTDOWN_PATH: &str = "/shutdown";
@@ -91,10 +92,7 @@ fn request_shutdown_file_before(
 }
 
 fn accepted(head: &str) -> Result<(), ShutdownError> {
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok());
+    let status = health::response_status(head);
     if status.is_some_and(|code| (200..300).contains(&code)) {
         return Ok(());
     }
@@ -105,48 +103,18 @@ fn accepted(head: &str) -> Result<(), ShutdownError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    use std::io::{Read, Write as _};
-    use std::net::TcpListener;
-    use std::sync::mpsc;
+    use std::io::Read;
     use std::time::Duration;
 
-    /// A gateway discovery file naming the fixture gateway's port.
-    fn file(port: u16) -> GatewayDiscoveryFile {
-        GatewayDiscoveryFile {
-            port,
-            api_key: "key".to_owned(),
-            pid: 4242,
-            epoch: 1_757_000_000,
-            version: "0.2.0".to_owned(),
-            started_at: "2026-09-03T12:00:00Z".to_owned(),
-        }
-    }
-
-    /// A fixture gateway recording each request and answering with the
-    /// canned response.
-    fn fixture_gateway(response: &'static [u8]) -> (u16, mpsc::Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
-        let port = listener.local_addr().expect("fixture address").port();
-        let (requests, received) = mpsc::channel();
-        std::thread::spawn(move || {
-            while let Ok((mut stream, _)) = listener.accept() {
-                let mut buffer = [0u8; 1024];
-                if let Ok(read) = stream.read(&mut buffer) {
-                    let _ = requests.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
-                }
-                let _ = stream.write_all(response);
-            }
-        });
-        (port, received)
-    }
+    use super::*;
+    use crate::test_support::{canned_gateway, live_file, spawn_tcp_fixture};
 
     #[test]
     fn an_accepted_shutdown_posts_the_route_with_the_files_key() {
-        let (port, received) =
-            fixture_gateway(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
-        request_shutdown_file(&file(port)).expect("the gateway accepted");
+        let (addr, received) =
+            canned_gateway(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+        let port = addr.port();
+        request_shutdown_file(&live_file(port, "key")).expect("the gateway accepted");
         let request = received
             .recv_timeout(Duration::from_secs(5))
             .expect("the request arrived");
@@ -165,36 +133,50 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_shutdown_is_rejected() {
-        let (port, _received) =
-            fixture_gateway(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
-        let error = request_shutdown_file(&file(port)).expect_err("a 401 is a refusal");
-        assert!(
-            matches!(error, ShutdownError::Rejected { .. }),
-            "a non-2xx answer is a rejection: {error}"
-        );
-    }
+    fn rejected_and_malformed_shutdown_answers_redact_the_bearer() {
+        const SECRET: &str = "capability-secret";
+        const CASES: &[(&str, &[u8], &str)] = &[
+            (
+                "401 unauthorized",
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                "401",
+            ),
+            (
+                "500 server error",
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                "500",
+            ),
+            (
+                "401 reflecting bearer",
+                b"HTTP/1.1 401 rejected-capability-secret\r\nContent-Length: 0\r\n\r\n",
+                "401",
+            ),
+            (
+                "malformed status line reflecting bearer",
+                b"HTTP/1.1 capability-secret\r\nContent-Length: 0\r\n\r\n",
+                "<malformed>",
+            ),
+        ];
 
-    #[test]
-    fn a_reflected_bearer_is_absent_from_shutdown_errors() {
-        let secret = "capability-secret";
-        let response = format!("HTTP/1.1 401 rejected-{secret}\r\nContent-Length: 0\r\n\r\n");
-        let response: &'static [u8] = Box::leak(response.into_bytes().into_boxed_slice());
-        let (port, _received) = fixture_gateway(response);
-        let mut connection = file(port);
-        connection.api_key = secret.to_owned();
-
-        let error = request_shutdown_file(&connection).expect_err("a 401 is a refusal");
-        assert!(
-            !format!("{error:?} {error}").contains(secret),
-            "bearer values never enter error diagnostics"
-        );
+        for &(label, response, expected_status) in CASES {
+            let (addr, _received) = canned_gateway(response);
+            let error = request_shutdown_file(&live_file(addr.port(), SECRET))
+                .expect_err("non-2xx or malformed response is refused");
+            let ShutdownError::Rejected { status_line } = &error else {
+                panic!("{label}: expected Rejected, got {error:?}");
+            };
+            assert_eq!(status_line, expected_status, "{label}");
+            assert!(
+                !format!("{error:?} {error}").contains(SECRET),
+                "{label}: bearer values never enter error diagnostics"
+            );
+        }
     }
 
     #[test]
     fn a_dead_gateway_is_an_io_error() {
         // Port 1 is never listening, so the connect fails fast.
-        let error = request_shutdown_file(&file(1)).expect_err("a dead port cannot answer");
+        let error = request_shutdown_file(&live_file(1, "key")).expect_err("a dead port fails");
         assert!(
             matches!(error, ShutdownError::Io { .. }),
             "an undelivered request is an I/O error: {error}"
@@ -203,18 +185,20 @@ mod tests {
 
     #[test]
     fn an_absolute_deadline_bounds_an_unresponsive_shutdown_target() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow shutdown fixture");
-        let port = listener.local_addr().expect("fixture address").port();
-        std::thread::spawn(move || {
+        let port = spawn_tcp_fixture(|listener| {
             let (mut stream, _) = listener.accept().expect("accept shutdown");
             let mut request = [0_u8; 1024];
             let _ = stream.read(&mut request);
             std::thread::sleep(Duration::from_secs(1));
-        });
-        let started = std::time::Instant::now();
+        })
+        .port();
+        let started = Instant::now();
 
-        let error = request_shutdown_file_before(&file(port), started + Duration::from_millis(100))
-            .expect_err("an unresponsive child exceeds the cleanup deadline");
+        let error = request_shutdown_file_before(
+            &live_file(port, "key"),
+            started + Duration::from_millis(100),
+        )
+        .expect_err("an unresponsive child exceeds the cleanup deadline");
 
         assert!(matches!(error, ShutdownError::Io { .. }));
         assert!(

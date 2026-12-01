@@ -11,8 +11,8 @@ use std::fmt;
 use std::pin::Pin;
 
 use axum::Router;
+use serde_json::Value;
 use tokio::sync::broadcast;
-
 use workshop_protocol::StatusBarUpdate;
 
 /// The sealing boundary: a private empty supertrait no downstream crate
@@ -84,7 +84,7 @@ impl fmt::Debug for ShutdownHandle {
 
 /// The status-bar push channel: the retained snapshot plus live
 /// subscription every `/ws` session forwards. Registered by
-/// `workshop-status`'s `handles.rs`.
+/// `workshop-status`'s `status.rs`.
 pub trait StatusChannel: Sealed + Send + Sync {
     /// Subscribes to every update sent from this call onward.
     fn subscribe(&self) -> broadcast::Receiver<StatusBarUpdate>;
@@ -97,7 +97,7 @@ pub trait StatusChannel: Sealed + Send + Sync {
 /// [`StatusBarUpdate`]s emitted by subsystems in other crates. The
 /// [`Push`](crate::Push) facade builds the frames; the sink only
 /// accepts them, so a producer in a same-tier crate never names the
-/// status bus's type. Registered by `workshop-status`'s `handles.rs`.
+/// status bus's type. Registered by `workshop-status`'s `status.rs`.
 pub trait StatusSink: Sealed + Send + Sync {
     /// Emits one update onto the status bus.
     fn emit(&self, update: StatusBarUpdate);
@@ -108,7 +108,7 @@ pub trait StatusSink: Sealed + Send + Sync {
 /// Registered by `workshop-menu`'s `handles.rs`.
 pub trait CatalogSink: Sealed + Send + Sync {
     /// Publishes one complete model catalog snapshot.
-    fn publish(&self, models: Vec<serde_json::Value>);
+    fn publish(&self, models: Vec<Value>);
 }
 
 /// The menu producer sink: the menu subsystem's receiving end for the
@@ -218,7 +218,7 @@ pub struct CatalogSinkAdapter<P> {
 
 impl<P> CatalogSinkAdapter<P>
 where
-    P: Fn(Vec<serde_json::Value>) + Send + Sync,
+    P: Fn(Vec<Value>) + Send + Sync,
 {
     /// Builds the adapter from the bus's publish closure.
     #[must_use]
@@ -227,13 +227,13 @@ where
     }
 }
 
-impl<P> Sealed for CatalogSinkAdapter<P> where P: Fn(Vec<serde_json::Value>) + Send + Sync {}
+impl<P> Sealed for CatalogSinkAdapter<P> where P: Fn(Vec<Value>) + Send + Sync {}
 
 impl<P> CatalogSink for CatalogSinkAdapter<P>
 where
-    P: Fn(Vec<serde_json::Value>) + Send + Sync,
+    P: Fn(Vec<Value>) + Send + Sync,
 {
-    fn publish(&self, models: Vec<serde_json::Value>) {
+    fn publish(&self, models: Vec<Value>) {
         (self.publish)(models);
     }
 }

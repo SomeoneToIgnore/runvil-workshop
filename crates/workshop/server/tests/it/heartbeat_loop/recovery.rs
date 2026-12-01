@@ -16,7 +16,7 @@ async fn replacement_models(headers: axum::http::HeaderMap) -> Response {
 
 #[tokio::test]
 async fn a_replaced_endpoint_wakes_the_heartbeat_and_refreshes_with_its_new_key() {
-    let replacement = serve(
+    let replacement = serve_gateway(
         Router::new()
             .route("/health", get(|| async { StatusCode::OK }))
             .route("/v1/models", get(replacement_models))
@@ -24,40 +24,26 @@ async fn a_replaced_endpoint_wakes_the_heartbeat_and_refreshes_with_its_new_key(
             .route("/admin/status", get(mock_profile_status)),
     )
     .await;
-    let gateway = GatewayBinding::new_with_identity("http://127.0.0.1:1", "old-key", None)
-        .expect("binding builds");
-    let status = StatusBus::new();
-    let catalog = CatalogBus::new();
-    let menu = MenuBus::new(catalog.clone(), None);
-    let health = GatewayHealth::new();
-    let mut status_rx = status.subscribe();
-    let mut catalog_rx = catalog.subscribe();
-    let (push, _guards) = wired_push(&status, &catalog, &menu);
-    let heartbeat = workshop_gateway::spawn_heartbeat(
-        gateway.clone(),
-        push,
-        health.clone(),
+    let mut harness = HeartbeatHarness::start_with(
+        "http://127.0.0.1:1",
+        "old-key",
+        CatalogBus::new(),
         Duration::from_secs(60),
         test_backoff(),
     );
 
-    assert_eq!(
-        next_update(&mut status_rx).await.label,
-        "Gateway unreachable"
-    );
-    gateway
+    assert_eq!(harness.next_status().await.label, "Gateway unreachable");
+    harness
+        .gateway
         .replace(&replacement, "replacement-key")
         .expect("the replacement publishes");
     assert_eq!(
-        next_update(&mut status_rx).await.label,
+        harness.next_status().await.label,
         "Connected to gateway",
         "publication wakes the heartbeat without waiting out its backoff"
     );
-    let models = tokio::time::timeout(Duration::from_secs(5), catalog_rx.recv())
-        .await
-        .expect("the replacement catalog arrives")
-        .expect("the catalog channel stays open");
+    let models = harness.next_catalog().await;
     assert_eq!(models.models[0]["id"], "test-model");
-    assert!(health.is_reachable());
-    heartbeat.shutdown().await;
+    assert!(harness.health.is_reachable());
+    harness.shutdown().await;
 }

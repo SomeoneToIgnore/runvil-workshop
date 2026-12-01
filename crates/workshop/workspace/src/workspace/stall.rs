@@ -7,8 +7,7 @@
 //! [`Workspace`]: super::Workspace
 
 use std::fmt;
-use std::sync::mpsc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, mpsc};
 
 use super::Workspace;
 
@@ -27,7 +26,7 @@ impl WriteStall {
 }
 
 impl fmt::Debug for WriteStall {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("WriteStall").finish_non_exhaustive()
     }
 }
@@ -61,7 +60,7 @@ pub struct WriteStallHandle {
 }
 
 impl fmt::Debug for WriteStallHandle {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WriteStallHandle")
             .finish_non_exhaustive()

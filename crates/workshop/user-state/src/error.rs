@@ -13,7 +13,6 @@ use std::io;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-
 use workshop_protocol::ErrorEnvelope;
 use workshop_support::{LEAK_DETAIL, StateBucketError, envelope_response, render_message};
 
@@ -57,31 +56,16 @@ pub enum UserStateError {
     Io(#[source] io::Error),
 }
 
-impl UserStateError {
-    /// The one HTTP status this failure answers with.
-    fn status(&self) -> StatusCode {
-        match self {
-            Self::Key(_) | Self::NotJson { .. } => StatusCode::BAD_REQUEST,
-            Self::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-
-    /// The machine-readable code of the JSON error envelope.
-    fn code(&self) -> &'static str {
-        match self {
-            Self::Key(_) => "user_state_key",
-            Self::TooLarge { .. } => "user_state_too_large",
-            Self::NotJson { .. } => "user_state_not_json",
-            Self::Io(_) => "user_state_io",
-        }
-    }
-}
-
 impl IntoResponse for UserStateError {
     fn into_response(self) -> Response {
-        let envelope = ErrorEnvelope::new(render_message(&self, LEAK_DETAIL), self.code());
-        envelope_response(self.status(), &envelope)
+        let (status, code) = match &self {
+            Self::Key(_) => (StatusCode::BAD_REQUEST, "user_state_key"),
+            Self::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "user_state_too_large"),
+            Self::NotJson { .. } => (StatusCode::BAD_REQUEST, "user_state_not_json"),
+            Self::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "user_state_io"),
+        };
+        let envelope = ErrorEnvelope::new(render_message(&self, LEAK_DETAIL), code);
+        envelope_response(status, &envelope)
     }
 }
 

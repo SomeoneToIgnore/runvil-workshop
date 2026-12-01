@@ -27,20 +27,27 @@ impl Transcript {
         }
     }
 
-    /// Stamps `event` with the next index and its round, appends it, and
-    /// returns the stamped entry for the live broadcast.
-    pub(crate) fn push(&self, event: &Event) -> SessionEvent {
-        let mut events = self.lock();
+    /// Stamps `event` with the next index and its round, runs `on_push`
+    /// with the stamped entry under the lock, and appends it.
+    pub(crate) fn push<R>(&self, event: &Event, on_push: impl FnOnce(&SessionEvent) -> R) -> R {
         // The run serialized this same event for its recorder a moment
         // ago, so this cannot fail; `Null` keeps the index sequence whole
         // if it ever did.
+        let payload = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
+        let mut events = self.lock();
         let stamped = SessionEvent {
             index: events.len() as u64,
-            reply: reply_of(event),
-            event: serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+            reply: match event {
+                Event::Thinking { round, .. }
+                | Event::AssistantReply { round, .. }
+                | Event::AssistantToolCalls { round, .. } => Some(round.get()),
+                _ => None,
+            },
+            event: payload,
         };
-        events.push(stamped.clone());
-        stamped
+        let result = on_push(&stamped);
+        events.push(stamped);
+        result
     }
 
     /// The entries with an index of at least `from`, in order.
@@ -56,17 +63,6 @@ impl Transcript {
         // `push` leaves the vector whole between its pushes, so a poisoned
         // lock still holds a usable value.
         self.events.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// The reply id of a model round's content event: the round that
-/// produced it. Every other event settles no deltas.
-fn reply_of(event: &Event) -> Option<u64> {
-    match event {
-        Event::Thinking { round, .. }
-        | Event::AssistantReply { round, .. }
-        | Event::AssistantToolCalls { round, .. } => Some(round.get()),
-        _ => None,
     }
 }
 

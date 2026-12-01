@@ -9,20 +9,18 @@
 //! frame holding its log index, replayed from the top on attach - and
 //! [`AgentDeltaFrame`]s, the ephemeral live chunks, each stamped with the
 //! `reply` id of its round. The event log says when the agent waits on
-//! its empty inbox for the operator
-//! (`awaiting_input`), holds each message the operator sent
-//! (`user_message`), and closes with `run_ended` once the run ends, after
-//! which the run takes no more messages. `{"type":"cancel"}` fires the
-//! session's turn-cancel: cancellation is a stop reason, never an error -
-//! no error frame follows, and the agent's chat loop returns to its
-//! inbox, where it goes on with a message already queued and otherwise
-//! waits.
-//! Frames already in flight from the canceled round may still arrive
-//! after the cancel: a defined grace window, never a protocol violation.
-//! The canceled round never settles, so the SPA drops its pending chunks
-//! once a later round settles. The three client requests parse as
-//! [`SessionRequest`]; the operator's message, `input_response`, stays in
-//! `workshop-protocol`.
+//! its empty inbox for the operator (`awaiting_input`), holds each
+//! message the operator sent (`user_message`), and closes with
+//! `run_ended` once the run ends, after which the run takes no more
+//! messages. `{"type":"cancel"}` fires the session's turn-cancel:
+//! cancellation is a stop reason, never an error - no error frame
+//! follows, and the agent's chat loop returns to its inbox, where it goes
+//! on with a message already queued and otherwise waits. Frames already
+//! in flight from the canceled round may still arrive after the cancel: a
+//! defined grace window, never a protocol violation. The canceled round
+//! never settles, so the SPA drops its pending chunks once a later round
+//! settles. The three client requests parse as [`SessionRequest`]; the
+//! operator's message, `input_response`, stays in `workshop-protocol`.
 //!
 //! A session-level failure is pushed as an id-less
 //! [`ErrorFrame`](workshop_protocol::ErrorFrame): a model round that
@@ -41,10 +39,13 @@
 //! SPA suite's `crates/workshop/ui/test/agent-wire-fixtures.mjs`, so drift
 //! on either side fails that side's tests.
 
+use std::borrow::Cow;
+
 use runvil::event::Event;
 use runvil::ids::{ChainId, TaskId};
 use runvil::metrics::{CallMetrics, ToolCallEvent};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// A session request the client sends: `launch`, `attach`, or `cancel`.
 /// Fields beyond the ones a variant names are ignored.
@@ -92,8 +93,8 @@ impl SessionRequest {
     ///
     /// # Errors
     /// Returns the [`RequestRefusal`] naming what the frame lacks.
-    pub(super) fn parse(frame: &serde_json::Value) -> Result<Self, RequestRefusal> {
-        let refusal = match frame.get("type").and_then(serde_json::Value::as_str) {
+    pub(super) fn parse(frame: &Value) -> Result<Self, RequestRefusal> {
+        let refusal = match frame.get("type").and_then(Value::as_str) {
             Some("launch") => RequestRefusal::LaunchWithoutAgent,
             Some("attach") => RequestRefusal::AttachWithoutSession,
             Some("cancel") => RequestRefusal::UnknownType,
@@ -135,19 +136,19 @@ impl AgentsFrame {
 /// Delivery: durable - a direct per-request reply sent by the loop that
 /// owns the socket, the contract's no-cursor case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(super) struct AgentSessionFrame {
+pub(super) struct AgentSessionFrame<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     /// The session's unguessable id.
-    session: String,
+    session: &'a str,
     /// The launched agent's name.
-    agent: String,
+    agent: &'a str,
 }
 
-impl AgentSessionFrame {
+impl<'a> AgentSessionFrame<'a> {
     /// Builds the acknowledgment for `session` running `agent`.
     #[must_use]
-    pub(super) fn new(session: String, agent: String) -> Self {
+    pub(super) fn new(session: &'a str, agent: &'a str) -> Self {
         Self {
             kind: "agent_session",
             session,
@@ -209,28 +210,28 @@ enum AgentEventKind {
 /// free-text field is untrusted model-, tool-, or user-authored data.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
-struct AgentEvent {
+struct AgentEvent<'a> {
     /// What kind of thing happened.
     kind: AgentEventKind,
     /// The reporting scope: the agent's name.
-    section: String,
+    section: &'a str,
     /// The model-turn counter the event was reported under.
     turn: u32,
     /// The kind-specific untrusted payload.
-    content: String,
+    content: Cow<'a, str>,
     /// The model that produced the event, for model-attributed kinds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
+    model: Option<&'a str>,
     /// The provider-issued tool-call id the event answers to, for tool
     /// results.
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
+    tool_call_id: Option<&'a str>,
     /// The provider's finish reason, when it sent one.
     #[serde(skip_serializing_if = "Option::is_none")]
-    finish_reason: Option<String>,
+    finish_reason: Option<&'a str>,
     /// Everything measured about the model call that produced the event.
     #[serde(skip_serializing_if = "Option::is_none")]
-    metrics: Option<CallMetrics>,
+    metrics: Option<&'a CallMetrics>,
 }
 
 /// Whether `event` was reported under the main chain, task `0`, whose
@@ -239,7 +240,7 @@ fn on_main_chain(event: &Event) -> bool {
     event.provenance().task == TaskId::from(ChainId::root())
 }
 
-impl AgentEvent {
+impl<'a> AgentEvent<'a> {
     /// Projects one Engine event onto the wire shape, or `None` for a
     /// variant the transcript does not render (every lifecycle event but
     /// the run's end, task and debug events, and a task's inbox events). A
@@ -249,10 +250,10 @@ impl AgentEvent {
     /// `awaiting_input`, and the run's end under the main chain frames as
     /// `run_ended` with empty content.
     #[must_use]
-    fn from_event(event: &Event) -> Option<Self> {
-        let base = |kind: AgentEventKind, turn: u32, content: String| AgentEvent {
+    fn from_event(event: &'a Event) -> Option<Self> {
+        let base = |kind: AgentEventKind, turn: u32, content: Cow<'a, str>| AgentEvent {
             kind,
-            section: event.section().to_owned(),
+            section: event.section(),
             turn,
             content,
             model: None,
@@ -264,8 +265,12 @@ impl AgentEvent {
             Event::Thinking {
                 turn, model, text, ..
             } => AgentEvent {
-                model: Some(model.clone()),
-                ..base(AgentEventKind::Thinking, *turn, text.clone())
+                model: Some(model.as_str()),
+                ..base(
+                    AgentEventKind::Thinking,
+                    *turn,
+                    Cow::Borrowed(text.as_str()),
+                )
             },
             Event::AssistantReply {
                 turn,
@@ -275,29 +280,33 @@ impl AgentEvent {
                 metrics,
                 ..
             } => AgentEvent {
-                model: Some(model.clone()),
-                finish_reason: finish_reason.clone(),
-                metrics: metrics.clone(),
-                ..base(AgentEventKind::AssistantReply, *turn, text.clone())
+                model: Some(model.as_str()),
+                finish_reason: finish_reason.as_deref(),
+                metrics: metrics.as_ref(),
+                ..base(
+                    AgentEventKind::AssistantReply,
+                    *turn,
+                    Cow::Borrowed(text.as_str()),
+                )
             },
             Event::AssistantToolCalls {
                 turn, model, calls, ..
             } => AgentEvent {
-                model: Some(model.clone()),
+                model: Some(model.as_str()),
                 ..base(
                     AgentEventKind::AssistantToolCalls,
                     *turn,
-                    render_tool_calls(calls),
+                    Cow::Owned(render_tool_calls(calls)),
                 )
             },
             Event::InboxMessage { text, .. } if on_main_chain(event) => {
-                base(AgentEventKind::UserInput, 0, text.clone())
+                base(AgentEventKind::UserInput, 0, Cow::Borrowed(text.as_str()))
             }
             Event::InboxWaiting { .. } if on_main_chain(event) => {
-                base(AgentEventKind::AwaitingInput, 0, String::new())
+                base(AgentEventKind::AwaitingInput, 0, Cow::Borrowed(""))
             }
             Event::RunSucceeded { .. } | Event::RunFailed { .. } if on_main_chain(event) => {
-                base(AgentEventKind::RunEnded, 0, String::new())
+                base(AgentEventKind::RunEnded, 0, Cow::Borrowed(""))
             }
             Event::ToolResult {
                 turn,
@@ -305,8 +314,12 @@ impl AgentEvent {
                 content,
                 ..
             } => AgentEvent {
-                tool_call_id: Some(tool_call_id.clone()),
-                ..base(AgentEventKind::ToolResult, *turn, content.clone())
+                tool_call_id: Some(tool_call_id.as_str()),
+                ..base(
+                    AgentEventKind::ToolResult,
+                    *turn,
+                    Cow::Borrowed(content.as_str()),
+                )
             },
             _ => return None,
         })
@@ -331,7 +344,7 @@ fn render_tool_calls(calls: &[ToolCallEvent]) -> String {
 /// event log, and the per-client cursor recovers everything past it on
 /// reconnect.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(super) struct AgentEventFrame {
+pub(super) struct AgentEventFrame<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     /// The entry's log index.
@@ -341,14 +354,14 @@ pub(super) struct AgentEventFrame {
     #[serde(skip_serializing_if = "Option::is_none")]
     reply: Option<u64>,
     /// The logged entry, in its wire shape.
-    event: AgentEvent,
+    event: AgentEvent<'a>,
 }
 
-impl AgentEventFrame {
+impl<'a> AgentEventFrame<'a> {
     /// Builds the frame for the entry at `index`, or `None` when `event`
     /// is a variant the transcript does not render.
     #[must_use]
-    pub(super) fn new(index: u64, reply: Option<u64>, event: &Event) -> Option<Self> {
+    pub(super) fn new(index: u64, reply: Option<u64>, event: &'a Event) -> Option<Self> {
         Some(Self {
             kind: "agent_event",
             index,

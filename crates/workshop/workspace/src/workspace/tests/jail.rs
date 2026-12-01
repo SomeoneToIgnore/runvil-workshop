@@ -2,15 +2,13 @@
 //! grants, how linked folders and files list and open, and the CI-aware
 //! helper that turns a silent symlink skip into a CI failure.
 //!
-//! The confinement pipeline in `workspace/confine.rs` rejects `..` and
-//! Windows alternate-data-stream colons lexically, canonicalizes the rest
-//! (resolving symlinks, junctions, case, and verbatim `\\?\` prefixes), and
-//! prefix-matches the canonical path against the canonical grants. These
-//! tests pin that behavior for the spellings a request can arrive in.
+//! The confinement pipeline rejects `..` and Windows alternate-data-stream
+//! colons lexically, canonicalizes the rest (resolving symlinks, junctions,
+//! case, and verbatim `\\?\` prefixes), and prefix-matches the canonical
+//! path against the canonical grants. These tests pin that behavior for
+//! the spellings a request can arrive in.
 
 use super::*;
-
-use crate::workspace::confine::modified_ms;
 
 /// Turns a silent skip into a failure under CI, and prints the reason
 /// otherwise so the caller can `return`. The `ci` flag is read by the
@@ -19,6 +17,15 @@ use crate::workspace::confine::modified_ms;
 pub(super) fn symlink_unavailable(ci: bool, reason: &str) {
     assert!(!ci, "{reason}");
     eprintln!("skipping: {reason}");
+}
+
+/// Requires a link creation attempt to succeed; under `CI` it panics,
+/// otherwise it prints the reason and returns `false` so the test returns.
+pub(super) fn require_link(created: bool, reason: &str) -> bool {
+    if !created {
+        symlink_unavailable(std::env::var_os("CI").is_some(), reason);
+    }
+    created
 }
 
 #[test]
@@ -48,6 +55,31 @@ pub(super) fn link_dir(target: &Path, link: &Path) -> bool {
             .arg(target)
             .output();
         matches!(&outcome, Ok(output) if output.status.success())
+    }
+}
+
+/// Creates a directory symlink from `link` to `target`.
+pub(super) fn link_dir_symlink(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+}
+
+/// Links `link` to the file `target`. A Windows file symlink needs the
+/// symlink privilege or Developer Mode. Returns whether the link was made.
+pub(super) fn link_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
     }
 }
 
@@ -87,11 +119,7 @@ fn a_linked_folder_inside_a_grant_lists_as_a_directory_and_opens() {
     fs::create_dir(&target).expect("create the link target");
     fs::write(target.join("inside.txt"), "inside").expect("seed the link target");
     let link = dir.path().join("linked");
-    if !link_dir(&target, &link) {
-        symlink_unavailable(
-            std::env::var_os("CI").is_some(),
-            "directory link creation failed",
-        );
+    if !require_link(link_dir(&target, &link), "directory link creation failed") {
         return;
     }
     let listing = workspace.tree(Some(dir.path())).expect("list the grant");
@@ -119,11 +147,10 @@ fn a_linked_folder_pointing_outside_the_grant_lists_as_a_directory_but_never_ope
     )
     .expect("age the link target");
     let link = dir.path().join("escape");
-    if !link_dir(outside.path(), &link) {
-        symlink_unavailable(
-            std::env::var_os("CI").is_some(),
-            "directory link creation failed",
-        );
+    if !require_link(
+        link_dir(outside.path(), &link),
+        "directory link creation failed",
+    ) {
         return;
     }
     let listing = workspace.tree(Some(dir.path())).expect("list the grant");
@@ -133,13 +160,9 @@ fn a_linked_folder_pointing_outside_the_grant_lists_as_a_directory_but_never_ope
     let own = fs::symlink_metadata(&link).expect("inspect the link itself");
     assert_eq!(entry.modified_ms, modified_ms(&own));
     assert_ne!(entry.modified_ms, 86_400_000, "the target's mtime leaked");
-    let error = workspace
-        .tree(Some(&link))
-        .expect_err("opening a link out of the grant must be rejected");
-    assert!(
-        matches!(error, WorkspaceError::OutsideGrants),
-        "expected OutsideGrants, got {error:?}"
-    );
+    assert_rejected("escape_link_tree", workspace.tree(Some(&link)), |e| {
+        matches!(e, WorkspaceError::OutsideGrants)
+    });
 }
 
 #[test]
@@ -148,11 +171,7 @@ fn a_dangling_link_lists_as_its_own_entry() {
     let target = dir.path().join("gone");
     fs::create_dir(&target).expect("create the link target");
     let link = dir.path().join("dangling");
-    if !link_dir(&target, &link) {
-        symlink_unavailable(
-            std::env::var_os("CI").is_some(),
-            "directory link creation failed",
-        );
+    if !require_link(link_dir(&target, &link), "directory link creation failed") {
         return;
     }
     fs::remove_dir(&target).expect("remove the link target");
@@ -172,19 +191,6 @@ fn a_dangling_link_lists_as_its_own_entry() {
     );
 }
 
-/// Links `link` to the file `target`. A Windows file symlink needs the
-/// symlink privilege or Developer Mode. Returns whether the link was made.
-fn link_file(target: &Path, link: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).is_ok()
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_file(target, link).is_ok()
-    }
-}
-
 #[test]
 fn a_linked_file_pointing_outside_the_grant_lists_by_its_own_metadata() {
     let (workspace, dir) = granted_dir();
@@ -199,11 +205,7 @@ fn a_linked_file_pointing_outside_the_grant_lists_by_its_own_metadata() {
         })
         .expect("age the link target");
     let link = dir.path().join("linked.txt");
-    if !link_file(&target, &link) {
-        symlink_unavailable(
-            std::env::var_os("CI").is_some(),
-            "file link creation failed",
-        );
+    if !require_link(link_file(&target, &link), "file link creation failed") {
         return;
     }
     let listing = workspace.tree(Some(dir.path())).expect("list the grant");
@@ -221,11 +223,6 @@ fn verbatim(path: &Path) -> PathBuf {
     // spelled a different way. Build it from the simplified DOS form so the
     // test always exercises the prefix; `canonicalize_simplified` strips it.
     PathBuf::from(format!("\\\\?\\{}", simplified(path).display()))
-}
-
-#[cfg(windows)]
-fn unc(path: &Path) -> PathBuf {
-    admin_share(&simplified(path))
 }
 
 #[cfg(windows)]
@@ -272,91 +269,73 @@ fn the_unc_respelling_refuses_a_path_without_a_local_drive() {
 }
 
 #[cfg(windows)]
-#[test]
-fn a_verbatim_spelling_of_a_granted_path_is_admitted() {
-    let (workspace, dir) = granted_dir();
-    let file = dir.path().join("notes.txt");
-    fs::write(&file, "hello").expect("seed the granted file");
-    let read = workspace
-        .read_file(&verbatim(&file))
-        .expect("a verbatim spelling of a granted path reads");
-    assert_eq!(read.text, "hello");
+fn upper(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_ascii_uppercase())
 }
 
 #[cfg(windows)]
-#[test]
-fn a_verbatim_spelling_of_an_ungranted_path_is_rejected() {
-    let workspace = Workspace::new();
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    fs::write(dir.path().join("a.txt"), "a").expect("seed the ungranted file");
-    let error = workspace
-        .read_file(&verbatim(&dir.path().join("a.txt")))
-        .expect_err("a verbatim spelling of an ungranted path is rejected");
-    assert!(
-        matches!(error, WorkspaceError::OutsideGrants),
-        "expected OutsideGrants, got {error:?}"
-    );
+fn verbatim_upper(path: &Path) -> PathBuf {
+    upper(&verbatim(path))
 }
 
 #[cfg(windows)]
-#[test]
-fn a_unc_spelling_never_escapes_the_grants() {
-    let workspace = Workspace::new();
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    fs::write(dir.path().join("a.txt"), "a").expect("seed the local file");
-    // The UNC spelling either canonicalizes to a form that no local grant
-    // prefix-matches (OutsideGrants) or fails to resolve on a machine without
-    // the administrative share (NotFound or ResolvePath). It must never
-    // admit the path.
-    let error = workspace
-        .read_file(&unc(&dir.path().join("a.txt")))
-        .expect_err("a UNC spelling must never be admitted");
-    assert!(
-        matches!(
-            error,
-            WorkspaceError::OutsideGrants
-                | WorkspaceError::NotFound
-                | WorkspaceError::ResolvePath { .. }
-        ),
-        "expected a rejection, got {error:?}"
-    );
+fn unc(path: &Path) -> PathBuf {
+    admin_share(&simplified(path))
 }
 
 #[cfg(windows)]
-#[test]
-fn a_unc_spelling_of_a_granted_path_is_rejected() {
-    let (workspace, dir) = granted_dir();
-    let file = dir.path().join("notes.txt");
-    fs::write(&file, "hello").expect("seed the granted file");
-    // A UNC spelling canonicalizes to a UNC form that never prefix-matches a
-    // local grant, so even a granted path is refused (OutsideGrants); on a
-    // machine without the administrative share the resolution fails instead
-    // (NotFound or ResolvePath). It is never admitted.
-    let error = workspace
-        .read_file(&unc(&file))
-        .expect_err("a UNC spelling of a granted path is never admitted");
-    assert!(
-        matches!(
-            error,
-            WorkspaceError::OutsideGrants
-                | WorkspaceError::NotFound
-                | WorkspaceError::ResolvePath { .. }
-        ),
-        "expected a rejection, got {error:?}"
-    );
-}
+struct SpellingCase(&'static str, bool, fn(&Path) -> PathBuf, Option<bool>);
+
+#[cfg(windows)]
+const WINDOWS_SPELLINGS: &[SpellingCase] = &[
+    SpellingCase("verbatim_granted", true, verbatim, None),
+    SpellingCase("case_only_granted", true, upper, None),
+    SpellingCase("verbatim_upper_granted", true, verbatim_upper, None),
+    SpellingCase("verbatim_ungranted", false, verbatim, Some(false)),
+    SpellingCase("case_only_ungranted", false, upper, Some(false)),
+    SpellingCase("unc_ungranted", false, unc, Some(true)),
+    SpellingCase("unc_granted", true, unc, Some(true)),
+];
 
 #[cfg(windows)]
 #[test]
-fn a_case_only_respelling_of_a_granted_root_is_admitted() {
-    let (workspace, dir) = granted_dir();
-    let file = dir.path().join("notes.txt");
-    fs::write(&file, "hello").expect("seed the granted file");
-    let respelled = PathBuf::from(file.to_string_lossy().to_ascii_uppercase());
-    let read = workspace
-        .read_file(&respelled)
-        .expect("a case-only respelling of a granted path reads");
-    assert_eq!(read.text, "hello");
+fn windows_path_spellings_obey_grants() {
+    let (workspace, granted) = granted_dir();
+    let granted_file = granted.path().join("notes.txt");
+    fs::write(&granted_file, "hello").expect("seed the granted file");
+    let ungranted = tempfile::TempDir::new().expect("ungranted tempdir");
+    let ungranted_file = ungranted.path().join("a.txt");
+    fs::write(&ungranted_file, "a").expect("seed the ungranted file");
+
+    for &SpellingCase(label, is_granted, respell, rejected_as_unc) in WINDOWS_SPELLINGS {
+        let path = respell(if is_granted {
+            &granted_file
+        } else {
+            &ungranted_file
+        });
+        match rejected_as_unc {
+            None => {
+                let read = workspace
+                    .read_file(&path)
+                    .unwrap_or_else(|err| panic!("{label}: expected read to succeed: {err:?}"));
+                assert_eq!(read.text, "hello", "{label}");
+            }
+            Some(false) => assert_rejected(label, workspace.read_file(&path), |e| {
+                matches!(e, WorkspaceError::OutsideGrants)
+            }),
+            // A UNC spelling either canonicalizes to a UNC form that never
+            // prefix-matches a local grant (OutsideGrants) or fails to resolve
+            // without the administrative share (NotFound or ResolvePath).
+            Some(true) => assert_rejected(label, workspace.read_file(&path), |e| {
+                matches!(
+                    e,
+                    WorkspaceError::OutsideGrants
+                        | WorkspaceError::NotFound
+                        | WorkspaceError::ResolvePath { .. }
+                )
+            }),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -366,15 +345,15 @@ fn a_junction_inside_a_grant_pointing_outside_is_rejected() {
     let outside = tempfile::TempDir::new().expect("outside tempdir");
     fs::write(outside.path().join("secret.txt"), "secret").expect("seed the secret");
     let junction = dir.path().join("junction");
-    if !link_dir(outside.path(), &junction) {
-        symlink_unavailable(std::env::var_os("CI").is_some(), "junction creation failed");
+    if !require_link(
+        link_dir(outside.path(), &junction),
+        "junction creation failed",
+    ) {
         return;
     }
-    let error = workspace
-        .read_file(&junction.join("secret.txt"))
-        .expect_err("a junction escape must be rejected");
-    assert!(
-        matches!(error, WorkspaceError::OutsideGrants),
-        "expected OutsideGrants, got {error:?}"
+    assert_rejected(
+        "junction_escape",
+        workspace.read_file(&junction.join("secret.txt")),
+        |e| matches!(e, WorkspaceError::OutsideGrants),
     );
 }

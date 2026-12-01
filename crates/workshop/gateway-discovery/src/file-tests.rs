@@ -119,22 +119,55 @@ fn the_field_names_and_types_are_the_contract() {
 
 #[test]
 fn validation_rejects_the_three_attach_fields() {
-    let mut file = valid_file();
-    assert_eq!(file.validation_error(), None);
-    file.port = 0;
-    assert_eq!(file.validation_error(), Some("port must not be 0"));
-    file = valid_file();
-    file.api_key.clear();
-    assert_eq!(file.validation_error(), Some("api_key must not be empty"));
-    file = valid_file();
-    file.api_key = "key\r\ninjected: value".to_owned();
-    assert_eq!(
-        file.validation_error(),
-        Some("api_key must not contain line breaks")
-    );
-    file = valid_file();
-    file.pid = 0;
-    assert_eq!(file.validation_error(), Some("pid must not be 0"));
+    const CASES: &[(&str, u16, &str, u32, Option<&str>)] = &[
+        (
+            "valid",
+            8081,
+            "0e1f8f0d8f8c4e0f9a1c2b3d4e5f6a7b",
+            4242,
+            None,
+        ),
+        ("zero port", 0, "key", 4242, Some("port must not be 0")),
+        (
+            "empty api_key",
+            8081,
+            "",
+            4242,
+            Some("api_key must not be empty"),
+        ),
+        (
+            "crlf in api_key",
+            8081,
+            "key\r\ninjected: value",
+            4242,
+            Some("api_key must not contain line breaks"),
+        ),
+        (
+            "lf in api_key",
+            8081,
+            "key\ninjected",
+            4242,
+            Some("api_key must not contain line breaks"),
+        ),
+        (
+            "cr in api_key",
+            8081,
+            "key\rinjected",
+            4242,
+            Some("api_key must not contain line breaks"),
+        ),
+        ("zero pid", 8081, "key", 0, Some("pid must not be 0")),
+    ];
+
+    for &(label, port, api_key, pid, expected) in CASES {
+        let file = GatewayDiscoveryFile {
+            port,
+            api_key: api_key.to_owned(),
+            pid,
+            ..valid_file()
+        };
+        assert_eq!(file.validation_error(), expected, "{label}");
+    }
 }
 
 #[test]

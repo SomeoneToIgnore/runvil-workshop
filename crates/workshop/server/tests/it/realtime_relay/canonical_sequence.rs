@@ -55,16 +55,8 @@ async fn hour_upstream(State(probe): State<HourRelayProbe>, ws: WebSocketUpgrade
 
 #[tokio::test]
 async fn canonical_sequences_cross_the_fake_upstream_unchanged_without_browser_bearer() {
-    let fixture = FixtureUpstream {
-        frames: Arc::new(canonical_server_frames()),
-        ..FixtureUpstream::default()
-    };
-    let gateway = spawn_gateway(
-        Router::new()
-            .route("/v1/realtime", get(fixture_upstream))
-            .with_state(fixture.clone()),
-    )
-    .await;
+    let frames = canonical_server_frames();
+    let (gateway, probe) = spawn_upstream("Bearer test-key", frames.clone(), true, false).await;
     let server = TestServer::spawn(&gateway);
     let url = server.ws_url("/v1/realtime?browser=query");
     let mut request = request_with(&url, None, None);
@@ -79,7 +71,7 @@ async fn canonical_sequences_cross_the_fake_upstream_unchanged_without_browser_b
         .expect("Workshop fixture relay upgrades");
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
 
-    for expected in fixture.frames.iter() {
+    for expected in &frames {
         let ClientMessage::Text(actual) = recv(&mut socket).await else {
             panic!("canonical fixture remains a text payload");
         };
@@ -95,9 +87,10 @@ async fn canonical_sequences_cross_the_fake_upstream_unchanged_without_browser_b
         .expect("opaque browser text sends");
     assert_eq!(recv(&mut socket).await, ClientMessage::Text(opaque.into()));
 
-    assert!(fixture.gateway_bearer_seen.load(Ordering::Acquire));
+    let authorization = probe.authorization();
+    assert_eq!(authorization, "Bearer test-key");
     assert!(
-        !fixture.browser_bearer_seen.load(Ordering::Acquire),
+        !authorization.contains("browser-secret"),
         "the browser bearer never reaches the fake Gateway"
     );
     socket.close(None).await.expect("fixture socket closes");

@@ -3,22 +3,11 @@
 //! was file-backed or ephemeral, and positions loaded from a file
 //! survive a save-as unchanged.
 
-use super::*;
-
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::*;
+use crate::test_support::reopen_contents;
 use crate::workspace_file::{GrantRow, WorkspaceContents, WorkspaceFile, empty_ui_state};
-
-/// Opens the file at `path` directly, bypassing any `Workspace`, and
-/// returns the grant rows it holds in file order.
-async fn file_rows(path: &Path) -> Vec<GrantRow> {
-    let file = WorkspaceFile::open(path)
-        .await
-        .expect("the workspace file reopens on its own");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
-    contents.grants
-}
 
 /// The ticks handed out by [`ticking_clock`] so far, shared by every
 /// test in the process: each grant reads the next one, so two grants in
@@ -34,7 +23,9 @@ fn ticking_clock() -> String {
 
 /// An ephemeral workspace whose grant times come from [`ticking_clock`].
 fn ticking_workspace() -> Workspace {
-    Workspace::new().with_clock_for_test(ticking_clock)
+    let mut workspace = Workspace::new();
+    workspace.now = ticking_clock;
+    workspace
 }
 
 /// Grants `z` then `a` (reverse canonical order, so order-by-path and
@@ -114,7 +105,11 @@ async fn save_as_from_a_file_backed_workspace_keeps_grant_order_and_times() {
         .expect("the second save as creates");
     workspace.close_backing_for_test().await;
 
-    assert_z_then_a(&file_rows(&second_path).await, &z_root, &a_root);
+    assert_z_then_a(
+        &reopen_contents(&second_path).await.grants,
+        &z_root,
+        &a_root,
+    );
 }
 
 #[tokio::test]
@@ -132,7 +127,7 @@ async fn save_as_from_an_ephemeral_workspace_keeps_grant_order_and_times() {
     workspace.save_as(&path).await.expect("save as creates");
     workspace.close_backing_for_test().await;
 
-    assert_z_then_a(&file_rows(&path).await, &z_root, &a_root);
+    assert_z_then_a(&reopen_contents(&path).await.grants, &z_root, &a_root);
 }
 
 #[tokio::test]
@@ -180,7 +175,7 @@ async fn replace_all_preserves_stored_positions_through_save_as() {
     workspace.close_backing_for_test().await;
 
     assert_eq!(
-        file_rows(&copy_path).await,
+        reopen_contents(&copy_path).await.grants,
         authored,
         "b before a with the stored positions and times intact"
     );

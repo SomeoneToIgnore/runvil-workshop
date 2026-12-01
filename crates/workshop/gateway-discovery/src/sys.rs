@@ -19,12 +19,6 @@ impl ProcessIdentity {
     pub(crate) const fn new(image: PathBuf, started: u128) -> Self {
         Self { image, started }
     }
-
-    /// Assembles a deterministic identity for validation regressions.
-    #[cfg(test)]
-    pub(crate) const fn for_test(image: PathBuf, started: u128) -> Self {
-        Self::new(image, started)
-    }
 }
 
 #[cfg(target_os = "linux")]

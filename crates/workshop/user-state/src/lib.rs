@@ -21,11 +21,9 @@
 //!   its route boundary; no server error type appears here.
 
 mod error;
-mod handlers;
 mod handles;
 mod store;
 
 pub use error::UserStateError;
-pub use handlers::routes;
-pub use handles::{UserStateRegistrations, register};
+pub use handles::{UserStateRegistrations, register, routes};
 pub use store::{USER_STATE_KEYS, UserStateStore};

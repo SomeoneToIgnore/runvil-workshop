@@ -14,8 +14,12 @@ use workshop_gateway::ResolvedGateway;
 use workshop_support::{AgentsConfig, Config};
 
 use super::*;
+use crate::agents::LaunchRefusal;
 use crate::app::state_with_gateway;
 use crate::app::test_helpers::config_for;
+
+#[path = "socket_frames-tests.rs"]
+mod frames;
 
 #[test]
 fn a_refused_launch_frame_includes_the_cause_text() {
@@ -24,7 +28,7 @@ fn a_refused_launch_frame_includes_the_cause_text() {
         source: io::Error::new(io::ErrorKind::PermissionDenied, cause),
     });
 
-    let rendered = refusal_text(&refusal);
+    let rendered = render_message(&refusal, true);
 
     assert!(
         rendered.contains("agent session state unavailable"),
@@ -39,7 +43,7 @@ fn a_refused_launch_frame_includes_the_cause_text() {
 #[test]
 fn an_unusable_gateway_renders_its_own_message_alone() {
     assert_eq!(
-        refusal_text(&LaunchRefusal::GatewayUnusable),
+        render_message(&LaunchRefusal::GatewayUnusable, true),
         "agent sessions need a usable gateway binding; check the gateway base URL and key"
     );
 }

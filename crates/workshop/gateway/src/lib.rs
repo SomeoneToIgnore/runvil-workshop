@@ -24,7 +24,7 @@
 //!   [`MenuPush`](workshop_registry::MenuPush) face, so this crate never
 //!   names another subsystem's bus.
 //! - The gateway's progress reaches this crate as one wire type defined in
-//!   `progress-wire.rs`: no progress machinery is shared with the gateway
+//!   `progress.rs`: no progress machinery is shared with the gateway
 //!   family, and its field names are pinned by a golden JSON test so drift
 //!   is caught.
 
@@ -37,6 +37,8 @@ mod refresh;
 mod resolve;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_gateway;
+#[cfg(test)]
+mod test_support;
 mod version;
 
 pub use binding::{GatewayBinding, GatewayPublicationError, GatewaySnapshot, GatewayUpdater};

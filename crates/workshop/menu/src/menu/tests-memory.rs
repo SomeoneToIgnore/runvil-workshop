@@ -4,8 +4,6 @@
 
 use super::*;
 
-use super::super::memory::store_memory;
-
 #[test]
 fn a_selection_is_remembered_per_profile_across_switches() {
     let menu = menu_of(&["model-a", "model-b", "model-c"]);
@@ -51,45 +49,73 @@ fn model_memory_round_trips_through_the_state_file() {
     );
 }
 
-#[test]
-fn a_missing_state_file_means_no_memory_yet() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let menu = MenuBus::new(catalog_of(&["model-a"]), Some(dir.path()));
-    onto_profile(&menu, "main");
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-a"),
-        "no memory yet: the first catalog model is selected"
-    );
+const AB: &[&str] = &["model-a", "model-b"];
+const MEM_B: &str = r#"{"last_selected":{"main":"model-b"}}"#;
+const MEM_STALE: &str = r#"{"last_selected":{"main":"retired"}}"#;
+const MEM_OTHER: &str = r#"{"last_selected":{"coding":"model-b"}}"#;
+
+#[derive(Clone, Copy)]
+enum StateFixture {
+    Missing,
+    File(&'static str),
+    Directory,
 }
 
-#[test]
-fn a_corrupt_state_file_means_no_memory_yet() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    std::fs::write(dir.path().join(WORKSHOP_STATE_FILE), "not json {").expect("write fixture");
-    let menu = MenuBus::new(catalog_of(&["model-a"]), Some(dir.path()));
-    onto_profile(&menu, "main");
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-a"),
-        "corrupt memory degrades to no memory, never to a failure"
-    );
-}
+const DEGRADED_MEMORY_CASES: &[(&str, StateFixture)] = {
+    use StateFixture as F;
+    &[
+        ("missing", F::Missing),
+        ("empty", F::File("")),
+        ("corrupt_json", F::File("not json {")),
+        ("wrong_shape", F::File(r#"{"last_selected":"bad"}"#)),
+        ("unreadable_dir", F::Directory),
+        ("retired_model", F::File(MEM_STALE)),
+    ]
+};
+
+/// Boot-time restore row: `(label, catalog, stored, active, preselected, publishes, expected)`.
+type RestoreRow = (
+    &'static str,
+    &'static [&'static str],
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+    bool,
+    Option<&'static str>,
+);
+
+const RESTORE_CASES: &[RestoreRow] = {
+    const A: Option<&str> = Some("model-a");
+    const B: Option<&str> = Some("model-b");
+    const M: Option<&str> = Some("main");
+    &[
+        ("remembered", AB, Some(MEM_B), M, None, true, B),
+        ("stale", AB, Some(MEM_STALE), M, None, true, A),
+        ("other_prof", AB, Some(MEM_OTHER), M, None, true, A),
+        ("no_active", AB, Some(MEM_B), None, None, true, A),
+        ("preselected", AB, None, None, B, false, B),
+        ("empty_cat", &[], Some(MEM_B), M, None, false, None),
+    ]
+};
 
 #[test]
-fn an_unreadable_state_file_means_no_memory_yet() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    // A directory in the file's place: reads and writes both fail for
-    // a reason other than NotFound, and both must degrade.
-    std::fs::create_dir(dir.path().join(WORKSHOP_STATE_FILE))
-        .expect("directory in the file's place");
-    let menu = MenuBus::new(catalog_of(&["model-a"]), Some(dir.path()));
-    onto_profile(&menu, "main");
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-a"),
-        "unreadable memory degrades to no memory, never to a failure"
-    );
+fn degraded_or_stale_state_files_fall_back_to_the_first_model() {
+    for &(label, fixture) in DEGRADED_MEMORY_CASES {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join(WORKSHOP_STATE_FILE);
+        match fixture {
+            StateFixture::Missing => {}
+            StateFixture::File(body) => std::fs::write(&path, body).expect("write fixture"),
+            StateFixture::Directory => std::fs::create_dir(&path).expect("create dir"),
+        }
+        let menu = MenuBus::new(catalog_of(&["model-a"]), Some(dir.path()));
+        onto_profile(&menu, "main");
+        assert_eq!(
+            snapshot(&menu).selected_model.as_deref(),
+            Some("model-a"),
+            "{label}"
+        );
+    }
 }
 
 #[test]
@@ -102,105 +128,35 @@ fn writes_landing_newest_first_leave_the_newest_snapshot_on_disk() {
     store_memory(&newer);
     store_memory(&older);
     assert_eq!(
-        std::fs::read_to_string(&path).expect("the newer snapshot was written"),
-        r#"{"last_selected":{"main":"model-b"}}"#,
-        "an older snapshot landing last never overwrites the newest"
+        std::fs::read_to_string(&path).expect("newer snapshot written"),
+        r#"{"last_selected":{"main":"model-b"}}"#
     );
 }
 
 #[test]
-fn a_remembered_model_gone_from_the_catalog_falls_back_to_the_first() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    std::fs::write(
-        dir.path().join(WORKSHOP_STATE_FILE),
-        r#"{"last_selected":{"main":"retired-model"}}"#,
-    )
-    .expect("write fixture");
-    let menu = MenuBus::new(catalog_of(&["model-a"]), Some(dir.path()));
-    onto_profile(&menu, "main");
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-a"),
-        "a remembered model the catalog no longer holds falls back to the first"
-    );
-}
+fn restore_selection_applies_memory_fallback_and_noop_rules() {
+    for &(label, catalog, stored, active, preselected, publishes, expected) in RESTORE_CASES {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        if let Some(body) = stored {
+            std::fs::write(dir.path().join(WORKSHOP_STATE_FILE), body).expect("write fixture");
+        }
+        let menu = MenuBus::new(catalog_of(catalog), Some(dir.path()));
+        if let Some(profile) = active {
+            menu.set_profiles(vec![profile.to_string()], Some(profile.to_string()));
+        }
+        if let Some(model) = preselected {
+            menu.set_selected(model).expect("in catalog");
+        }
+        let mut receiver = menu.subscribe();
+        menu.restore_selection();
 
-#[test]
-fn restore_selection_picks_the_remembered_model_for_the_active_profile() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    std::fs::write(
-        dir.path().join(WORKSHOP_STATE_FILE),
-        r#"{"last_selected":{"main":"model-b"}}"#,
-    )
-    .expect("write fixture");
-    let menu = MenuBus::new(catalog_of(&["model-a", "model-b"]), Some(dir.path()));
-    menu.set_profiles(vec!["main".to_string()], Some("main".to_string()));
-    menu.restore_selection();
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-b"),
-        "boot restores the remembered model for the active profile"
-    );
-}
-
-#[test]
-fn restore_selection_falls_back_to_the_first_model_when_memory_is_stale() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    std::fs::write(
-        dir.path().join(WORKSHOP_STATE_FILE),
-        r#"{"last_selected":{"main":"retired-model"}}"#,
-    )
-    .expect("write fixture");
-    let menu = MenuBus::new(catalog_of(&["model-a", "model-b"]), Some(dir.path()));
-    menu.set_profiles(vec!["main".to_string()], Some("main".to_string()));
-    menu.restore_selection();
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-a"),
-        "a remembered model the catalog lacks falls back to the first"
-    );
-}
-
-#[test]
-fn restore_selection_without_an_active_profile_picks_the_first_model() {
-    let menu = menu_of(&["model-a", "model-b"]);
-    menu.restore_selection();
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-a"),
-        "with no active profile there is no memory; the first model serves"
-    );
-}
-
-#[test]
-fn restore_selection_with_a_selection_applied_publishes_nothing() {
-    let menu = menu_of(&["model-a", "model-b"]);
-    menu.set_selected("model-b")
-        .expect("the id is in the catalog");
-    let mut receiver = menu.subscribe();
-    menu.restore_selection();
-    assert!(
-        matches!(receiver.try_recv(), Err(TryRecvError::Empty)),
-        "an existing selection makes the restore a no-op"
-    );
-    assert_eq!(
-        snapshot(&menu).selected_model.as_deref(),
-        Some("model-b"),
-        "the surviving selection is untouched"
-    );
-}
-
-#[test]
-fn restore_selection_with_an_empty_catalog_publishes_nothing() {
-    let menu = menu_of(&[]);
-    let mut receiver = menu.subscribe();
-    menu.restore_selection();
-    assert!(
-        matches!(receiver.try_recv(), Err(TryRecvError::Empty)),
-        "an empty catalog leaves nothing to restore"
-    );
-    assert!(
-        menu.latest().is_none(),
-        "a no-op restore retains no snapshot"
-    );
+        assert_eq!(receiver.try_recv().is_ok(), publishes, "{label}: publish");
+        assert_eq!(
+            menu.latest()
+                .and_then(|snap| snap.selected_model)
+                .as_deref(),
+            expected,
+            "{label}: selected"
+        );
+    }
 }

@@ -7,7 +7,7 @@ use runvil::event::Event;
 use runvil::ids::{ChainId, Provenance, TaskId};
 use workshop_agents::{Delta, SessionEvent};
 
-use super::{advance, delta_frame};
+use super::super::{advance, delta_frame};
 use crate::agents::wire::{AgentDeltaFrame, AgentDeltaKind, AgentEventFrame};
 
 #[test]
@@ -63,9 +63,10 @@ fn entry(index: u64, reply: Option<u64>, event: &Event) -> SessionEvent {
     }
 }
 
-/// The frame `event` renders at wire index `index`.
-fn frame(index: u64, reply: Option<u64>, event: &Event) -> AgentEventFrame {
-    AgentEventFrame::new(index, reply, event).expect("an operator message frames")
+/// The serialized frame `event` renders at wire index `index`.
+fn frame(index: u64, reply: Option<u64>, event: &Event) -> String {
+    let rendered = AgentEventFrame::new(index, reply, event).expect("an operator message frames");
+    serde_json::to_string(&rendered).expect("an agent event frame serializes")
 }
 
 #[test]

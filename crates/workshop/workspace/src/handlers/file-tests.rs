@@ -1,29 +1,17 @@
 //! The `/workspace/file/*` routes over HTTP: the happy path of every
 //! endpoint against tempdir files, the refusals the client can act on
-//! (alien file, missing path, taken path), and the ephemeral no-op of
-//! the window-state write.
+//! (alien file, missing path, taken path, malformed bodies), and the
+//! ephemeral no-op of the window-state write.
 
-use super::*;
-
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use tower::ServiceExt as _;
 
-use crate::handlers::routes;
-use crate::test_support::{json_body, simplified};
-use crate::workspace_file::open_database;
-
-/// Builds a request with a raw JSON body.
-fn json_request(method: &str, uri: &str, body: String) -> Request<Body> {
-    Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .expect("static request parts are valid")
-}
+use crate::test_support::{
+    json_body, json_request, names_in, seed_alien_database, send, simplified,
+};
+use crate::workspace::{Workspace, WorkspaceSummary};
 
 /// Builds a `GET /workspace/file/current` request.
 fn current_request() -> Request<Body> {
@@ -38,14 +26,6 @@ fn path_body(path: &Path) -> String {
     serde_json::json!({ "path": path }).to_string()
 }
 
-/// Sends `request` through a fresh clone of the workspace's router.
-async fn send(workspace: &Workspace, request: Request<Body>) -> Response {
-    routes(workspace.clone())
-        .oneshot(request)
-        .await
-        .expect("the router is infallible")
-}
-
 /// A window geometry distinguished by `width`, as the desktop app would send it.
 fn window_body(width: u32) -> String {
     serde_json::json!({
@@ -58,21 +38,61 @@ fn window_body(width: u32) -> String {
     .to_string()
 }
 
-/// The sorted names of every entry directly inside `dir`.
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .expect("the directory lists")
-        .map(|entry| {
-            entry
-                .expect("entry reads")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
+#[derive(Clone, Copy)]
+enum ReqBody {
+    Alien,
+    Missing,
+    Taken,
+    Bad,
 }
+
+struct Case(&'static str, &'static str, &'static str, ReqBody);
+
+const FILE_REFUSALS: &[Case] = &[
+    Case("open_alien", "POST", "/workspace/file/open", ReqBody::Alien),
+    Case(
+        "open_missing",
+        "POST",
+        "/workspace/file/open",
+        ReqBody::Missing,
+    ),
+    Case(
+        "save_as_taken",
+        "POST",
+        "/workspace/file/save-as",
+        ReqBody::Taken,
+    ),
+    Case(
+        "duplicate_taken",
+        "POST",
+        "/workspace/file/duplicate",
+        ReqBody::Taken,
+    ),
+    Case(
+        "malformed_open",
+        "POST",
+        "/workspace/file/open",
+        ReqBody::Bad,
+    ),
+    Case(
+        "malformed_save_as",
+        "POST",
+        "/workspace/file/save-as",
+        ReqBody::Bad,
+    ),
+    Case(
+        "malformed_duplicate",
+        "POST",
+        "/workspace/file/duplicate",
+        ReqBody::Bad,
+    ),
+    Case(
+        "malformed_window_state",
+        "PUT",
+        "/workspace/file/window-state",
+        ReqBody::Bad,
+    ),
+];
 
 #[tokio::test]
 async fn current_on_an_ephemeral_workspace_reports_no_file_and_its_grants() {
@@ -251,19 +271,16 @@ async fn open_replaces_the_grants_with_the_files() {
 }
 
 #[tokio::test]
-async fn an_alien_database_is_refused_and_current_still_shows_the_prior_grants() {
+async fn file_route_refusals_keep_backing_grants_and_disk_intact() {
     let home = tempfile::TempDir::new().expect("tempdir");
     let file_path = home.path().join("mine.rvwork");
-    let alien_path = home.path().join("alien.rvwork");
+    let alien = home.path().join("alien.rvwork");
+    let missing = home.path().join("nowhere.rvwork");
+    let taken = home.path().join("taken.rvwork");
+    seed_alien_database(&alien).await;
+    std::fs::write(&taken, b"already here").expect("placeholder writes");
+
     let mine = tempfile::TempDir::new().expect("tempdir");
-    {
-        let conn = open_database(&alien_path)
-            .await
-            .expect("the alien database opens");
-        conn.execute_batch("CREATE TABLE notes (body TEXT NOT NULL);")
-            .await
-            .expect("a foreign table creates");
-    }
     let workspace = Workspace::new();
     let root = workspace.grant(mine.path()).expect("grant mine");
     workspace
@@ -271,79 +288,59 @@ async fn an_alien_database_is_refused_and_current_still_shows_the_prior_grants()
         .await
         .expect("save as creates");
 
-    let response = send(
-        &workspace,
-        json_request("POST", "/workspace/file/open", path_body(&alien_path)),
-    )
-    .await;
+    for &Case(label, method, uri, kind) in FILE_REFUSALS {
+        let (body, status, code) = match kind {
+            ReqBody::Alien => (
+                path_body(&alien),
+                StatusCode::BAD_REQUEST,
+                Some("workspace_file_refused"),
+            ),
+            ReqBody::Missing => (
+                path_body(&missing),
+                StatusCode::NOT_FOUND,
+                Some("not_found"),
+            ),
+            ReqBody::Taken => (
+                path_body(&taken),
+                StatusCode::CONFLICT,
+                Some("workspace_file_taken"),
+            ),
+            ReqBody::Bad => ("{".to_owned(), StatusCode::BAD_REQUEST, None),
+        };
+        let response = send(&workspace, json_request(method, uri, body)).await;
+        assert_eq!(response.status(), status, "{label}");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let json = json_body(response).await;
-    assert_eq!(json["error"]["code"], "workspace_file_refused");
-    let message = json["error"]["message"]
-        .as_str()
-        .expect("the envelope includes a message");
-    assert!(
-        message.contains("is not a runvil workspace file"),
-        "the refusal names what was required: {message}"
-    );
-
-    let current = json_body(send(&workspace, current_request()).await).await;
-    assert_eq!(
-        current["path"],
-        file_path.to_string_lossy().as_ref(),
-        "the backing stands"
-    );
-    assert_eq!(
-        current["grants"],
-        serde_json::json!([{ "path": root, "exists": true }]),
-        "the grants stand"
-    );
-}
-
-#[tokio::test]
-async fn opening_a_missing_path_answers_not_found() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let workspace = Workspace::new();
-
-    let response = send(
-        &workspace,
-        json_request(
-            "POST",
-            "/workspace/file/open",
-            path_body(&home.path().join("nowhere.rvwork")),
-        ),
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let json = json_body(response).await;
-    assert_eq!(json["error"]["code"], "not_found");
-    let current = json_body(send(&workspace, current_request()).await).await;
-    assert_eq!(current["path"], serde_json::Value::Null);
-}
-
-#[tokio::test]
-async fn save_as_onto_a_taken_path_answers_conflict() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let taken = home.path().join("taken.rvwork");
-    std::fs::write(&taken, b"already here").expect("placeholder writes");
-    let workspace = Workspace::new();
-
-    let response = send(
-        &workspace,
-        json_request("POST", "/workspace/file/save-as", path_body(&taken)),
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let json = json_body(response).await;
-    assert_eq!(json["error"]["code"], "workspace_file_taken");
-    assert_eq!(
-        std::fs::read(&taken).expect("placeholder reads"),
-        b"already here",
-        "save as never overwrites"
-    );
+        if let Some(expected_code) = code {
+            let json = json_body(response).await;
+            assert_eq!(json["error"]["code"], expected_code, "{label}");
+            if expected_code == "workspace_file_refused" {
+                let message = json["error"]["message"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{label}: envelope missing message"));
+                assert!(
+                    message.contains("is not a runvil workspace file"),
+                    "{label}: {message}"
+                );
+            }
+        }
+        let current = json_body(send(&workspace, current_request()).await).await;
+        assert_eq!(
+            current["path"],
+            file_path.to_string_lossy().as_ref(),
+            "{label}: backing stands"
+        );
+        assert_eq!(
+            current["grants"],
+            serde_json::json!([{ "path": root, "exists": true }]),
+            "{label}: grants stand"
+        );
+        assert_eq!(
+            std::fs::read(&taken).expect("placeholder reads"),
+            b"already here",
+            "{label}: taken placeholder untouched"
+        );
+        assert!(!missing.exists(), "{label}: missing path stays absent");
+    }
 }
 
 #[tokio::test]
@@ -444,23 +441,4 @@ async fn duplicate_switches_current_to_the_copy() {
         ["copy.rvwork", "original.rvwork"],
         "both files exist and neither left a sidecar once closed"
     );
-}
-
-#[tokio::test]
-async fn a_malformed_file_body_answers_bad_request() {
-    let workspace = Workspace::new();
-    for uri in [
-        "/workspace/file/open",
-        "/workspace/file/save-as",
-        "/workspace/file/duplicate",
-    ] {
-        let response = send(&workspace, json_request("POST", uri, "{".to_owned())).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "for {uri}");
-    }
-    let response = send(
-        &workspace,
-        json_request("PUT", "/workspace/file/window-state", "{".to_owned()),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

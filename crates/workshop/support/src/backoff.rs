@@ -14,8 +14,8 @@
 //! [`ReconnectBackoff::next_delay`] answers `None` and the caller
 //! stops reconnecting.
 
-use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// First retry delay while the gateway is unreachable, matching the
@@ -79,7 +79,7 @@ impl ReconnectBackoff {
         // std's RandomState is randomly seeded per process, which is all
         // the entropy jitter needs; `| 1` dodges xorshift's zero fixed
         // point.
-        let seed = std::hash::RandomState::new().build_hasher().finish() | 1;
+        let seed = RandomState::new().build_hasher().finish() | 1;
         Self {
             base,
             max,
@@ -112,7 +112,12 @@ impl ReconnectBackoff {
         let jitter = if span == 0 {
             0
         } else {
-            xorshift(&mut state.rng) % span.saturating_add(1)
+            // xorshift64: a tiny deterministic generator; jitter needs spread,
+            // not cryptography, and this keeps the dependency tree unchanged.
+            state.rng ^= state.rng << 13;
+            state.rng ^= state.rng >> 7;
+            state.rng ^= state.rng << 17;
+            state.rng % span.saturating_add(1)
         };
         let delay = floor + Duration::from_nanos(jitter);
         state.spent = state.spent.saturating_add(delay);
@@ -141,7 +146,7 @@ impl ReconnectBackoff {
     /// A peer that panicked while holding the lock cannot corrupt two
     /// plain `Duration`s, so the value is recovered rather than wedging
     /// every reconnect.
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -150,15 +155,6 @@ impl Default for ReconnectBackoff {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// xorshift64: a tiny deterministic generator; jitter needs spread, not
-/// cryptography, and this keeps the dependency tree unchanged.
-fn xorshift(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
 }
 
 #[cfg(test)]

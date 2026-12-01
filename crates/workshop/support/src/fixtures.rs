@@ -9,6 +9,7 @@
 use std::net::SocketAddr;
 
 use axum::Router;
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 /// Binds `router` on a free loopback port and serves it in a task,
@@ -20,7 +21,7 @@ use tokio::task::JoinHandle;
 /// Panics when the loopback bind fails or the bound address cannot be
 /// read.
 pub async fn serve(router: Router) -> (SocketAddr, JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock server");
     let addr = listener.local_addr().expect("mock server address");
@@ -34,9 +35,9 @@ pub async fn serve(router: Router) -> (SocketAddr, JoinHandle<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use axum::routing::get;
+
+    use super::*;
 
     /// Fetches the body of a GET to `url`, panicking on transport or
     /// status errors.

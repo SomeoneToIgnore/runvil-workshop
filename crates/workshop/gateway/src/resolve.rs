@@ -12,11 +12,11 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::discovery::{Resolution, SidecarError, StaleReason, ValidatedConnection};
-
 use workshop_protocol::Activity;
 use workshop_registry::Push;
 use workshop_support::GatewayConfig;
+
+use crate::discovery::{self, Resolution, SidecarError, StaleReason, ValidatedConnection};
 
 /// The gateway endpoint state construction connects to, and how it was
 /// found.
@@ -31,7 +31,7 @@ pub struct ResolvedGateway {
 
 // Manual so the bearer key is never written to logs.
 impl fmt::Debug for ResolvedGateway {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedGateway")
             .field("base_url", &self.base_url)
             .field("api_key", &"<redacted>")
@@ -112,13 +112,6 @@ impl ResolvedGateway {
         self.identity.as_ref()
     }
 
-    /// Which source won the resolution.
-    #[cfg(test)]
-    #[must_use]
-    fn source(&self) -> GatewaySource {
-        self.source
-    }
-
     /// Why a gateway discovery file was removed on the way to the config
     /// fallback, when one was.
     #[must_use]
@@ -151,20 +144,15 @@ impl ResolveError {
     /// The failure with the stale-file note rendered in, when a file was
     /// removed on the way.
     fn new(stale: Option<StaleReason>) -> Self {
-        let note = stale
-            .map(|reason| {
-                format!(
-                    " (removed a stale gateway discovery file: {})",
-                    stale_clause(reason)
-                )
-            })
-            .unwrap_or_default();
-        Self {
-            detail: format!(
-                "{note}; start runvil-gateway or set [gateway] base_url and api_key in workshop.toml"
+        let detail = match stale {
+            Some(reason) => format!(
+                " (removed a stale gateway discovery file: {}); start runvil-gateway or set [gateway] base_url and api_key in workshop.toml",
+                stale_clause(reason)
             ),
-            stale,
-        }
+            None => "; start runvil-gateway or set [gateway] base_url and api_key in workshop.toml"
+                .to_owned(),
+        };
+        Self { detail, stale }
     }
 
     /// Why the gateway discovery file was removed, when one was: a wrong key,
@@ -185,15 +173,10 @@ impl ResolveError {
 /// config names no explicit gateway.
 pub fn resolve(config: &GatewayConfig) -> Result<ResolvedGateway, ResolveError> {
     resolve_with(
-        crate::discovery::default_run_dir().as_deref(),
+        discovery::default_run_dir().as_deref(),
         config,
-        probe,
+        discovery::resolve,
     )
-}
-
-/// The production probe: the fork's stale-detecting resolve.
-fn probe(run_dir: &Path) -> Result<Resolution, SidecarError> {
-    crate::discovery::resolve(run_dir)
 }
 
 /// `resolve` against an explicit run directory and probe, so tests point
@@ -206,7 +189,7 @@ fn resolve_with(
     let mut stale = None;
     if let Some(run_dir) = run_dir {
         match probe(run_dir) {
-            Ok(Resolution::Attach(file)) => match validate_resolved(file) {
+            Ok(Resolution::Attach(file)) => match ValidatedConnection::validate(file) {
                 Ok(identity) => {
                     return Ok(ResolvedGateway {
                         base_url: format!("http://127.0.0.1:{}", identity.port()),
@@ -234,7 +217,7 @@ fn resolve_with(
             _ => {}
         }
     }
-    if is_explicit(config) {
+    if !config.base_url.is_empty() {
         return Ok(ResolvedGateway {
             base_url: config.base_url.clone(),
             api_key: config.api_key.clone(),
@@ -244,14 +227,6 @@ fn resolve_with(
         });
     }
     Err(ResolveError::new(stale))
-}
-
-/// Reifies the shared resolver's live result as the capability stored in
-/// the workshop's immutable gateway snapshot.
-fn validate_resolved(
-    file: crate::discovery::GatewayDiscoveryFile,
-) -> Result<ValidatedConnection, StaleReason> {
-    ValidatedConnection::validate(file)
 }
 
 /// Reports the resolution outcome where the server surfaces startup state:
@@ -279,15 +254,6 @@ pub fn report(gateway: &ResolvedGateway, push: &Push) {
         source = gateway.source_label(),
         "gateway endpoint resolved"
     );
-}
-
-/// Whether the config names a gateway itself: a non-empty `base_url` is
-/// explicit, an empty one (unset, or an unset `${RUNVIL_GATEWAY_URL}`
-/// interpolation) is not. The explicit fallback exists for the gateways
-/// discovery cannot see - a LAN gateway; a local gateway writes a
-/// gateway discovery file, which discovery finds first.
-fn is_explicit(config: &GatewayConfig) -> bool {
-    !config.base_url.is_empty()
 }
 
 /// Renders a stale reason as a user-facing clause: a wrong key, a dead

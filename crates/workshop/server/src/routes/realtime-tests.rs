@@ -8,6 +8,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 use crate::app::test_helpers::config_for;
 
+#[path = "realtime-origin-tests.rs"]
+mod origin;
+
 /// Builds a `/v1/realtime` upgrade request with an optional `Origin` and an
 /// optional requested subprotocol.
 fn request_with(

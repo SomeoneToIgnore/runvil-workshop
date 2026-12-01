@@ -41,7 +41,6 @@ mod discovery;
 mod protocol;
 mod state;
 mod table;
-mod tee;
 mod transcript;
 
 pub use conversation::Conversation;

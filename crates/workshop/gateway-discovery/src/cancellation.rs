@@ -107,11 +107,11 @@ impl CancellationToken {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Instant;
+
+    use super::*;
 
     #[test]
     fn cancellation_wakes_an_operation_inside_the_effect_gate() {

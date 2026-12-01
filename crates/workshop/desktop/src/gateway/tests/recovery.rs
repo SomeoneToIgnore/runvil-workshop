@@ -1,11 +1,11 @@
-//! Continuous supervision, recovery, and joined-shutdown coverage.
+//! Continuous supervision, recovery, and candidate-ownership coverage.
 
 use std::cell::{Cell, RefCell};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -13,15 +13,12 @@ use workshop_server_api::discovery::{
     CancellationToken, GatewayDiscoveryFile, ValidatedConnection,
 };
 
-use super::{
-    TestIdentity, assert_bounded_supervisor_shutdown, get, live_file, test_identity,
-    validated_gateway,
+use super::{TestIdentity, dead_pid, get, live_file, owned_candidate, test_identity};
+use crate::gateway::{
+    RecoveryCandidate, RecoveryLaunch, SUPERVISION_MAX_DELAY, SidecarIdentity, SupervisionProbe,
+    launch_and_attach_cancellable_with, run_supervision, validate_recovery,
 };
-use crate::gateway::boot::RecoveryLaunch;
-use crate::gateway::supervisor::{
-    GatewaySupervisor, RecoveryCandidate, RecoveryOwnership, SUPERVISION_MAX_DELAY,
-    SupervisionProbe, launch_and_attach_cancellable_with, run_supervision, validate_recovery,
-};
+use crate::test_support::{validated_gateway, workshop_server};
 
 /// How long a test listens to prove the named fixture received no shutdown.
 /// The fixture reports only accepted shutdowns over its control socket, and
@@ -35,19 +32,7 @@ fn supervision_lives_past_sixty_seconds_then_propagates_a_configured_key_edit_at
     let original = gateway.gateway_discovery_file("old-key", 1_757_000_000, "2026-09-03T12:00:00Z");
     let replacement =
         gateway.gateway_discovery_file("new-key", 1_757_000_001, "2026-09-03T12:00:01Z");
-    let state_dir = tempfile::TempDir::new().expect("create Workshop state directory");
-    let server = workshop_server_api::fixtures::spawn(workshop_server_api::Config {
-        gateway: workshop_server_api::GatewayConfig {
-            base_url: format!("http://127.0.0.1:{}", original.port),
-            api_key: original.api_key.clone(),
-        },
-        server: workshop_server_api::ServerConfig {
-            bind: "127.0.0.1:0".to_owned(),
-            state_dir: state_dir.path().to_owned(),
-        },
-        agents: workshop_server_api::AgentsConfig::default(),
-    })
-    .expect("spawn Workshop against the original same-port key");
+    let (_state_dir, server) = workshop_server(original.port, &original.api_key);
     let updater = server.gateway_updater();
     let publish_replacement = |file: &GatewayDiscoveryFile| -> anyhow::Result<()> {
         let validated = ValidatedConnection::validate(file.clone())
@@ -167,11 +152,7 @@ fn reused_pid_and_file_metadata_still_publish_a_new_validated_process_boot() {
 fn an_exact_spawned_pid_authenticates_late_child_cleanup() {
     let mut gateway = validated_gateway("owned-key");
     let validated = gateway.validate("owned-key", 1_778_000_001, "2026-09-08T18:00:01Z");
-    let RecoveryOwnership::Owned(candidate) =
-        RecoveryCandidate::authenticate(validated.pid(), validated)
-    else {
-        panic!("the validated file names the spawned child");
-    };
+    let candidate = owned_candidate(validated);
 
     drop(candidate);
 
@@ -185,11 +166,7 @@ fn an_exact_spawned_pid_authenticates_late_child_cleanup() {
 fn explicit_candidate_shutdown_delivers_and_disarms_the_drop_signal() {
     let mut gateway = validated_gateway("owned-key");
     let validated = gateway.validate("owned-key", 1_778_000_001, "2026-09-08T18:00:01Z");
-    let RecoveryOwnership::Owned(candidate) =
-        RecoveryCandidate::authenticate(validated.pid(), validated)
-    else {
-        panic!("the validated file names the spawned child");
-    };
+    let candidate = owned_candidate(validated);
 
     candidate
         .shutdown()
@@ -211,11 +188,7 @@ fn explicit_candidate_shutdown_reports_a_delivery_failure() {
         let gateway = validated_gateway("owned-key");
         gateway.validate("owned-key", 1_778_000_001, "2026-09-08T18:00:01Z")
     };
-    let RecoveryOwnership::Owned(candidate) =
-        RecoveryCandidate::authenticate(validated.pid(), validated)
-    else {
-        panic!("the validated file names the spawned child");
-    };
+    let candidate = owned_candidate(validated);
 
     let error = candidate
         .shutdown()
@@ -276,11 +249,7 @@ fn dropping_a_candidate_signals_without_waiting_for_an_unresponsive_child() {
     };
     let validated = ValidatedConnection::validate(file).expect("the hanging endpoint validates");
     hang.store(true, Ordering::SeqCst);
-    let RecoveryOwnership::Owned(candidate) =
-        RecoveryCandidate::authenticate(validated.pid(), validated)
-    else {
-        panic!("the validated file names the spawned child");
-    };
+    let candidate = owned_candidate(validated);
 
     let started = Instant::now();
     drop(candidate);
@@ -303,7 +272,7 @@ fn a_mismatched_spawned_pid_never_claims_or_cleans_the_validated_process() {
         .write_to(run.path())
         .expect("retain the uncertain connection record");
 
-    let RecoveryOwnership::Unowned(unowned) =
+    let SidecarIdentity::Stable(unowned) =
         RecoveryCandidate::authenticate(validated.pid() + 1, validated)
     else {
         panic!("a different validated pid cannot prove ownership");
@@ -324,11 +293,7 @@ fn a_mismatched_spawned_pid_never_claims_or_cleans_the_validated_process() {
 fn successful_publication_disarms_late_child_cleanup() {
     let mut gateway = validated_gateway("published-key");
     let validated = gateway.validate("published-key", 1_778_000_001, "2026-09-08T18:00:01Z");
-    let RecoveryOwnership::Owned(mut candidate) =
-        RecoveryCandidate::authenticate(validated.pid(), validated)
-    else {
-        panic!("the validated file names the spawned child");
-    };
+    let mut candidate = owned_candidate(validated);
 
     candidate.mark_published();
     drop(candidate);
@@ -382,7 +347,7 @@ fn launched_recovery_retains_the_spawned_pid_and_releases_launch_lock() {
 fn failed_validation_never_claims_or_removes_a_spawned_process_record() {
     let run = tempfile::TempDir::new().expect("create run directory");
     let file = GatewayDiscoveryFile {
-        pid: super::dead_pid(),
+        pid: dead_pid(),
         ..live_file(54_375, "unvalidated-key")
     };
     file.write_to(run.path()).expect("write uncertain record");
@@ -403,42 +368,5 @@ fn failed_validation_never_claims_or_removes_a_spawned_process_record() {
     assert!(
         workshop_server_api::discovery::gateway_discovery_file_path(run.path()).exists(),
         "failed validation retains an uncertain process record"
-    );
-}
-
-#[test]
-fn exit_wakes_the_supervision_wait_without_a_later_probe() {
-    let (entered, blocked) = mpsc::channel();
-    let probes = Arc::new(AtomicUsize::new(0));
-    let worker_probes = Arc::clone(&probes);
-    let finished = Arc::new(AtomicBool::new(false));
-    let worker_finished = Arc::clone(&finished);
-    let supervisor = GatewaySupervisor::spawn(move |cancellation| {
-        run_supervision(
-            test_identity(live_file(54_375, "stable-key")),
-            |current, _| {
-                worker_probes.fetch_add(1, Ordering::SeqCst);
-                SupervisionProbe::Replacement(current.clone())
-            },
-            |_| -> anyhow::Result<TestIdentity> { panic!("a healthy Gateway does not recover") },
-            |_, _| Ok::<(), anyhow::Error>(()),
-            |delay, cancellation| {
-                entered.send(()).expect("announce supervision wait");
-                cancellation.wait_timeout(delay)
-            },
-            &cancellation,
-        );
-        worker_finished.store(true, Ordering::SeqCst);
-    })
-    .expect("spawn test supervisor");
-    blocked
-        .recv_timeout(Duration::from_secs(1))
-        .expect("the supervision wait blocks deterministically");
-
-    assert_bounded_supervisor_shutdown(supervisor, &finished);
-    assert_eq!(
-        probes.load(Ordering::SeqCst),
-        1,
-        "cancellation prevents every later liveness probe"
     );
 }

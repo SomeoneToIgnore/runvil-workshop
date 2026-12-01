@@ -10,11 +10,14 @@
 //! `OpenOptions` create plus a `std::fs::File` advisory lock, released by
 //! dropping the handle.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::SidecarError;
+#[cfg(feature = "test-fixtures")]
+use crate::paths::instance_lock_file_path;
 use crate::paths::lock_file_path;
 use crate::stale::{self, GATEWAY_IMAGE_NAME, Resolution};
 use crate::{CancellationToken, GatewayDiscoveryFile};
@@ -54,21 +57,26 @@ impl GatewayInstanceLease {
     /// created, or [`SidecarError::Lock`] when the lease file cannot be opened
     /// or an unexpected operating-system lock error occurs.
     pub fn try_acquire(run_dir: &Path) -> Result<Option<Self>, SidecarError> {
-        std::fs::create_dir_all(run_dir).map_err(|source| SidecarError::CreateDir {
+        fs::create_dir_all(run_dir).map_err(|source| SidecarError::CreateDir {
             path: run_dir.to_owned(),
             source,
         })?;
-        let lock_path = crate::paths::instance_lock_file_path(run_dir);
-        let file = OpenOptions::new()
+        let lock_path = instance_lock_file_path(run_dir);
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|source| SidecarError::Lock {
-                path: lock_path.clone(),
-                source,
-            })?;
+        {
+            Ok(file) => file,
+            Err(source) => {
+                return Err(SidecarError::Lock {
+                    path: lock_path,
+                    source,
+                });
+            }
+        };
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -120,7 +128,13 @@ pub fn launch_or_attach_cancellable(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<LaunchDecision, SidecarError> {
-    launch_or_attach_named_cancellable(run_dir, GATEWAY_IMAGE_NAME, timeout, cancellation)
+    launch_or_attach_named_cancellable_with(
+        run_dir,
+        GATEWAY_IMAGE_NAME,
+        timeout,
+        cancellation,
+        |delay| cancellation.wait_timeout(delay),
+    )
 }
 
 /// [`launch_or_attach`] against a caller-named process image, so tests
@@ -131,66 +145,9 @@ fn launch_or_attach_named(
     image_name: &str,
     timeout: Duration,
 ) -> Result<LaunchDecision, SidecarError> {
-    std::fs::create_dir_all(run_dir).map_err(|source| SidecarError::CreateDir {
-        path: run_dir.to_owned(),
-        source,
-    })?;
-    let lock_path = lock_file_path(run_dir);
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|source| SidecarError::Lock {
-            path: lock_path.clone(),
-            source,
-        })?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => {
-                // The lock is held; a previous winner may have written a
-                // live file before releasing, so re-validate before
-                // launching. As the holder, cleanup is ours.
-                return Ok(match stale::resolve_named(run_dir, image_name)? {
-                    Resolution::Attach(file) => LaunchDecision::Attach(file),
-                    Resolution::Absent | Resolution::Stale(_) => {
-                        LaunchDecision::Launch(LaunchLock { _file: lock })
-                    }
-                });
-            }
-            Err(TryLockError::WouldBlock) => {
-                // Another process holds the lock and is mid-launch. Attach
-                // as soon as its file goes live; never delete here.
-                if let Ok(Some(file)) = GatewayDiscoveryFile::read(run_dir)
-                    && stale::is_live(&file, image_name)
-                {
-                    return Ok(LaunchDecision::Attach(file));
-                }
-                if Instant::now() >= deadline {
-                    return Err(SidecarError::LaunchTimeout { timeout });
-                }
-                std::thread::sleep(RETRY_INTERVAL);
-            }
-            Err(TryLockError::Error(source)) => {
-                return Err(SidecarError::Lock {
-                    path: lock_path.clone(),
-                    source,
-                });
-            }
-        }
-    }
-}
-
-fn launch_or_attach_named_cancellable(
-    run_dir: &Path,
-    image_name: &str,
-    timeout: Duration,
-    cancellation: &CancellationToken,
-) -> Result<LaunchDecision, SidecarError> {
-    launch_or_attach_named_cancellable_with(run_dir, image_name, timeout, cancellation, |delay| {
-        cancellation.wait_timeout(delay)
+    launch_or_attach_core(run_dir, image_name, timeout, None, |delay| {
+        thread::sleep(delay);
+        false
     })
 }
 
@@ -199,39 +156,59 @@ fn launch_or_attach_named_cancellable_with(
     image_name: &str,
     timeout: Duration,
     cancellation: &CancellationToken,
+    wait: impl FnMut(Duration) -> bool,
+) -> Result<LaunchDecision, SidecarError> {
+    launch_or_attach_core(run_dir, image_name, timeout, Some(cancellation), wait)
+}
+
+fn launch_or_attach_core(
+    run_dir: &Path,
+    image_name: &str,
+    timeout: Duration,
+    cancellation: Option<&CancellationToken>,
     mut wait: impl FnMut(Duration) -> bool,
 ) -> Result<LaunchDecision, SidecarError> {
-    if cancellation.is_canceled() {
+    if cancellation.is_some_and(CancellationToken::is_canceled) {
         return Err(SidecarError::Canceled);
     }
-    std::fs::create_dir_all(run_dir).map_err(|source| SidecarError::CreateDir {
+    fs::create_dir_all(run_dir).map_err(|source| SidecarError::CreateDir {
         path: run_dir.to_owned(),
         source,
     })?;
-    if cancellation.is_canceled() {
+    if cancellation.is_some_and(CancellationToken::is_canceled) {
         return Err(SidecarError::Canceled);
     }
     let lock_path = lock_file_path(run_dir);
-    let lock = OpenOptions::new()
+    let lock = match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|source| SidecarError::Lock {
-            path: lock_path.clone(),
-            source,
-        })?;
+    {
+        Ok(lock) => lock,
+        Err(source) => {
+            return Err(SidecarError::Lock {
+                path: lock_path,
+                source,
+            });
+        }
+    };
     let deadline = Instant::now() + timeout;
     loop {
-        if cancellation.is_canceled() {
+        if cancellation.is_some_and(CancellationToken::is_canceled) {
             return Err(SidecarError::Canceled);
         }
         match lock.try_lock() {
             Ok(()) => {
-                let resolution =
-                    stale::resolve_named_cancellable(run_dir, image_name, cancellation)?;
-                if cancellation.is_canceled() {
+                // The lock is held; a previous winner may have written a
+                // live file before releasing, so re-validate before
+                // launching. As the holder, cleanup is ours.
+                let resolution = match cancellation {
+                    Some(token) => stale::resolve_named_cancellable(run_dir, image_name, token)?,
+                    None => stale::resolve_named(run_dir, image_name)?,
+                };
+                if cancellation.is_some_and(CancellationToken::is_canceled) {
                     return Err(SidecarError::Canceled);
                 }
                 return Ok(match resolution {
@@ -242,16 +219,22 @@ fn launch_or_attach_named_cancellable_with(
                 });
             }
             Err(TryLockError::WouldBlock) => {
-                if cancellation.is_canceled() {
+                if cancellation.is_some_and(CancellationToken::is_canceled) {
                     return Err(SidecarError::Canceled);
                 }
-                if let Ok(Some(file)) = GatewayDiscoveryFile::read(run_dir)
-                    && stale::is_live_cancellable(&file, image_name, cancellation)?
-                {
-                    if cancellation.is_canceled() {
-                        return Err(SidecarError::Canceled);
+                // Another process holds the lock and is mid-launch. Attach
+                // as soon as its file goes live; never delete here.
+                if let Ok(Some(file)) = GatewayDiscoveryFile::read(run_dir) {
+                    let live = match cancellation {
+                        Some(token) => stale::is_live_cancellable(file, image_name, token)?,
+                        None => stale::is_live(file, image_name),
+                    };
+                    if let Some(file) = live {
+                        if cancellation.is_some_and(CancellationToken::is_canceled) {
+                            return Err(SidecarError::Canceled);
+                        }
+                        return Ok(LaunchDecision::Attach(file));
                     }
-                    return Ok(LaunchDecision::Attach(file));
                 }
                 if Instant::now() >= deadline {
                     return Err(SidecarError::LaunchTimeout { timeout });
@@ -262,7 +245,7 @@ fn launch_or_attach_named_cancellable_with(
             }
             Err(TryLockError::Error(source)) => {
                 return Err(SidecarError::Lock {
-                    path: lock_path.clone(),
+                    path: lock_path,
                     source,
                 });
             }

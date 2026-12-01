@@ -27,10 +27,11 @@ use runvil::model::{
     make_completion_error, phrase,
 };
 use runvil::{BoxFuture, Error, ErrorCode};
-use workshop_menu::{CatalogBus, MenuHandles};
+use serde_json::Value;
+use workshop_menu::MenuHandles;
 use workshop_registry::Registry;
 
-use super::gateway::usable_gateway;
+use super::usable_gateway;
 
 /// Serves rounds and model lists through the Gateway the server's registry
 /// currently holds.
@@ -73,46 +74,19 @@ impl WorkshopBroker {
     }
 
     /// Resolves once the menu's catalog holds a chat-capable model, at
-    /// once when no menu is registered.
+    /// once when no menu is registered. The watch is taken before the first
+    /// read, so a generation published between the two still wakes the wait.
     pub(super) async fn chat_model_ready(&self) {
-        if let Some(menu) = self.registry.state::<MenuHandles>() {
-            chat_model_published(menu.catalog()).await;
-        }
-    }
-
-    /// `options` sent to the dropdown's current pick: when the menu's
-    /// selected model differs from the model `options` names, it replaces
-    /// that model and every other field stays. With no menu or no pick,
-    /// `options` goes as it came. A pick whose context window, as the
-    /// menu's catalog lists it, is smaller than `binding`'s is logged and
-    /// still sent.
-    fn routed(&self, binding: &ModelBinding, options: CompletionOptions) -> CompletionOptions {
         let Some(menu) = self.registry.state::<MenuHandles>() else {
-            return options;
+            return;
         };
-        let Some(pick) = menu
-            .menu()
-            .latest()
-            .and_then(|snapshot| snapshot.selected_model)
-        else {
-            return options;
-        };
-        if pick == options.model() {
-            return options;
+        let catalog = menu.catalog();
+        let mut generation = catalog.subscribe_chat_generation();
+        while catalog.latest_chat().is_none() {
+            if generation.changed().await.is_err() {
+                return;
+            }
         }
-        let models = menu
-            .catalog()
-            .latest()
-            .map_or_else(Vec::new, |push| push.models);
-        if let Some(pick_window) = narrower_pick_window(&models, &pick, binding.context()) {
-            tracing::warn!(
-                pick_window,
-                binding_window = binding.context().get(),
-                "the selected model's context window is smaller than the launch model's; \
-                 the round is sent to the selected model anyway"
-            );
-        }
-        options.with_model(pick)
     }
 }
 
@@ -138,13 +112,35 @@ impl InferenceBroker for WorkshopBroker {
         binding: ModelBinding,
         messages: Vec<Message>,
         tools: Vec<ToolSchema>,
-        options: CompletionOptions,
+        mut options: CompletionOptions,
         round: Round,
         on_piece: Option<PieceSink>,
     ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
         match self.current() {
             Ok(broker) => {
-                let options = self.routed(&binding, options);
+                if let Some(menu) = self.registry.state::<MenuHandles>()
+                    && let Some(pick) = menu
+                        .menu()
+                        .latest()
+                        .and_then(|snapshot| snapshot.selected_model)
+                    && pick != options.model()
+                {
+                    let models = menu
+                        .catalog()
+                        .latest()
+                        .map_or_else(Vec::new, |push| push.models);
+                    if let Some(pick_window) =
+                        narrower_pick_window(&models, &pick, binding.context())
+                    {
+                        tracing::warn!(
+                            pick_window,
+                            binding_window = binding.context().get(),
+                            "the selected model's context window is smaller than the launch model's; \
+                             the round is sent to the selected model anyway"
+                        );
+                    }
+                    options = options.with_model(pick);
+                }
                 broker.chat(binding, messages, tools, options, round, on_piece)
             }
             Err(error) => Box::pin(async move { Err(error) }),
@@ -156,29 +152,13 @@ impl InferenceBroker for WorkshopBroker {
 /// when it is smaller than `bound`, the window the round's binding holds.
 /// A pick the catalog does not list, or lists without a window, has
 /// nothing to compare.
-fn narrower_pick_window(
-    models: &[serde_json::Value],
-    pick: &str,
-    bound: NonZeroU32,
-) -> Option<u64> {
+fn narrower_pick_window(models: &[Value], pick: &str, bound: NonZeroU32) -> Option<u64> {
     models
         .iter()
-        .find(|model| model.get("id").and_then(serde_json::Value::as_str) == Some(pick))
+        .find(|model| model.get("id").and_then(Value::as_str) == Some(pick))
         .and_then(|model| model.get("context"))
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .filter(|window| *window < u64::from(bound.get()))
-}
-
-/// Waits until `catalog` holds a chat-capable model. The watch is taken
-/// before the first read, so a generation published between the two still
-/// wakes the wait.
-async fn chat_model_published(catalog: &CatalogBus) {
-    let mut generation = catalog.subscribe_chat_generation();
-    while catalog.latest_chat().is_none() {
-        if generation.changed().await.is_err() {
-            return;
-        }
-    }
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@
 //! methods. [`recv_or_pending`] is the consumer side's shared helper for
 //! a subscription that may be absent.
 
+use std::future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::broadcast;
@@ -87,7 +88,7 @@ pub async fn recv_or_pending<T: Clone>(
 ) -> Result<T, broadcast::error::RecvError> {
     match receiver {
         Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
+        None => future::pending().await,
     }
 }
 

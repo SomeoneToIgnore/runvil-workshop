@@ -2,23 +2,17 @@
 //! reach the status bar as busy frames under the anti-flicker policy,
 //! a malformed snapshot is skipped, a closed stream resubscribes after
 //! the delay, an unreachable gateway holds no subscription, and a
-//! reconnect rests the bar and resubscribes once. A lost subscription
-//! rests the bar under the presenter's minimum-visible hold, which the
-//! loop keeps ticking between subscriptions. The presenter's timing
-//! rules are pinned separately with explicit instants; here the policy
-//! runs at millisecond scale so the mock round trips stay fast.
-
-use super::*;
+//! reconnect rests the bar and resubscribes once.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::broadcast;
 
-use workshop_protocol::StatusBarUpdate;
-use workshop_registry::{Registration, Registry, StatusSink, StatusSinkAdapter};
+use super::*;
+use crate::test_support::{StatusRecorder, serve};
 
 /// The anti-flicker policy the mock-gateway tests run under: short
 /// enough that a test waits milliseconds, long enough that a snapshot
@@ -34,80 +28,14 @@ const FAST_TIMING: Timing = Timing {
     policy: FAST_POLICY,
 };
 
-/// Binds `app` as a mock gateway on a free loopback port and returns its
-/// base URL.
-async fn spawn_gateway(app: axum::Router) -> String {
-    let (addr, _handle) = workshop_support::fixtures::serve(app).await;
-    format!("http://{addr}")
-}
-
 /// A replaceable binding for one mock gateway.
 fn binding(base_url: &str) -> GatewayBinding {
     GatewayBinding::new(base_url, "").expect("the test binding builds")
 }
 
-/// A recording status sink behind a [`Push`]: every frame the subscriber
-/// pushes lands in `frames`, in order.
-struct Recorder {
-    push: Push,
-    frames: Arc<Mutex<Vec<StatusBarUpdate>>>,
-    _guard: Registration,
-}
-
-fn recorder() -> Recorder {
-    let registry = Registry::new();
-    let frames: Arc<Mutex<Vec<StatusBarUpdate>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&frames);
-    let guard =
-        registry.register_sink::<dyn StatusSink>(Arc::new(StatusSinkAdapter::new(move |update| {
-            sink.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(update);
-        })));
-    Recorder {
-        push: registry.push(),
-        frames,
-        _guard: guard,
-    }
-}
-
-impl Recorder {
-    /// The `(label, busy)` of every frame pushed so far.
-    fn pushed(&self) -> Vec<(String, bool)> {
-        self.frames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|update| (update.label.clone(), update.busy))
-            .collect()
-    }
-
-    /// Polls until `accept` holds over the pushed frames, within a
-    /// generous deadline (the heartbeat tests' snapshot_where pattern).
-    async fn frames_where(
-        &self,
-        accept: impl Fn(&[(String, bool)]) -> bool,
-    ) -> Vec<(String, bool)> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let pushed = self.pushed();
-                if accept(&pushed) {
-                    return pushed;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("matching frames arrive within the deadline")
-    }
-}
-
 /// A mock `GET /admin/progress`: every payload published to the feed
 /// streams to every connected subscriber as an SSE `data:` frame, and
-/// `connections` counts how often the endpoint was hit. The receiver
-/// is created before the count increments, so a test that observes a
-/// connection can publish without losing the frame. [`close`](Self::close)
-/// ends every live stream, so a test can drive the resubscribe path.
+/// `connections` counts how often the endpoint was hit.
 struct MockProgress {
     connections: AtomicUsize,
     feeds: Mutex<broadcast::Sender<String>>,
@@ -187,18 +115,23 @@ async fn wait_for_connections(mock: &MockProgress, n: usize) {
     .expect("the subscriber connects within the deadline");
 }
 
-#[tokio::test]
-async fn a_busy_snapshot_reaches_the_status_bar_as_a_busy_frame_with_the_gateway_text() {
+/// Spawns a mock progress server, recording sink, and subscriber task.
+async fn spawn_fixture(health: GatewayHealth) -> (Arc<MockProgress>, StatusRecorder, Heartbeat) {
     let mock = Arc::new(MockProgress::new());
-    let base_url = spawn_gateway(Arc::clone(&mock).router()).await;
-    let recorder = recorder();
-    // The flag starts optimistic, so the subscriber connects at once.
+    let base_url = serve(Arc::clone(&mock).router()).await;
+    let recorder = StatusRecorder::new();
     let subscriber = spawn_with_timing(
         binding(&base_url),
         recorder.push.clone(),
-        GatewayHealth::new(),
+        health,
         FAST_TIMING,
     );
+    (mock, recorder, subscriber)
+}
+
+#[tokio::test]
+async fn a_busy_snapshot_reaches_the_status_bar_as_a_busy_frame_with_the_gateway_text() {
+    let (mock, recorder, subscriber) = spawn_fixture(GatewayHealth::new()).await;
 
     wait_for_connections(&mock, 1).await;
     mock.send(true, "Downloading qwen3-8b.gguf 45%");
@@ -222,19 +155,9 @@ async fn a_busy_snapshot_reaches_the_status_bar_as_a_busy_frame_with_the_gateway
 
 #[tokio::test]
 async fn a_malformed_snapshot_is_skipped_and_the_stream_continues() {
-    let mock = Arc::new(MockProgress::new());
-    let base_url = spawn_gateway(Arc::clone(&mock).router()).await;
-    let recorder = recorder();
-    let subscriber = spawn_with_timing(
-        binding(&base_url),
-        recorder.push.clone(),
-        GatewayHealth::new(),
-        FAST_TIMING,
-    );
+    let (mock, recorder, subscriber) = spawn_fixture(GatewayHealth::new()).await;
 
     wait_for_connections(&mock, 1).await;
-    // One undecodable `data:` block ahead of a valid snapshot: the
-    // subscriber warns and continues rather than dropping the stream.
     mock.send_raw("{not valid json".to_owned());
     mock.send(true, "Loading profile");
 
@@ -254,23 +177,12 @@ async fn a_malformed_snapshot_is_skipped_and_the_stream_continues() {
 
 #[tokio::test]
 async fn a_stream_that_ends_while_reachable_rests_the_bar_and_resubscribes_after_the_delay() {
-    let mock = Arc::new(MockProgress::new());
-    let base_url = spawn_gateway(Arc::clone(&mock).router()).await;
-    let recorder = recorder();
-    let subscriber = spawn_with_timing(
-        binding(&base_url),
-        recorder.push.clone(),
-        GatewayHealth::new(),
-        FAST_TIMING,
-    );
+    let (mock, recorder, subscriber) = spawn_fixture(GatewayHealth::new()).await;
 
     wait_for_connections(&mock, 1).await;
     mock.send(true, "Downloading");
     recorder.frames_where(|frames| frames.len() == 1).await;
 
-    // The stream ends while the gateway still reads reachable: the bar
-    // rests once its minimum visible time lapses, which falls inside the
-    // resubscribe wait, and a fresh subscription follows the delay.
     let closed = std::time::Instant::now();
     mock.close();
     let pushed = recorder.frames_where(|frames| frames.len() == 2).await;
@@ -289,17 +201,9 @@ async fn a_stream_that_ends_while_reachable_rests_the_bar_and_resubscribes_after
 
 #[tokio::test]
 async fn an_unreachable_gateway_holds_no_subscription_and_pushes_nothing() {
-    let mock = Arc::new(MockProgress::new());
-    let base_url = spawn_gateway(Arc::clone(&mock).router()).await;
-    let recorder = recorder();
     let health = GatewayHealth::new();
     health.publish(false);
-    let subscriber = spawn_with_timing(
-        binding(&base_url),
-        recorder.push.clone(),
-        health.clone(),
-        FAST_TIMING,
-    );
+    let (mock, recorder, subscriber) = spawn_fixture(health.clone()).await;
 
     let quiet = tokio::time::timeout(Duration::from_millis(200), async {
         wait_for_connections(&mock, 1).await;
@@ -321,16 +225,8 @@ async fn an_unreachable_gateway_holds_no_subscription_and_pushes_nothing() {
 
 #[tokio::test]
 async fn a_reconnect_rests_the_bar_and_resubscribes_once() {
-    let mock = Arc::new(MockProgress::new());
-    let base_url = spawn_gateway(Arc::clone(&mock).router()).await;
-    let recorder = recorder();
     let health = GatewayHealth::new();
-    let subscriber = spawn_with_timing(
-        binding(&base_url),
-        recorder.push.clone(),
-        health.clone(),
-        FAST_TIMING,
-    );
+    let (mock, recorder, subscriber) = spawn_fixture(health.clone()).await;
 
     wait_for_connections(&mock, 1).await;
     mock.send(true, "Downloading");
@@ -365,3 +261,5 @@ async fn a_reconnect_rests_the_bar_and_resubscribes_once() {
 mod presenter;
 #[path = "tests-recovery.rs"]
 mod recovery;
+#[path = "../progress-wire-tests.rs"]
+mod wire;

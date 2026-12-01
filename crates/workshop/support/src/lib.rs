@@ -18,10 +18,9 @@ mod atomic;
 mod backoff;
 mod bus;
 mod config;
-mod deadline;
-mod error_message;
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
+mod http;
 mod state_bucket;
 
 pub use atomic::{sweep_orphaned_temps, write_atomic};
@@ -31,9 +30,8 @@ pub use config::{
     AgentsConfig, Config, ConfigError, DEFAULT_ADDR, DEFAULT_CONFIG_PATH, GatewayConfig,
     ServerConfig,
 };
-pub use deadline::{
-    DEADLINE_ELAPSED_CODE, DEFAULT_DEADLINE, RELAY_DEADLINE, deadline_elapsed_message,
-    with_deadline,
+pub use http::{
+    DEADLINE_ELAPSED_CODE, DEFAULT_DEADLINE, LEAK_DETAIL, RELAY_DEADLINE, deadline_elapsed_message,
+    envelope_response, render_message, with_deadline,
 };
-pub use error_message::{LEAK_DETAIL, envelope_response, render_message};
 pub use state_bucket::{STATE_BUCKET_VALUE_CAP, StateBucketError, StateBucketValue};

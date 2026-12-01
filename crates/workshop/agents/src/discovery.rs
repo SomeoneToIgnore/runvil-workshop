@@ -2,6 +2,7 @@
 //! the built-in `chat` agent embedded at compile time, the shadowing rule
 //! between them, and the launch's read of one agent's source.
 
+use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -42,7 +43,7 @@ pub enum LaunchError {
 /// shadows the embedded source instead of duplicating the name.
 #[must_use]
 pub fn discover_agents(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
+    let mut names: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
@@ -90,7 +91,7 @@ pub fn load_agent(dir: &Path, name: &str) -> Result<(String, String), LaunchErro
 /// built-in would mask the operator's own file.
 fn agent_source(dir: &Path, name: &str) -> io::Result<(String, String)> {
     let path = dir.join(format!("{name}.md"));
-    match std::fs::read_to_string(&path) {
+    match fs::read_to_string(&path) {
         Ok(source) => Ok((path.display().to_string(), source)),
         Err(error) if name == BUILTIN_CHAT_NAME && error.kind() == io::ErrorKind::NotFound => {
             Ok((BUILTIN_CHAT_FILE.to_owned(), BUILTIN_CHAT_SOURCE.to_owned()))

@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 
 /// A conversation's unguessable id, minted by Workshop at launch. It is
@@ -26,7 +27,6 @@ impl ConversationId {
     /// conversation.
     #[must_use]
     pub fn fresh() -> Self {
-        use rand::Rng as _;
         let mut rng = rand::rng();
         Self(format!(
             "{:016x}{:016x}",

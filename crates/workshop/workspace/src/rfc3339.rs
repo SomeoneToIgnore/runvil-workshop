@@ -38,29 +38,14 @@ fn rfc3339_of(time: SystemTime) -> String {
 /// `10000-01-01T00:00:00Z`, which is no RFC 3339 text, and the largest
 /// count there is still formats.
 fn rfc3339_of_seconds(seconds: u64) -> String {
-    let (year, month, day) = civil_from_days(seconds / SECONDS_PER_DAY);
-    let second_of_day = seconds % SECONDS_PER_DAY;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        second_of_day / 3_600,
-        second_of_day / 60 % 60,
-        second_of_day % 60
-    )
-}
-
-/// The year, the month, and the day of the month of the day `days` days
-/// after 1970-01-01, in the Gregorian calendar. `days` is a count of
-/// seconds divided by [`SECONDS_PER_DAY`], and no such number is large
-/// enough to overflow a sum here.
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
     // Howard Hinnant's `civil_from_days`:
     // https://howardhinnant.github.io/date_algorithms.html#civil_from_days
     // It counts days from 0000-03-01, so a year starts in March and a
     // leap day is the last day of its year, and it works in eras of 400
     // years, which are 146,097 days each. A day at or after 1970-01-01
     // keeps every value here at or above zero, so the arithmetic is
-    // unsigned.
-    let shifted = days + 719_468;
+    // unsigned and never overflows for any `u64` second count.
+    let shifted = seconds / SECONDS_PER_DAY + 719_468;
     let era = shifted / 146_097;
     let day_of_era = shifted % 146_097;
     let year_of_era =
@@ -75,7 +60,13 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     };
     // January and February belong to the year that started in March.
     let year = year_of_era + era * 400 + u64::from(month <= 2);
-    (year, month, day)
+    let second_of_day = seconds % SECONDS_PER_DAY;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second_of_day / 3_600,
+        second_of_day / 60 % 60,
+        second_of_day % 60
+    )
 }
 
 #[cfg(test)]

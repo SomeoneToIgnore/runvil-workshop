@@ -1,14 +1,11 @@
-//! The anti-flicker presenter pinned with explicit instants: a busy
-//! snapshot shows only after the show delay, an idle snapshot before the
-//! delay pushes nothing, an idle arriving within the minimum visible time
-//! is deferred to it, text changes republish while shown, and a detach
-//! rests a shown bar under the same hold.
+//! The anti-flicker presenter pinned with explicit instants: show delay,
+//! symmetric idle/detach deferral and immediate rest, text republishing,
+//! and work resuming during the minimum-visible hold.
 
 use super::*;
 
-/// A presenter under the production policy, its push, and the recorder.
-fn wired() -> (Presenter, Recorder) {
-    (Presenter::new(Policy::DEFAULT), recorder())
+fn wired() -> (Presenter, StatusRecorder) {
+    (Presenter::new(Policy::DEFAULT), StatusRecorder::new())
 }
 
 fn busy(text: &str) -> Progress {
@@ -18,8 +15,21 @@ fn busy(text: &str) -> Progress {
     }
 }
 
-fn idle() -> Progress {
-    Progress::default()
+#[derive(Clone, Copy)]
+enum Trigger {
+    Idle,
+    Detach,
+}
+
+impl Trigger {
+    const ALL: [(&'static str, Self); 2] = [("idle", Self::Idle), ("detach", Self::Detach)];
+
+    fn fire(self, presenter: &mut Presenter, at: Instant, push: &Push) {
+        match self {
+            Self::Idle => presenter.apply(Progress::default(), at, push),
+            Self::Detach => presenter.detach(at, push),
+        }
+    }
 }
 
 #[tokio::test]
@@ -27,105 +37,97 @@ async fn a_busy_snapshot_pushes_only_once_the_show_delay_has_passed() {
     let (mut presenter, recorder) = wired();
     let start = Instant::now();
     presenter.apply(busy("Downloading model"), start, &recorder.push);
-    assert!(
-        recorder.pushed().is_empty(),
-        "a fresh busy snapshot must not flash the bar"
-    );
-    assert_eq!(
-        presenter.next_wake(),
-        Some(start + SHOW_DELAY),
-        "the presenter asks to wake exactly at the show deadline"
-    );
+    assert!(recorder.pushed().is_empty());
+    assert_eq!(presenter.next_wake(), Some(start + SHOW_DELAY));
 
     presenter.tick(
         start + SHOW_DELAY - Duration::from_millis(1),
         &recorder.push,
     );
-    assert!(
-        recorder.pushed().is_empty(),
-        "one millisecond short of the delay is still too soon"
-    );
+    assert!(recorder.pushed().is_empty());
 
     presenter.tick(start + SHOW_DELAY, &recorder.push);
-    assert_eq!(
-        recorder.pushed(),
-        [("Downloading model".to_owned(), true)],
-        "the delay lapsing pushes one busy frame holding the gateway text"
-    );
-    assert_eq!(
-        presenter.next_wake(),
-        None,
-        "a shown bar with live work has no deadline of its own"
-    );
-}
-
-#[tokio::test]
-async fn an_idle_snapshot_before_the_show_delay_pushes_nothing() {
-    let (mut presenter, recorder) = wired();
-    let start = Instant::now();
-    presenter.apply(busy("Loading profile"), start, &recorder.push);
-    presenter.apply(idle(), start + Duration::from_millis(300), &recorder.push);
-    presenter.tick(start + SHOW_DELAY * 2, &recorder.push);
-    assert!(
-        recorder.pushed().is_empty(),
-        "sub-second work never disturbs the status bar"
-    );
+    assert_eq!(recorder.pushed(), [("Downloading model".to_owned(), true)]);
     assert_eq!(presenter.next_wake(), None);
 }
 
 #[tokio::test]
-async fn an_idle_snapshot_within_the_minimum_visible_time_is_deferred_to_it() {
-    let (mut presenter, recorder) = wired();
-    let start = Instant::now();
-    presenter.apply(busy("Downloading model"), start, &recorder.push);
-    let shown = start + SHOW_DELAY;
-    presenter.tick(shown, &recorder.push);
-    assert_eq!(recorder.pushed().len(), 1, "the bar is up");
+async fn idle_and_detach_obey_symmetric_delay_and_min_visible_rules() {
+    #[derive(Clone, Copy)]
+    enum Phase {
+        Rested,
+        Pending(u64),
+        Shown(u64, bool),
+    }
+    const CASES: &[(&str, Phase)] = &[
+        ("while rested is no-op", Phase::Rested),
+        ("before show delay pushes nothing", Phase::Pending(300)),
+        ("inside min_visible defers", Phase::Shown(100, true)),
+        ("1ms before min_visible defers", Phase::Shown(499, true)),
+        (
+            "at exact min_visible rests immediately",
+            Phase::Shown(500, false),
+        ),
+        (
+            "well past min_visible rests immediately",
+            Phase::Shown(2000, false),
+        ),
+    ];
 
-    let ended = shown + Duration::from_millis(100);
-    presenter.apply(idle(), ended, &recorder.push);
-    assert_eq!(
-        recorder.pushed().len(),
-        1,
-        "an idle arriving 100ms after showing must not flash the bar off"
-    );
-    assert_eq!(
-        presenter.next_wake(),
-        Some(shown + MIN_VISIBLE),
-        "the presenter asks to wake when the minimum visible time lapses"
-    );
-
-    presenter.tick(
-        shown + MIN_VISIBLE - Duration::from_millis(1),
-        &recorder.push,
-    );
-    assert_eq!(recorder.pushed().len(), 1, "still inside the hold");
-
-    presenter.tick(shown + MIN_VISIBLE, &recorder.push);
-    assert_eq!(
-        recorder.pushed(),
-        [
-            ("Downloading model".to_owned(), true),
-            ("Ready".to_owned(), false),
-        ],
-        "the hold lapsing rests the bar"
-    );
-    assert_eq!(presenter.next_wake(), None);
-}
-
-#[tokio::test]
-async fn an_idle_snapshot_after_the_minimum_visible_time_rests_the_bar_at_once() {
-    let (mut presenter, recorder) = wired();
-    let start = Instant::now();
-    presenter.apply(busy("Downloading model"), start, &recorder.push);
-    let shown = start + SHOW_DELAY;
-    presenter.tick(shown, &recorder.push);
-    presenter.apply(idle(), shown + MIN_VISIBLE * 4, &recorder.push);
-    assert_eq!(
-        recorder.pushed().last(),
-        Some(&("Ready".to_owned(), false)),
-        "an idle past the hold needs no deferral"
-    );
+    for (trigger_name, trigger) in Trigger::ALL {
+        for &(scenario, phase) in CASES {
+            let label = format!("{trigger_name} {scenario}");
+            let (mut presenter, recorder) = wired();
+            let start = Instant::now();
+            match phase {
+                Phase::Rested => {
+                    trigger.fire(&mut presenter, start, &recorder.push);
+                    assert!(recorder.pushed().is_empty(), "{label}");
+                    assert_eq!(presenter.next_wake(), None, "{label}");
+                }
+                Phase::Pending(ms) => {
+                    presenter.apply(busy("Loading profile"), start, &recorder.push);
+                    trigger.fire(
+                        &mut presenter,
+                        start + Duration::from_millis(ms),
+                        &recorder.push,
+                    );
+                    assert_eq!(presenter.next_wake(), None, "{label}");
+                    presenter.tick(start + SHOW_DELAY * 2, &recorder.push);
+                    assert!(recorder.pushed().is_empty(), "{label}");
+                }
+                Phase::Shown(ms, defers) => {
+                    presenter.apply(busy("Downloading model"), start, &recorder.push);
+                    let shown = start + SHOW_DELAY;
+                    presenter.tick(shown, &recorder.push);
+                    trigger.fire(
+                        &mut presenter,
+                        shown + Duration::from_millis(ms),
+                        &recorder.push,
+                    );
+                    if defers {
+                        assert_eq!(recorder.pushed().len(), 1, "{label}");
+                        assert_eq!(presenter.next_wake(), Some(shown + MIN_VISIBLE), "{label}");
+                        presenter.tick(
+                            shown + MIN_VISIBLE - Duration::from_millis(1),
+                            &recorder.push,
+                        );
+                        assert_eq!(recorder.pushed().len(), 1, "{label}");
+                        presenter.tick(shown + MIN_VISIBLE, &recorder.push);
+                    }
+                    assert_eq!(
+                        recorder.pushed(),
+                        [
+                            ("Downloading model".to_owned(), true),
+                            ("Ready".to_owned(), false)
+                        ],
+                        "{label}"
+                    );
+                    assert_eq!(presenter.next_wake(), None, "{label}");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -138,16 +140,13 @@ async fn a_text_change_while_shown_republishes_and_an_unchanged_text_does_not() 
         start + Duration::from_millis(500),
         &recorder.push,
     );
-    assert!(
-        recorder.pushed().is_empty(),
-        "text changes before the delay stay pending"
-    );
+    assert!(recorder.pushed().is_empty());
+
     let shown = start + SHOW_DELAY;
     presenter.tick(shown, &recorder.push);
     assert_eq!(
         recorder.pushed(),
-        [("Downloading model 20%".to_owned(), true)],
-        "the delay lapsing pushes the newest text, not the first"
+        [("Downloading model 20%".to_owned(), true)]
     );
 
     presenter.apply(
@@ -155,11 +154,7 @@ async fn a_text_change_while_shown_republishes_and_an_unchanged_text_does_not() 
         shown + Duration::from_millis(10),
         &recorder.push,
     );
-    assert_eq!(
-        recorder.pushed().len(),
-        1,
-        "a snapshot repeating the shown text is not re-pushed"
-    );
+    assert_eq!(recorder.pushed().len(), 1);
 
     presenter.apply(
         busy("Downloading model 30%"),
@@ -168,92 +163,36 @@ async fn a_text_change_while_shown_republishes_and_an_unchanged_text_does_not() 
     );
     assert_eq!(
         recorder.pushed().last(),
-        Some(&("Downloading model 30%".to_owned(), true)),
-        "a new text republishes while the bar is up"
+        Some(&("Downloading model 30%".to_owned(), true))
     );
 }
 
 #[tokio::test]
 async fn work_resuming_during_the_hold_keeps_the_bar_up_without_a_new_delay() {
-    let (mut presenter, recorder) = wired();
-    let start = Instant::now();
-    presenter.apply(busy("Selecting profile"), start, &recorder.push);
-    let shown = start + SHOW_DELAY;
-    presenter.tick(shown, &recorder.push);
-    presenter.apply(idle(), shown + Duration::from_millis(100), &recorder.push);
-    presenter.apply(
-        busy("Starting models"),
-        shown + Duration::from_millis(200),
-        &recorder.push,
-    );
-    assert_eq!(
-        recorder.pushed(),
-        [
-            ("Selecting profile".to_owned(), true),
-            ("Starting models".to_owned(), true),
-        ],
-        "back-to-back work shares one visible run: no idle frame, no second delay"
-    );
-    assert_eq!(presenter.next_wake(), None);
-}
-
-#[tokio::test]
-async fn a_detach_within_the_minimum_visible_time_is_deferred_to_it() {
-    let (mut presenter, recorder) = wired();
-    let start = Instant::now();
-    presenter.apply(busy("Downloading model"), start, &recorder.push);
-    let shown = start + SHOW_DELAY;
-    presenter.tick(shown, &recorder.push);
-    presenter.detach(shown + Duration::from_millis(100), &recorder.push);
-    assert_eq!(
-        recorder.pushed().len(),
-        1,
-        "a subscription lost 100ms after showing must not flash the bar off"
-    );
-    assert_eq!(
-        presenter.next_wake(),
-        Some(shown + MIN_VISIBLE),
-        "the presenter asks to wake when the minimum visible time lapses"
-    );
-
-    presenter.tick(shown + MIN_VISIBLE, &recorder.push);
-    assert_eq!(
-        recorder.pushed(),
-        [
-            ("Downloading model".to_owned(), true),
-            ("Ready".to_owned(), false),
-        ],
-        "the hold lapsing rests the bar"
-    );
-    assert_eq!(presenter.next_wake(), None);
-}
-
-#[tokio::test]
-async fn a_detach_after_the_minimum_visible_time_rests_the_bar_at_once() {
-    let (mut presenter, recorder) = wired();
-    let start = Instant::now();
-    presenter.apply(busy("Downloading model"), start, &recorder.push);
-    let shown = start + SHOW_DELAY;
-    presenter.tick(shown, &recorder.push);
-    presenter.detach(shown + MIN_VISIBLE, &recorder.push);
-    assert_eq!(
-        recorder.pushed().last(),
-        Some(&("Ready".to_owned(), false)),
-        "a lost subscription past the hold rests the bar at once"
-    );
-    assert_eq!(presenter.next_wake(), None);
-}
-
-#[tokio::test]
-async fn a_detach_before_the_bar_showed_forgets_the_pending_work() {
-    let (mut presenter, recorder) = wired();
-    let start = Instant::now();
-    presenter.apply(busy("Downloading model"), start, &recorder.push);
-    presenter.detach(start + Duration::from_millis(300), &recorder.push);
-    assert_eq!(presenter.next_wake(), None);
-    presenter.tick(start + SHOW_DELAY * 2, &recorder.push);
-    assert!(
-        recorder.pushed().is_empty(),
-        "a detach before the bar showed pushes nothing, then or later"
-    );
+    for (label, trigger) in Trigger::ALL {
+        let (mut presenter, recorder) = wired();
+        let start = Instant::now();
+        presenter.apply(busy("Selecting profile"), start, &recorder.push);
+        let shown = start + SHOW_DELAY;
+        presenter.tick(shown, &recorder.push);
+        trigger.fire(
+            &mut presenter,
+            shown + Duration::from_millis(100),
+            &recorder.push,
+        );
+        presenter.apply(
+            busy("Starting models"),
+            shown + Duration::from_millis(200),
+            &recorder.push,
+        );
+        assert_eq!(
+            recorder.pushed(),
+            [
+                ("Selecting profile".to_owned(), true),
+                ("Starting models".to_owned(), true)
+            ],
+            "{label}"
+        );
+        assert_eq!(presenter.next_wake(), None, "{label}");
+    }
 }

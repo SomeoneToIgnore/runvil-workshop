@@ -5,24 +5,8 @@
 //! persist leaves memory standing.
 
 use super::*;
-
-use crate::workspace::backing::EPHEMERAL_NAME;
-use crate::workspace_file::{WindowState, WorkspaceFile, open_database};
-
-/// Opens the file at `path` directly, bypassing any `Workspace`, and
-/// returns the grant paths it holds in file order.
-async fn file_grants(path: &Path) -> Vec<PathBuf> {
-    let file = WorkspaceFile::open(path)
-        .await
-        .expect("the workspace file reopens on its own");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
-    contents
-        .grants
-        .into_iter()
-        .map(|grant| grant.path)
-        .collect()
-}
+use crate::test_support::{file_grants, names_in, seed_alien_database};
+use crate::workspace_file::WindowState;
 
 /// A window geometry distinguished by `width`.
 fn window(width: u32) -> WindowState {
@@ -33,22 +17,6 @@ fn window(width: u32) -> WindowState {
         y: 6,
         maximized: false,
     }
-}
-
-/// The sorted names of every entry directly inside `dir`.
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .expect("the directory lists")
-        .map(|entry| {
-            entry
-                .expect("entry reads")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
 }
 
 #[tokio::test]
@@ -380,84 +348,80 @@ async fn an_ephemeral_duplicate_is_a_save_as() {
     assert_eq!(file_grants(&path).await, vec![root]);
 }
 
+#[derive(Clone, Copy)]
+enum BackingRefusalOp {
+    OpenAlien,
+    OpenMissing,
+    SaveAsTaken,
+    DuplicateTaken,
+}
+
 #[tokio::test]
-async fn an_alien_file_is_refused_and_the_workspace_is_unchanged() {
+async fn refused_file_operations_leave_workspace_and_disk_unchanged() {
     let home = tempfile::TempDir::new().expect("tempdir");
     let file_path = home.path().join("mine.rvwork");
     let alien_path = home.path().join("alien.rvwork");
+    let missing_path = home.path().join("nowhere.rvwork");
+    let taken_path = home.path().join("taken.rvwork");
+    seed_alien_database(&alien_path).await;
+    fs::write(&taken_path, b"already here").expect("placeholder writes");
+
     let mine = tempfile::TempDir::new().expect("tempdir");
-    {
-        let conn = open_database(&alien_path)
-            .await
-            .expect("the alien database opens");
-        conn.execute_batch("CREATE TABLE notes (body TEXT NOT NULL);")
-            .await
-            .expect("a foreign table creates");
+    let backed = Workspace::new();
+    let root = backed.grant(mine.path()).expect("grant mine");
+    backed.save_as(&file_path).await.expect("save as creates");
+    let ephemeral = Workspace::new();
+
+    for (mode, workspace, expected_path, expected_grants) in [
+        (
+            "file_backed",
+            &backed,
+            Some(file_path.as_path()),
+            vec![root.clone()],
+        ),
+        ("ephemeral", &ephemeral, None, Vec::new()),
+    ] {
+        for (label, op) in [
+            ("open_alien", BackingRefusalOp::OpenAlien),
+            ("open_missing", BackingRefusalOp::OpenMissing),
+            ("save_as_taken", BackingRefusalOp::SaveAsTaken),
+            ("duplicate_taken", BackingRefusalOp::DuplicateTaken),
+        ] {
+            let row = format!("{mode}/{label}");
+            let error = match op {
+                BackingRefusalOp::OpenAlien => workspace.open_file(&alien_path).await,
+                BackingRefusalOp::OpenMissing => workspace.open_file(&missing_path).await,
+                BackingRefusalOp::SaveAsTaken => workspace.save_as(&taken_path).await,
+                BackingRefusalOp::DuplicateTaken => workspace.duplicate(&taken_path).await,
+            }
+            .expect_err(&row);
+
+            let matched = match op {
+                BackingRefusalOp::OpenAlien => {
+                    matches!(error, WorkspaceError::WorkspaceFileRefused { .. })
+                }
+                BackingRefusalOp::OpenMissing => matches!(error, WorkspaceError::NotFound),
+                BackingRefusalOp::SaveAsTaken | BackingRefusalOp::DuplicateTaken => {
+                    matches!(error, WorkspaceError::WorkspaceFileTaken)
+                }
+            };
+            assert!(matched, "{row}: unexpected error {error:?}");
+            assert_eq!(
+                workspace.granted_roots(),
+                expected_grants,
+                "{row}: grants stand"
+            );
+            assert_eq!(
+                workspace.current().await.path.as_deref(),
+                expected_path,
+                "{row}: backing stands"
+            );
+            assert_eq!(
+                fs::read(&taken_path).expect("placeholder reads"),
+                b"already here",
+                "{row}: taken placeholder untouched"
+            );
+            assert!(!missing_path.exists(), "{row}: missing path stays absent");
+        }
     }
-    let workspace = Workspace::new();
-    let root = workspace.grant(mine.path()).expect("grant mine");
-    workspace
-        .save_as(&file_path)
-        .await
-        .expect("save as creates");
-
-    let error = workspace
-        .open_file(&alien_path)
-        .await
-        .expect_err("a database without the stamp is refused");
-
-    assert!(
-        matches!(error, WorkspaceError::WorkspaceFileRefused { .. }),
-        "expected WorkspaceFileRefused, got {error:?}"
-    );
-    assert_eq!(workspace.granted_roots(), vec![root], "the grants stand");
-    assert_eq!(
-        workspace.current().await.path.as_deref(),
-        Some(file_path.as_path()),
-        "the backing stands"
-    );
-}
-
-#[tokio::test]
-async fn opening_a_missing_path_is_not_found() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let workspace = Workspace::new();
-
-    let error = workspace
-        .open_file(&home.path().join("nowhere.rvwork"))
-        .await
-        .expect_err("a missing file cannot open");
-
-    assert!(
-        matches!(error, WorkspaceError::NotFound),
-        "expected NotFound, got {error:?}"
-    );
-    assert_eq!(workspace.current().await.path, None);
-}
-
-#[tokio::test]
-async fn save_as_onto_an_existing_path_is_refused_as_taken() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let taken = home.path().join("taken.rvwork");
-    fs::write(&taken, b"already here").expect("placeholder writes");
-    let workspace = Workspace::new();
-
-    let error = workspace
-        .save_as(&taken)
-        .await
-        .expect_err("save as never overwrites");
-
-    assert!(
-        matches!(error, WorkspaceError::WorkspaceFileTaken),
-        "expected WorkspaceFileTaken, got {error:?}"
-    );
-    assert_eq!(
-        fs::read(&taken).expect("placeholder reads"),
-        b"already here"
-    );
-    assert_eq!(
-        workspace.current().await.path,
-        None,
-        "the workspace stays ephemeral"
-    );
 }

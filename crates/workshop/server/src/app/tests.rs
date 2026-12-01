@@ -233,3 +233,25 @@ async fn post_chat_is_absent_and_answers_not_found() {
         .expect("the router is infallible");
     assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn health_returns_serving() {
+    use tower::ServiceExt as _;
+
+    let (state, _state_dir) = state_for("http://127.0.0.1:1");
+    let request = axum::http::Request::builder()
+        .uri("/health")
+        .body(axum::body::Body::empty())
+        .expect("static request parts are valid");
+    let response = router(state)
+        .oneshot(request)
+        .await
+        .expect("the router is infallible");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .expect("the health handler sets content-type");
+    assert_eq!(content_type, "application/json");
+    assert_eq!(&body_bytes(response).await[..], br#"{"status":"serving"}"#);
+}

@@ -68,7 +68,7 @@ fn every_event_is_numbered_from_zero_in_the_order_it_lands() {
     let transcript = Transcript::new();
     let stamped: Vec<u64> = [answered("one"), thinking(0), reply(0, ReplyOrigin::Chat)]
         .iter()
-        .map(|event| transcript.push(event).index)
+        .map(|event| transcript.push(event, |entry| entry.index))
         .collect();
     assert_eq!(stamped, [0, 1, 2], "the live entries number from zero");
     let read: Vec<u64> = transcript
@@ -91,23 +91,32 @@ fn every_event_is_numbered_from_zero_in_the_order_it_lands() {
 #[test]
 fn a_rounds_content_events_take_their_reply_from_the_round() {
     let transcript = Transcript::new();
+    let (section, provenance) = at();
     // A nested infer round numbered 4 lands between a section's rounds 3
     // and 5: each event names its own round, whatever landed before it.
     let cases = [
-        (thinking(3), Some(3)),
-        (reply(3, ReplyOrigin::Chat), Some(3)),
-        (reply(4, ReplyOrigin::Infer), Some(4)),
-        (tool_calls(5), Some(5)),
-        (answered("next"), None),
-        (reply(5, ReplyOrigin::Chat), Some(5)),
+        ("thinking_round_3", thinking(3), Some(3)),
+        ("chat_reply_round_3", reply(3, ReplyOrigin::Chat), Some(3)),
+        ("infer_reply_round_4", reply(4, ReplyOrigin::Infer), Some(4)),
+        ("tool_calls_round_5", tool_calls(5), Some(5)),
+        ("inbox_message_no_round", answered("next"), None),
+        (
+            "section_started_no_round",
+            Event::SectionStarted {
+                section,
+                provenance,
+            },
+            None,
+        ),
+        ("chat_reply_round_5", reply(5, ReplyOrigin::Chat), Some(5)),
     ];
-    for (event, expected) in cases {
-        let entry = transcript.push(&event);
-        assert_eq!(entry.reply, expected, "{event:?}");
+    for (label, event, expected) in cases {
+        let (index, reply) = transcript.push(&event, |entry| (entry.index, entry.reply));
+        assert_eq!(reply, expected, "{label}: live stamp");
         assert_eq!(
-            transcript.since(entry.index)[0].reply,
+            transcript.since(index)[0].reply,
             expected,
-            "the transcript keeps the stamp the live entry carried"
+            "{label}: stored transcript keeps the live stamp"
         );
     }
 }
@@ -116,7 +125,7 @@ fn a_rounds_content_events_take_their_reply_from_the_round() {
 fn an_entry_carries_the_event_in_its_persisted_shape() {
     let transcript = Transcript::new();
     let event = answered("ping");
-    let entry = transcript.push(&event);
+    let entry = transcript.push(&event, Clone::clone);
     assert_eq!(
         entry.event,
         serde_json::to_value(&event).expect("an event serializes"),

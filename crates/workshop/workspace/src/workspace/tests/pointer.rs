@@ -4,29 +4,11 @@
 //! missing, corrupt, or names a file that is gone or refused.
 
 use super::*;
-
-use crate::workspace::pointer::LastWorkspacePointer;
-use crate::workspace_file::create_alien_database_for_test;
+use crate::test_support::{names_in, seed_alien_database};
 
 /// The pointer file's bytes, or `None` when it does not exist.
 fn pointer_bytes(state_dir: &Path) -> Option<Vec<u8>> {
-    fs::read(state_dir.join("last-workspace")).ok()
-}
-
-/// The sorted names of every entry directly inside `dir`.
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .expect("the directory lists")
-        .map(|entry| {
-            entry
-                .expect("entry reads")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
+    fs::read(state_dir.join(POINTER_FILE)).ok()
 }
 
 /// Authors a workspace file at `path` holding one grant of `root`, then
@@ -38,6 +20,26 @@ async fn author_file(path: &Path, root: &Path) -> PathBuf {
     author.close_backing_for_test().await;
     granted
 }
+
+#[derive(Clone, Copy)]
+enum UnusablePointerCase {
+    Missing,
+    CorruptBytes,
+    EmptyWhitespace,
+    VanishedTarget,
+    AlienTarget,
+}
+
+const UNUSABLE_POINTER_CASES: &[(&str, UnusablePointerCase)] = &[
+    ("missing_pointer", UnusablePointerCase::Missing),
+    ("corrupt_pointer_bytes", UnusablePointerCase::CorruptBytes),
+    (
+        "empty_whitespace_pointer",
+        UnusablePointerCase::EmptyWhitespace,
+    ),
+    ("vanished_target", UnusablePointerCase::VanishedTarget),
+    ("alien_target", UnusablePointerCase::AlienTarget),
+];
 
 #[tokio::test]
 async fn save_as_open_and_duplicate_each_write_the_pointer() {
@@ -84,9 +86,7 @@ async fn a_refused_open_leaves_the_pointer_where_it_was() {
     let home = tempfile::TempDir::new().expect("tempdir");
     let mine = home.path().join("mine.rvwork");
     let alien = home.path().join("alien.rvwork");
-    create_alien_database_for_test(&alien)
-        .await
-        .expect("the alien database creates");
+    seed_alien_database(&alien).await;
     let workspace = Workspace::with_state_dir(state_dir.path());
     workspace.save_as(&mine).await.expect("save as creates");
 
@@ -131,9 +131,7 @@ async fn reopen_last_restores_the_pointed_workspace() {
     let path = home.path().join("mine.rvwork");
     let root = tempfile::TempDir::new().expect("tempdir");
     let granted = author_file(&path, root.path()).await;
-    LastWorkspacePointer::new(state_dir.path())
-        .write(&path)
-        .expect("the pointer writes");
+    write_pointer(&state_dir.path().join(POINTER_FILE), &path).expect("the pointer writes");
 
     let workspace = Workspace::with_state_dir(state_dir.path());
     assert!(workspace.reopen_last().await, "the pointed file reopens");
@@ -146,122 +144,83 @@ async fn reopen_last_restores_the_pointed_workspace() {
 }
 
 #[tokio::test]
-async fn reopen_last_with_no_pointer_stays_ephemeral() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let workspace = Workspace::with_state_dir(state_dir.path());
+async fn reopen_last_stays_ephemeral_when_pointer_or_target_is_unusable() {
+    for &(label, case) in UNUSABLE_POINTER_CASES {
+        let state_dir = tempfile::TempDir::new().expect("tempdir");
+        let home = tempfile::TempDir::new().expect("tempdir");
+        let pointer = state_dir.path().join(POINTER_FILE);
 
-    assert!(
-        !workspace.reopen_last().await,
-        "a first launch has no pointer"
-    );
+        match case {
+            UnusablePointerCase::Missing => {}
+            UnusablePointerCase::CorruptBytes => {
+                fs::write(&pointer, [0xff, 0xfe, 0x00, 0xc3]).expect("corrupt pointer writes");
+                assert_eq!(
+                    read_pointer(&pointer),
+                    None,
+                    "{label}: corrupt pointer reads None"
+                );
+            }
+            UnusablePointerCase::EmptyWhitespace => {
+                fs::write(&pointer, "\r\n").expect("empty pointer writes");
+                assert_eq!(
+                    read_pointer(&pointer),
+                    None,
+                    "{label}: whitespace pointer reads None"
+                );
+            }
+            UnusablePointerCase::VanishedTarget => {
+                let gone = home.path().join("gone.rvwork");
+                write_pointer(&pointer, &gone).expect("pointer writes");
+            }
+            UnusablePointerCase::AlienTarget => {
+                let alien = home.path().join("alien.rvwork");
+                seed_alien_database(&alien).await;
+                write_pointer(&pointer, &alien).expect("pointer writes");
+            }
+        }
 
-    assert_eq!(workspace.current().await.path, None);
-    assert_eq!(
-        names_in(state_dir.path()),
-        Vec::<String>::new(),
-        "reading a missing pointer creates nothing"
-    );
-}
-
-#[tokio::test]
-async fn reopen_last_with_corrupt_pointer_bytes_stays_ephemeral() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    fs::write(
-        state_dir.path().join("last-workspace"),
-        [0xff, 0xfe, 0x00, 0xc3],
-    )
-    .expect("the corrupt pointer writes");
-    let workspace = Workspace::with_state_dir(state_dir.path());
-
-    assert!(
-        !workspace.reopen_last().await,
-        "non-UTF-8 bytes name nothing"
-    );
-
-    assert_eq!(workspace.current().await.path, None);
-    assert_eq!(
-        LastWorkspacePointer::new(state_dir.path()).read(),
-        None,
-        "the pointer reads as absent rather than as garbage"
-    );
-}
-
-#[tokio::test]
-async fn reopen_last_with_an_empty_pointer_stays_ephemeral() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    fs::write(state_dir.path().join("last-workspace"), "\r\n").expect("the empty pointer writes");
-    let workspace = Workspace::with_state_dir(state_dir.path());
-
-    assert!(!workspace.reopen_last().await, "whitespace names nothing");
-
-    assert_eq!(workspace.current().await.path, None);
-}
-
-#[tokio::test]
-async fn reopen_last_with_a_vanished_target_stays_ephemeral() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let gone = home.path().join("gone.rvwork");
-    LastWorkspacePointer::new(state_dir.path())
-        .write(&gone)
-        .expect("the pointer writes");
-    let workspace = Workspace::with_state_dir(state_dir.path());
-
-    assert!(
-        !workspace.reopen_last().await,
-        "a missing file cannot reopen"
-    );
-
-    assert_eq!(workspace.current().await.path, None);
-    assert_eq!(
-        names_in(home.path()),
-        Vec::<String>::new(),
-        "reopen never creates the missing file"
-    );
-}
-
-#[tokio::test]
-async fn reopen_last_with_an_alien_target_stays_ephemeral() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let alien = home.path().join("alien.rvwork");
-    create_alien_database_for_test(&alien)
-        .await
-        .expect("the alien database creates");
-    LastWorkspacePointer::new(state_dir.path())
-        .write(&alien)
-        .expect("the pointer writes");
-    let workspace = Workspace::with_state_dir(state_dir.path());
-
-    assert!(
-        !workspace.reopen_last().await,
-        "a refused file does not reopen"
-    );
-
-    assert_eq!(workspace.current().await.path, None);
-    assert_eq!(workspace.granted_roots(), Vec::<PathBuf>::new());
+        let workspace = Workspace::with_state_dir(state_dir.path());
+        assert!(
+            !workspace.reopen_last().await,
+            "{label}: must stay ephemeral"
+        );
+        assert_eq!(workspace.current().await.path, None, "{label}: no backing");
+        assert_eq!(
+            workspace.granted_roots(),
+            Vec::<PathBuf>::new(),
+            "{label}: no grants"
+        );
+        if matches!(case, UnusablePointerCase::Missing) {
+            assert!(
+                names_in(state_dir.path()).is_empty(),
+                "{label}: reading a missing pointer creates nothing"
+            );
+        }
+        if matches!(case, UnusablePointerCase::VanishedTarget) {
+            assert!(
+                names_in(home.path()).is_empty(),
+                "{label}: reopen never creates the missing target"
+            );
+        }
+    }
 }
 
 #[test]
 fn the_pointer_round_trips_a_path_and_tolerates_a_trailing_newline() {
     let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let pointer = LastWorkspacePointer::new(state_dir.path());
+    let pointer = state_dir.path().join(POINTER_FILE);
     let target = state_dir.path().join("somewhere").join("mine.rvwork");
 
-    pointer.write(&target).expect("the pointer writes");
-    assert_eq!(pointer.read(), Some(target.clone()));
+    write_pointer(&pointer, &target).expect("the pointer writes");
+    assert_eq!(read_pointer(&pointer), Some(target.clone()));
 
     // A hand-edited pointer with an editor's trailing newline still
     // names the same file.
-    fs::write(
-        state_dir.path().join("last-workspace"),
-        format!("{}\n", target.display()),
-    )
-    .expect("the edited pointer writes");
-    assert_eq!(pointer.read(), Some(target));
+    fs::write(&pointer, format!("{}\n", target.display())).expect("the edited pointer writes");
+    assert_eq!(read_pointer(&pointer), Some(target));
     assert_eq!(
         names_in(state_dir.path()),
-        ["last-workspace"],
+        [POINTER_FILE],
         "the atomic write leaves no temp file behind"
     );
 }
@@ -270,12 +229,10 @@ fn the_pointer_round_trips_a_path_and_tolerates_a_trailing_newline() {
 fn the_pointer_write_creates_a_missing_state_dir() {
     let parent = tempfile::TempDir::new().expect("tempdir");
     let state_dir = parent.path().join("state");
-    let pointer = LastWorkspacePointer::new(&state_dir);
+    let pointer = state_dir.join(POINTER_FILE);
     let target = parent.path().join("mine.rvwork");
 
-    pointer
-        .write(&target)
-        .expect("a first-run state directory is created on demand");
+    write_pointer(&pointer, &target).expect("a first-run state directory is created on demand");
 
-    assert_eq!(pointer.read(), Some(target));
+    assert_eq!(read_pointer(&pointer), Some(target));
 }

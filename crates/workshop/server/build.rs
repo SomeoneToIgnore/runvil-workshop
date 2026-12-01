@@ -6,19 +6,23 @@
 //! the `crates/workshop/` npm workspace per checkout (`npm ci --prefix
 //! crates/workshop` from the repository root).
 
-fn main() -> std::process::ExitCode {
-    match build_ui::build_sibling(
+use std::process::ExitCode;
+
+use build_ui::{UiBuild, WORKSHOP_STATIC_FILES, build_sibling};
+
+fn main() -> ExitCode {
+    match build_sibling(
         "../ui",
-        build_ui::UiBuild {
-            static_files: build_ui::WORKSHOP_STATIC_FILES,
+        UiBuild {
+            static_files: WORKSHOP_STATIC_FILES,
             define_app_version: true,
             splitting: true,
         },
     ) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
-            std::process::ExitCode::FAILURE
+            ExitCode::FAILURE
         }
     }
 }

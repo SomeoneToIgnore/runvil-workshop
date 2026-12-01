@@ -1,221 +1,169 @@
-//! Per-frame wire-shape pins: each test asserts one frame against an
-//! exact `serde_json::json!` literal, so a field rename, retype, or
-//! optionality change fails here before it reaches a socket.
+//! Non-baseline wire-shape pins and inbound parse refusals. Baseline
+//! frame shapes are pinned against `tests/fixtures/workshop-frames.json`
+//! in `workshop_frames.rs`.
 
 use workshop_protocol::{
-    Activity, CatalogPush, ErrorEnvelope, ErrorFrame, InputResponse, Severity, StatusBarUpdate,
-    SwitchProfileFrame, WorkbenchSnapshot,
+    Activity, ErrorEnvelope, ErrorFrame, InputResponse, SelectModelFrame, Severity,
+    StatusBarUpdate, SwitchProfileFrame, WorkbenchSnapshot,
 };
 
-/// Builds a minimal update with the given label.
-fn stub(label: impl Into<String>) -> StatusBarUpdate {
-    StatusBarUpdate {
-        label: label.into(),
-        description: String::new(),
-        busy: false,
-        severity: Severity::Info,
-        activity: Activity::General,
+/// Non-baseline `StatusBarUpdate` variants.
+const STATUS_VARIANT_CASES: &[(&str, bool, Severity, Activity, &str, &str)] = {
+    use Activity as A;
+    use Severity as S;
+    &[
+        (
+            "err_think",
+            true,
+            S::Error,
+            A::Thinking,
+            "error",
+            "thinking",
+        ),
+        (
+            "dbg_gen",
+            false,
+            S::Debug,
+            A::Generating,
+            "debug",
+            "generating",
+        ),
+        ("info_think", true, S::Info, A::Thinking, "info", "thinking"),
+        (
+            "err_gen",
+            false,
+            S::Error,
+            A::Generating,
+            "error",
+            "generating",
+        ),
+        ("dbg_busy", true, S::Debug, A::General, "debug", "general"),
+    ]
+};
+
+/// Malformed inbound payloads: `(label, frame_kind, raw_json)`.
+const INBOUND_REFUSAL_CASES: &[(&str, &str, &str)] = &[
+    ("input_no_text", "input", r#"{"type":"input_response"}"#),
+    (
+        "input_int_text",
+        "input",
+        r#"{"type":"input_response","text":42}"#,
+    ),
+    ("switch_no_name", "switch", r#"{"type":"switch_profile"}"#),
+    (
+        "switch_int_name",
+        "switch",
+        r#"{"type":"switch_profile","name":7}"#,
+    ),
+    ("select_no_model", "select", r#"{"type":"select_model"}"#),
+    (
+        "select_null",
+        "select",
+        r#"{"type":"select_model","model":null}"#,
+    ),
+    (
+        "select_int",
+        "select",
+        r#"{"type":"select_model","model":7}"#,
+    ),
+];
+
+#[test]
+fn status_frame_variants_serialize_busy_severity_and_activity() {
+    for &(label, busy, severity, activity, wire_severity, wire_activity) in STATUS_VARIANT_CASES {
+        let update = StatusBarUpdate {
+            label: label.to_string(),
+            description: String::new(),
+            busy,
+            severity,
+            activity,
+        };
+        let frame = serde_json::to_value(update.frame()).expect("status frame serializes");
+        assert_eq!(frame["busy"], serde_json::json!(busy), "{label}: busy");
+        assert!(frame.get("progress").is_none(), "{label}: no progress");
+        assert_eq!(frame["severity"], wire_severity, "{label}: severity");
+        assert_eq!(frame["activity"], wire_activity, "{label}: activity");
     }
 }
 
 #[test]
-fn a_status_update_serializes_as_a_status_frame() {
-    let frame = serde_json::to_value(stub("Ready").frame()).expect("the frame serializes");
-    assert_eq!(
-        frame,
-        serde_json::json!({
-            "type": "status",
-            "label": "Ready",
-            "description": "",
-            "busy": false,
-            "severity": "info",
-            "activity": "general",
-        }),
-        "the wire shape matches the workshop protocol's frame taxonomy"
-    );
+fn workbench_in_flight_switches_preserve_target_and_flag() {
+    for (label, switching) in [
+        ("to_no_profile", None),
+        ("to_named_profile", Some("coding")),
+    ] {
+        let snapshot = WorkbenchSnapshot {
+            profiles: vec!["main".to_string()],
+            active: Some("main".to_string()),
+            switching: switching.map(str::to_string),
+            switch_in_flight: true,
+            selected_model: Some("claude-sonnet-4-6".to_string()),
+            chat_ready: false,
+        };
+        let frame = serde_json::to_value(snapshot.frame()).expect("workbench frame serializes");
+        assert_eq!(
+            frame["switching"],
+            switching.map_or(serde_json::Value::Null, serde_json::Value::from),
+            "{label}: switching"
+        );
+        assert_eq!(frame["switch_in_flight"], true, "{label}: switch_in_flight");
+        assert_eq!(frame["chat_ready"], false, "{label}: chat_ready");
+    }
 }
 
 #[test]
-fn busy_and_the_remaining_variants_serialize() {
-    let update = StatusBarUpdate {
-        busy: true,
-        severity: Severity::Error,
-        activity: Activity::Thinking,
-        ..stub("Working")
-    };
-    let frame = serde_json::to_value(update.frame()).expect("the frame serializes");
-    assert_eq!(
-        frame["busy"],
-        serde_json::json!(true),
-        "the busy flag appears on the frame as a plain boolean, never a progress object"
-    );
-    assert!(
-        frame.get("progress").is_none(),
-        "the determinate progress object is gone from the wire"
-    );
-    assert_eq!(frame["severity"], "error");
-    assert_eq!(frame["activity"], "thinking");
-    // Debug serializes too; the UI, not the bus, ignores it.
-    let debug = serde_json::to_value(
-        StatusBarUpdate {
-            severity: Severity::Debug,
-            activity: Activity::Generating,
-            ..stub("x")
-        }
-        .frame(),
-    )
-    .expect("the frame serializes");
-    assert_eq!(debug["severity"], "debug");
-    assert_eq!(debug["activity"], "generating");
-}
-
-#[test]
-fn a_catalog_push_serializes_as_a_models_frame() {
-    let push = CatalogPush {
-        models: vec![serde_json::json!({"id": "test-model", "object": "model"})],
-    };
-    let frame = serde_json::to_value(push.frame()).expect("the frame serializes");
-    assert_eq!(
-        frame,
-        serde_json::json!({
-            "type": "models",
-            "models": [{"id": "test-model", "object": "model"}],
-        }),
-        "the wire shape matches the workshop protocol's frame taxonomy"
-    );
-}
-
-#[test]
-fn a_workbench_snapshot_serializes_as_a_workbench_frame() {
-    let snapshot = WorkbenchSnapshot {
-        profiles: vec!["main".to_string(), "coding".to_string()],
-        active: Some("main".to_string()),
-        switching: None,
-        switch_in_flight: false,
-        selected_model: Some("claude-sonnet-4-6".to_string()),
-        chat_ready: true,
-    };
-    let frame = serde_json::to_value(snapshot.frame()).expect("the frame serializes");
-    assert_eq!(
-        frame,
-        serde_json::json!({
-            "type": "workbench",
-            "profiles": ["main", "coding"],
-            "active": "main",
-            "switching": null,
-            "switch_in_flight": false,
-            "selected": "claude-sonnet-4-6",
-            "chat_ready": true,
-        }),
-        "the wire shape matches the workshop protocol's frame taxonomy"
-    );
-}
-
-#[test]
-fn a_switch_to_no_profile_is_visible_on_the_workbench_frame() {
-    let snapshot = WorkbenchSnapshot {
-        profiles: vec!["main".to_string()],
-        active: Some("main".to_string()),
-        switching: None,
-        switch_in_flight: true,
-        selected_model: Some("claude-sonnet-4-6".to_string()),
-        chat_ready: false,
-    };
-    let frame = serde_json::to_value(snapshot.frame()).expect("the frame serializes");
-    assert_eq!(
-        frame["switching"],
-        serde_json::Value::Null,
-        "a switch to no profile names no target"
-    );
-    assert_eq!(
-        frame["switch_in_flight"], true,
-        "the frame still reports the switch in flight, independent of the target name"
-    );
-}
-
-#[test]
-fn an_input_response_parses_its_body_byte_exact_ignoring_the_envelope() {
+fn inbound_frames_accept_valid_variants_and_refuse_malformed_payloads() {
     let gnarly = "line1\r\nline2 \"quoted\" {\"text\":\"decoy\"} \\slash 🦀";
-    let response: InputResponse = serde_json::from_value(serde_json::json!({
-        "type": "input_response",
-        "text": gnarly,
-    }))
-    .expect("the frame parses with its envelope tag present");
-    assert_eq!(
-        response.text, gnarly,
-        "the operator's text survives the wire byte-exact"
-    );
-}
+    let response: InputResponse =
+        serde_json::from_value(serde_json::json!({"type": "input_response", "text": gnarly}))
+            .expect("input_response parses");
+    assert_eq!(response.text, gnarly);
 
-#[test]
-fn an_input_response_without_text_is_refused() {
-    assert!(
-        serde_json::from_value::<InputResponse>(serde_json::json!({
-            "type": "input_response",
-        }))
-        .is_err(),
-        "a message must carry its text"
-    );
-}
-
-#[test]
-fn a_switch_profile_frame_accepts_a_name_or_null_and_refuses_the_rest() {
-    let named: SwitchProfileFrame = serde_json::from_value(serde_json::json!({
-        "type": "switch_profile",
-        "name": "beta",
-        "id": 4,
-    }))
-    .expect("a named selection parses with its envelope present");
+    let named: SwitchProfileFrame = serde_json::from_value(
+        serde_json::json!({"type": "switch_profile", "name": "beta", "id": 4}),
+    )
+    .expect("named switch_profile parses");
     assert_eq!(named.name.as_deref(), Some("beta"));
 
     let none: SwitchProfileFrame =
         serde_json::from_value(serde_json::json!({"type": "switch_profile", "name": null}))
             .expect("null selects no profile");
-    assert_eq!(none.name, None, "a null name is the no-profile selection");
+    assert_eq!(none.name, None);
 
-    assert!(
-        serde_json::from_value::<SwitchProfileFrame>(serde_json::json!({
-            "type": "switch_profile"
-        }))
-        .is_err(),
-        "an absent name is a malformed frame, not a no-profile selection"
-    );
-    assert!(
-        serde_json::from_value::<SwitchProfileFrame>(serde_json::json!({
-            "type": "switch_profile",
-            "name": 7,
-        }))
-        .is_err(),
-        "a non-string name is refused"
-    );
+    for &(label, kind, raw) in INBOUND_REFUSAL_CASES {
+        let refused = match kind {
+            "input" => serde_json::from_str::<InputResponse>(raw).is_err(),
+            "switch" => serde_json::from_str::<SwitchProfileFrame>(raw).is_err(),
+            "select" => serde_json::from_str::<SelectModelFrame>(raw).is_err(),
+            _ => unreachable!("unknown kind {kind}"),
+        };
+        assert!(refused, "{label}: malformed payload must be refused");
+    }
 }
 
 #[test]
-fn an_error_frame_serializes_with_and_without_the_echoed_id() {
+fn error_frame_omits_absent_id_and_error_envelope_wraps_message_and_code() {
     let untagged = serde_json::to_value(ErrorFrame::new("Gateway unreachable".to_string(), None))
-        .expect("the frame serializes");
+        .expect("untagged error frame serializes");
     assert_eq!(
         untagged,
         serde_json::json!({"type": "error", "message": "Gateway unreachable"})
     );
+
     let id = serde_json::json!(7);
     let tagged = serde_json::to_value(ErrorFrame::new(
         "Gateway unreachable".to_string(),
         Some(&id),
     ))
-    .expect("the frame serializes");
+    .expect("tagged error frame serializes");
     assert_eq!(
         tagged,
         serde_json::json!({"type": "error", "message": "Gateway unreachable", "id": 7})
     );
-}
 
-#[test]
-fn an_error_envelope_serializes_as_message_and_code_under_error() {
     let envelope = ErrorEnvelope::new("file cannot be read", "read_file");
     assert_eq!(
-        serde_json::to_value(&envelope).expect("the envelope serializes"),
-        serde_json::json!({"error": {"message": "file cannot be read", "code": "read_file"}}),
-        "the wire shape matches the envelope the server has always answered with"
+        serde_json::to_value(&envelope).expect("envelope serializes"),
+        serde_json::json!({"error": {"message": "file cannot be read", "code": "read_file"}})
     );
 }

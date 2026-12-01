@@ -4,15 +4,12 @@
 //! non-JSON body) each answering the envelope and leaving the state
 //! untouched, and the ephemeral put that says `saved: false`.
 
-use super::*;
-
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use tower::ServiceExt as _;
 use workshop_support::STATE_BUCKET_VALUE_CAP;
 
-use crate::handlers::routes;
-use crate::test_support::json_body;
+use crate::test_support::{json_body, json_request, sample_values, send};
+use crate::workspace::Workspace;
 
 /// Builds a `GET /workspace/file/state` request.
 fn get_request() -> Request<Body> {
@@ -24,20 +21,7 @@ fn get_request() -> Request<Body> {
 
 /// Builds a `PUT /workspace/file/state/{key}` request with a raw body.
 fn put_request(key: &str, body: impl Into<Body>) -> Request<Body> {
-    Request::builder()
-        .method("PUT")
-        .uri(format!("/workspace/file/state/{key}"))
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(body.into())
-        .expect("static request parts are valid")
-}
-
-/// Sends `request` through a fresh clone of the workspace's router.
-async fn send(workspace: &Workspace, request: Request<Body>) -> Response {
-    routes(workspace.clone())
-        .oneshot(request)
-        .await
-        .expect("the router is infallible")
+    json_request("PUT", &format!("/workspace/file/state/{key}"), body)
 }
 
 /// The GET body of `workspace` as it stands.
@@ -52,24 +36,6 @@ fn all_null() -> serde_json::Value {
     serde_json::json!({ "layout": null, "tree": null, "closed_editors": null })
 }
 
-/// One distinct value per allow-listed key.
-fn sample_values() -> [(&'static str, serde_json::Value); 3] {
-    [
-        (
-            "layout",
-            serde_json::json!({ "version": 3, "zones": { "tree": 240 } }),
-        ),
-        (
-            "tree",
-            serde_json::json!({ "expanded": ["C:\\projects\\zebra"] }),
-        ),
-        (
-            "closed_editors",
-            serde_json::json!({ "paths": ["C:\\projects\\zebra\\a.md"] }),
-        ),
-    ]
-}
-
 /// A workspace backed by a fresh file under `home`.
 async fn file_backed(home: &tempfile::TempDir) -> (Workspace, std::path::PathBuf) {
     let path = home.path().join("mine.rvwork");
@@ -77,6 +43,63 @@ async fn file_backed(home: &tempfile::TempDir) -> (Workspace, std::path::PathBuf
     workspace.save_as(&path).await.expect("save as creates");
     (workspace, path)
 }
+
+#[derive(Clone, Copy)]
+enum RefusalKind {
+    Key,
+    TooLarge,
+    NotJson,
+}
+
+struct Case(
+    &'static str,
+    &'static str,
+    Option<&'static [u8]>,
+    RefusalKind,
+);
+
+const STATE_REFUSALS: &[Case] = &[
+    Case("unknown_key", "scroll", Some(b"{}"), RefusalKind::Key),
+    Case(
+        "unknown_key_wrong_case",
+        "Layout",
+        Some(b"{}"),
+        RefusalKind::Key,
+    ),
+    Case(
+        "unknown_key_beats_bad_json",
+        "scroll",
+        Some(b"{"),
+        RefusalKind::Key,
+    ),
+    Case(
+        "unknown_key_beats_over_cap",
+        "scroll",
+        None,
+        RefusalKind::Key,
+    ),
+    Case("over_cap_body", "layout", None, RefusalKind::TooLarge),
+    Case("truncated_json", "layout", Some(b"{"), RefusalKind::NotJson),
+    Case("empty_body", "layout", Some(b""), RefusalKind::NotJson),
+    Case(
+        "plain_text_body",
+        "layout",
+        Some(b"not json at all"),
+        RefusalKind::NotJson,
+    ),
+    Case(
+        "trailing_garbage_json",
+        "tree",
+        Some(b"{} extra"),
+        RefusalKind::NotJson,
+    ),
+    Case(
+        "non_utf8_body",
+        "layout",
+        Some(&[0xff, 0xfe, b'"']),
+        RefusalKind::NotJson,
+    ),
+];
 
 #[tokio::test]
 async fn get_with_no_file_returns_three_nulls() {
@@ -152,50 +175,45 @@ async fn a_put_replaces_the_earlier_value() {
 }
 
 #[tokio::test]
-async fn an_unknown_key_is_refused_and_the_state_stands() {
+async fn refused_puts_return_error_envelopes_and_leave_state_unchanged() {
     let home = tempfile::TempDir::new().expect("tempdir");
-    let (workspace, _path) = file_backed(&home).await;
+    let (backed, _path) = file_backed(&home).await;
+    let ephemeral = Workspace::new();
+    let over_cap = format!("\"{}\"", "x".repeat(STATE_BUCKET_VALUE_CAP - 1));
+    assert_eq!(over_cap.len(), STATE_BUCKET_VALUE_CAP + 1);
 
-    let response = send(&workspace, put_request("scroll", "{}")).await;
+    for (mode, workspace) in [("file_backed", &backed), ("ephemeral", &ephemeral)] {
+        for &Case(label, key, raw, kind) in STATE_REFUSALS {
+            let (status, code) = match kind {
+                RefusalKind::Key => (StatusCode::BAD_REQUEST, "ui_state_key"),
+                RefusalKind::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "ui_state_too_large"),
+                RefusalKind::NotJson => (StatusCode::BAD_REQUEST, "ui_state_not_json"),
+            };
+            let row = format!("{mode}/{label}");
+            let body = raw.map_or_else(|| Body::from(over_cap.clone()), Body::from);
+            let response = send(workspace, put_request(key, body)).await;
+            assert_eq!(response.status(), status, "{row}");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let json = json_body(response).await;
-    assert_eq!(json["error"]["code"], "ui_state_key");
-    let message = json["error"]["message"]
-        .as_str()
-        .expect("the envelope includes a message");
-    assert!(
-        message.contains("layout, tree, closed_editors"),
-        "the refusal names what is allowed: {message}"
-    );
-    assert_eq!(state_of(&workspace).await, all_null());
-}
-
-#[tokio::test]
-async fn an_over_cap_body_is_refused_and_the_state_stands() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let (workspace, _path) = file_backed(&home).await;
-    let body = format!("\"{}\"", "x".repeat(STATE_BUCKET_VALUE_CAP - 1));
-    assert_eq!(
-        body.len(),
-        STATE_BUCKET_VALUE_CAP + 1,
-        "one byte past the cap"
-    );
-
-    let response = send(&workspace, put_request("layout", body)).await;
-
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let json = json_body(response).await;
-    assert_eq!(json["error"]["code"], "ui_state_too_large");
-    let message = json["error"]["message"]
-        .as_str()
-        .expect("the envelope includes a message");
-    assert!(
-        message.contains(&format!("{} bytes", STATE_BUCKET_VALUE_CAP + 1))
-            && message.contains(&format!("{STATE_BUCKET_VALUE_CAP} bytes")),
-        "the refusal names actual and cap: {message}"
-    );
-    assert_eq!(state_of(&workspace).await, all_null());
+            let json = json_body(response).await;
+            assert_eq!(json["error"]["code"], code, "{row}");
+            let message = json["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{row}: envelope missing message"));
+            match kind {
+                RefusalKind::Key => assert!(
+                    message.contains("layout, tree, closed_editors"),
+                    "{row}: {message}"
+                ),
+                RefusalKind::TooLarge => assert!(
+                    message.contains(&format!("{} bytes", STATE_BUCKET_VALUE_CAP + 1))
+                        && message.contains(&format!("{STATE_BUCKET_VALUE_CAP} bytes")),
+                    "{row}: {message}"
+                ),
+                RefusalKind::NotJson => {}
+            }
+            assert_eq!(state_of(workspace).await, all_null(), "{row}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -205,59 +223,12 @@ async fn a_body_exactly_at_the_cap_is_accepted() {
     let body = format!("\"{}\"", "x".repeat(STATE_BUCKET_VALUE_CAP - 2));
     assert_eq!(body.len(), STATE_BUCKET_VALUE_CAP);
 
-    let response = send(&workspace, put_request("layout", body.clone())).await;
+    let response = send(&workspace, put_request("layout", body)).await;
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         state_of(&workspace).await["layout"],
         serde_json::Value::String("x".repeat(STATE_BUCKET_VALUE_CAP - 2))
-    );
-}
-
-#[tokio::test]
-async fn a_non_json_body_is_refused_and_the_state_stands() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let (workspace, _path) = file_backed(&home).await;
-
-    for body in ["{", "", "not json at all"] {
-        let response = send(&workspace, put_request("layout", body)).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "for body {body:?}"
-        );
-        let json = json_body(response).await;
-        assert_eq!(json["error"]["code"], "ui_state_not_json", "for {body:?}");
-    }
-    let response = send(
-        &workspace,
-        put_request("layout", Body::from(vec![0xff, 0xfe, b'"'])),
-    )
-    .await;
-    assert_eq!(
-        response.status(),
-        StatusCode::BAD_REQUEST,
-        "bytes that are not UTF-8 are not JSON either"
-    );
-    assert_eq!(
-        json_body(response).await["error"]["code"],
-        "ui_state_not_json"
-    );
-    assert_eq!(state_of(&workspace).await, all_null());
-}
-
-#[tokio::test]
-async fn an_unknown_key_is_refused_before_the_body_is_judged() {
-    let home = tempfile::TempDir::new().expect("tempdir");
-    let (workspace, _path) = file_backed(&home).await;
-
-    let response = send(&workspace, put_request("scroll", "{")).await;
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(response).await["error"]["code"],
-        "ui_state_key",
-        "the key refusal wins over the body refusal"
     );
 }
 
@@ -278,20 +249,4 @@ async fn put_while_ephemeral_answers_saved_false_and_keeps_nothing() {
         "the caller is told nothing was written"
     );
     assert_eq!(state_of(&workspace).await, all_null());
-}
-
-#[tokio::test]
-async fn a_refused_put_while_ephemeral_is_still_refused() {
-    let workspace = Workspace::new();
-
-    let response = send(&workspace, put_request("scroll", "{}")).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(json_body(response).await["error"]["code"], "ui_state_key");
-
-    let response = send(&workspace, put_request("layout", "{")).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(response).await["error"]["code"],
-        "ui_state_not_json"
-    );
 }

@@ -1,9 +1,8 @@
 //! The agent-sessions subsystem of the server: the `/agents/ws`
 //! agent-session socket ([`socket`]) and its frames ([`wire`]), the
-//! `/v1/models` catalog relay ([`relay`]), their shared route state
-//! ([`state`]), and [`AgentSessions`], the server's launcher of agent
-//! conversations. The `/ws` workshop socket sits outside this subsystem;
-//! the two share only [`crate::websocket`].
+//! `/v1/models` catalog relay ([`relay`]), and [`AgentSessions`], the
+//! server's launcher of agent conversations. The `/ws` workshop socket
+//! sits outside this subsystem; the two share only [`crate::websocket`].
 //!
 //! The server builds one [`Host`] at startup, through its builder: a
 //! finder that reads each agent from the agents folder through
@@ -13,35 +12,32 @@
 //! std Plugin with the file-tool Pack, the bashkit Plugin with the shell
 //! Pack, and the web Plugin with the web Pack among them. Every Host has
 //! the built-ins subagents and user beside their Packs. Every tool call
-//! of a
-//! library Plugin is lent the server's [`resources`]: the Gateway the
-//! registry holds as the call starts, which is where the web Pack sends a
-//! search. Each launch opens a conversation in `workshop-agents` and builds
-//! that conversation's one run its own [`RunSetup`]: the conversation's
-//! recorder tee on a handle of the run log's [`TursoRecorder`] that names
-//! the launched agent, the server's inference broker ([`broker`]), the
-//! stock tokio timer of the Gateway client, a user, the conversation's
-//! operator, so the run holds
+//! of a library Plugin is lent the server's [`resources`]: the Gateway
+//! the registry holds as the call starts, which is where the web Pack
+//! sends a search. Each launch opens a conversation in `workshop-agents`
+//! and builds that conversation's one run its own [`RunSetup`]: the
+//! conversation's recorder tee on a handle of the run log's
+//! [`TursoRecorder`] that names the launched agent, the server's
+//! inference broker ([`broker`]), the stock tokio timer of the Gateway
+//! client, a user, the conversation's operator, so the run holds
 //! `runvil/user`; the operator's messages reach the run's main chain
 //! through the conversation, and a streaming callback that publishes each
 //! live piece of a section's own round into the conversation under the
-//! round's id. The run makes its own instance of each Pack
-//! it holds and drops them when it ends. The run's model rounds reach the
-//! gateway only through the server's inference broker, which follows the
-//! live gateway binding and sends each round to the dropdown's current
-//! pick. Each
+//! round's id. The run makes its own instance of each Pack it holds and
+//! drops them when it ends. The run's model rounds reach the gateway only
+//! through the server's inference broker, which follows the live gateway
+//! binding and sends each round to the dropdown's current pick. Each
 //! run's filesystem is an in-memory root, with a read-only mount beside it
 //! for each of two demos whose switch is on: the language guide, and the
-//! machine's C drive (`language_guide`). Both switches are committed as
+//! machine's C drive (see [`run_vfs`]). Both switches are committed as
 //! off. The filesystem has no policy of its own, so the default one,
 //! `AllowAll`, admits every operation: the file tools and the shell change
 //! the files of the in-memory root, which end with the run, and a
 //! read-only mount refuses each change. The run's setup takes the Host
-//! state ([`bindings`]): the menu's pick, read once the menu's catalog
-//! holds a chat-capable model.
-//! Status-bar reporting stays in the server (`status`): a
-//! per-conversation reporter derives it from the conversation's events,
-//! deltas, and failure reports.
+//! state ([`with_host_state`]): the menu's pick, read once the menu's
+//! catalog holds a chat-capable model. Status-bar reporting stays in the
+//! server ([`spawn_reporter`]): a per-conversation reporter derives it
+//! from the conversation's events, deltas, and failure reports.
 //!
 //! **Registry carve-out.** Conversations survive socket disconnect and
 //! sockets attach and detach (`socket`), so the launcher keeps the
@@ -49,48 +45,309 @@
 //! governed per-request relay work, where every held resource belonged to
 //! one socket; a conversation is longer-lived than any socket on purpose.
 
-mod bindings;
 mod broker;
-mod gateway;
-mod language_guide;
 mod relay;
 mod socket;
-mod socket_frames;
-mod state;
-mod status;
 mod wire;
 
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Router;
+use axum::routing::get;
 use harness_gateway_client::{
     GatewayEndpoint, SecretString, TokioTimer, provide_gateway_resources,
 };
 use runvil::effect::Round;
-use runvil::harness::{HostResources, RunId, insert_plugin_dir};
+use runvil::event::Event;
+use runvil::harness::{Delta as HarnessDelta, HostResources, RunId, insert_plugin_dir};
+use runvil::ids::{ChainId, TaskId};
+use runvil::model::ModelId;
 use runvil::plugin::PackRegistry;
+use runvil::vfs::{RealBackend, VfsRef, Writability};
 use runvil::{Error, ErrorCode, ErrorFact, Host, PromptFinder, RunSetup};
-use serde_json::Value;
+use serde::Deserialize as _;
+use serde_json::{Map, Value};
+use tokio::runtime::Handle;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use workshop_agents::{
-    Conversation, ConversationId, Conversations, DeltaKind, LaunchError, discover_agents,
-    load_agent,
+    Conversation, ConversationId, Conversations, Delta, DeltaKind, FailureKind, LaunchError,
+    SessionEvent, SessionFailure, discover_agents, load_agent,
 };
 use workshop_gateway::GatewayHandles;
-use workshop_registry::Registry;
+use workshop_menu::MenuHandles;
+use workshop_protocol::Activity;
+use workshop_registry::{Push, Registration, Registry, RouteRegistrarAdapter};
 use workshop_run_log::TursoRecorder;
-use workshop_support::{Config, ReconnectBackoff};
+use workshop_support::{Config, RELAY_DEADLINE, ReconnectBackoff, with_deadline};
 
-use bindings::with_host_state;
-use broker::WorkshopBroker;
-use gateway::{UsableGateway, usable_gateway};
-use socket::Receivers;
-pub(crate) use state::{SessionsState, register};
+use self::broker::WorkshopBroker;
+use self::socket::Receivers;
+use crate::websocket::SocketState;
 
 /// The directory under the server's state directory the run log sits in:
 /// the `runs.db` every conversation's run is recorded in.
 const HARNESS_STATE_DIR: &str = "harness";
+
+/// The switch: `true` mounts the guide in every run.
+const LANGUAGE_GUIDE_ENABLED: bool = false;
+
+/// The directory on this machine that holds the guide's pages.
+const LANGUAGE_GUIDE_SOURCE: &str = r"C:\Users\Vinnie\cursor\runvil-docs\src\language";
+
+/// The virtual path a run sees the guide at.
+const LANGUAGE_GUIDE_MOUNT: &str = "/_runvil/language-guide";
+
+/// The switch: `true` mounts the whole C drive, read-only, in every run.
+///
+/// It is committed as `false`. While it is on, a model can read every
+/// file the person who runs Workshop can, what it reads goes to the
+/// model's provider, and a search that starts at `/` walks the drive.
+const C_DRIVE: bool = false;
+
+/// The root of the drive [`C_DRIVE`] mounts.
+const C_DRIVE_SOURCE: &str = r"C:\";
+
+/// The virtual path a run sees the drive at, so `C:\Users` is `/c/Users`,
+/// the path Git Bash gives it.
+const C_DRIVE_MOUNT: &str = "/c";
+
+/// The label for a run that ended in error or was cut short: the agent
+/// itself is gone.
+const RUN_FAILED_LABEL: &str = "Agent failed";
+
+/// The sessions subsystem's routes: the `/v1/models` catalog relay on the
+/// relay deadline, and the `/agents/ws` WebSocket upgrade, which answers
+/// immediately and then outlives any deadline.
+fn routes(state: SocketState) -> Router {
+    with_deadline(
+        Router::new().route("/v1/models", get(relay::models)),
+        RELAY_DEADLINE,
+    )
+    .route("/agents/ws", get(socket::upgrade))
+    .with_state(state)
+}
+
+/// The sessions subsystem's registration guards: its routes and the
+/// agent-session launcher. Dropping them deregisters the subsystem.
+#[derive(Debug)]
+#[must_use = "dropping the registrations deregisters the subsystem"]
+pub(crate) struct SessionsRegistrations {
+    /// The `/v1/models` and `/agents/ws` route registrar.
+    pub(crate) routes: Registration,
+    /// The agent-session launcher as a state handle.
+    pub(crate) agents: Registration,
+}
+
+/// Registers the sessions subsystem into the registry: its routes, merged
+/// into the server's API router, and the agent-session launcher as a
+/// state handle. The returned guards keep the registrations alive; the
+/// composition root holds them for the process lifetime.
+pub(crate) fn register(
+    registry: &Registry,
+    state: &SocketState,
+    agents: &AgentSessions,
+) -> SessionsRegistrations {
+    let routes = registry.register_routes(Arc::new(RouteRegistrarAdapter::new({
+        let state = state.clone();
+        move || routes(state.clone())
+    })));
+    let agents = registry.register_state::<AgentSessions>(Arc::new(agents.clone()));
+    SessionsRegistrations { routes, agents }
+}
+
+/// One gateway generation whose endpoint and key both build.
+struct UsableGateway {
+    /// The generation the server assigned before publishing it.
+    generation: u64,
+    /// The gateway's OpenAI-compatible API root: its base URL with `/v1`.
+    endpoint: GatewayEndpoint,
+    /// The bearer paired with the base URL.
+    key: SecretString,
+}
+
+impl UsableGateway {
+    /// The current generation of `handles`, or `None` when its URL or key
+    /// cannot build an endpoint and a bearer.
+    fn read(handles: &GatewayHandles) -> Option<Self> {
+        let snapshot = handles.binding().snapshot();
+        let api_root = format!("{}/v1", snapshot.base_url().trim_end_matches('/'));
+        Some(Self {
+            generation: snapshot.generation(),
+            endpoint: GatewayEndpoint::new(&api_root).ok()?,
+            key: SecretString::new(snapshot.api_key()).ok()?,
+        })
+    }
+}
+
+/// The gateway `registry` holds, or `None` when no gateway handles are
+/// registered or the current generation's URL or key cannot build.
+fn usable_gateway(registry: &Registry) -> Option<UsableGateway> {
+    let handles = registry.state::<GatewayHandles>()?;
+    UsableGateway::read(&handles)
+}
+
+/// `setup` with its selected model read from `registry`: `selected_model`
+/// from the menu's retained workbench state. An unregistered menu reads
+/// as no selection.
+fn with_host_state(registry: &Registry, setup: RunSetup) -> RunSetup {
+    let selected_model = registry
+        .state::<MenuHandles>()
+        .and_then(|handles| handles.menu().latest())
+        .and_then(|snapshot| snapshot.selected_model)
+        .and_then(|name| ModelId::gateway(name).ok());
+    RunSetup {
+        selected_model,
+        ..setup
+    }
+}
+
+/// The filesystem for one run: the in-memory root, with the guide mounted
+/// at [`LANGUAGE_GUIDE_MOUNT`] when [`LANGUAGE_GUIDE_ENABLED`], and the C
+/// drive mounted at [`C_DRIVE_MOUNT`] when [`C_DRIVE`].
+fn run_vfs() -> VfsRef {
+    let mut vfs = VfsRef::default();
+    if LANGUAGE_GUIDE_ENABLED {
+        vfs = mount_at(vfs, LANGUAGE_GUIDE_MOUNT, Path::new(LANGUAGE_GUIDE_SOURCE));
+    }
+    if C_DRIVE {
+        vfs = mount_at(vfs, C_DRIVE_MOUNT, Path::new(C_DRIVE_SOURCE));
+    }
+    vfs
+}
+
+/// `base` with the directory `source` mounted read-only at `mount`, an
+/// absolute virtual path. A `source` that cannot be mounted leaves `base`
+/// as it is and logs a warning, because a run without the mount still
+/// works. So a machine with no such directory, as one with no C drive,
+/// runs with the switch on as it does with it off.
+fn mount_at(base: VfsRef, mount: &str, source: &Path) -> VfsRef {
+    match RealBackend::rooted(source) {
+        Ok(backend) => base.overlay(mount, backend.with_writability(Writability::ReadOnly)),
+        Err(error) => {
+            tracing::warn!(
+                source = %source.display(),
+                mount,
+                %error,
+                "a directory is not mounted; runs start without it"
+            );
+            base
+        }
+    }
+}
+
+/// Spawns the status reporter for `conversation`, reporting through `push`
+/// and resetting `backoff` on completed replies.
+fn spawn_reporter(conversation: &Conversation, push: Push, backoff: ReconnectBackoff) {
+    let events = conversation.subscribe_events();
+    let deltas = conversation.subscribe_deltas();
+    let errors = conversation.subscribe_errors();
+    tokio::spawn(report(events, deltas, errors, push, backoff));
+}
+
+/// Reports until all of the conversation's channels have closed. They
+/// close together as the run ends, when its last reports, its success or
+/// its failure, can still be queued, so each channel is drained to its
+/// close. Deltas are drained ahead of events, so a round's activity
+/// pulses precede the idle the main chain's next wait or its run's
+/// success pushes when both sit queued.
+async fn report(
+    mut events: broadcast::Receiver<SessionEvent>,
+    mut deltas: broadcast::Receiver<Delta>,
+    mut errors: broadcast::Receiver<SessionFailure>,
+    push: Push,
+    backoff: ReconnectBackoff,
+) {
+    let (mut deltas_open, mut events_open, mut errors_open) = (true, true, true);
+    loop {
+        tokio::select! {
+            biased;
+            received = deltas.recv(), if deltas_open => match received {
+                Ok(delta) => on_delta(&delta, &push),
+                // Pulses are ephemeral: a lost chunk's LED state is
+                // repaired by the next one or by the next wait's idle.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => deltas_open = false,
+            },
+            received = events.recv(), if events_open => match received {
+                Ok(event) => on_event(&event, &push, &backoff),
+                // A lagged receiver missed at most a status transition the
+                // next event restates; the transcript still holds every event.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => events_open = false,
+            },
+            received = errors.recv(), if errors_open => match received {
+                Ok(failure) => on_error(&failure, &push),
+                // Reports are ephemeral like the deltas; a lagged receiver
+                // missed a failure the error frame already reported.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => errors_open = false,
+            },
+            else => return,
+        }
+    }
+}
+
+/// The activity pulse that lights the status LED: Generating for answer
+/// content, Thinking for the reasoning side channel.
+fn on_delta(delta: &Delta, push: &Push) {
+    let activity = match delta.kind {
+        DeltaKind::Reasoning => Activity::Thinking,
+        // `Text`, or any other kind of the conversation's
+        // `#[non_exhaustive]` `DeltaKind`: the agent is producing output.
+        _ => Activity::Generating,
+    };
+    push.push_activity("Streaming response...", "an agent response chunk", activity);
+}
+
+/// The side effects the server wires to the conversation's events: the
+/// backoff reset at a completed reply (an agent reply is useful gateway
+/// work), and the idle status that releases the turn-dispatch Thinking
+/// push once the main chain waits on its inbox or its run succeeds. A
+/// reply alone leaves the status busy, since a message that lands as it
+/// does makes the loop go on. A failed run's end pushes nothing, since
+/// its failure report sets the status.
+fn on_event(event: &SessionEvent, push: &Push, backoff: &ReconnectBackoff) {
+    let Ok(event) = Event::deserialize(&event.event) else {
+        // An event payload this build cannot read: the status bar has
+        // nothing to say about it.
+        return;
+    };
+    match event {
+        Event::AssistantReply { .. } => backoff.record_useful_work(),
+        Event::InboxWaiting { provenance, .. } | Event::RunSucceeded { provenance, .. }
+            if provenance.task == TaskId::from(ChainId::root()) =>
+        {
+            push.push_idle();
+        }
+        _ => {}
+    }
+}
+
+/// The operator-facing failure status for one of the conversation's
+/// failure reports. The conversation reports the kind - a failed model
+/// turn or tool call the program survived, a run that ended in error, or
+/// a run a close cut short - and the server labels it; the report's
+/// message passes through as the description, the same text the socket's
+/// error frame reports. Each kind is terminal for its turn, so this status
+/// releases the turn-dispatch Thinking push at once. A run that failed or
+/// was cut short waits on its inbox no more, so for it this status is the
+/// one frame that does; without it the status bar's sustained amber LED
+/// never returns to idle.
+fn on_error(failure: &SessionFailure, push: &Push) {
+    // The match is exhaustive on purpose: a new kind fails this build until
+    // it is labelled here.
+    let label = match failure.kind {
+        FailureKind::ModelTurnFailed => "Model turn failed",
+        FailureKind::ToolCallFailed => "Tool call failed",
+        FailureKind::RunFailed | FailureKind::Canceled => RUN_FAILED_LABEL,
+    };
+    push.push_failure(label, &failure.message, Activity::General);
+}
 
 /// The server's Host, which finds its agents through `prompts`.
 /// `registry` holds the Gateway that each tool call of a library Plugin
@@ -115,11 +372,11 @@ fn server_host(
 /// the mcp Pack refuses a malformed entry on its own, and the other
 /// servers still connect.
 fn read_mcp_servers(setting: Option<&Path>) -> Value {
-    let none = || Value::Object(serde_json::Map::new());
+    let none = || Value::Object(Map::new());
     let Some(path) = setting else {
         return none();
     };
-    let text = match std::fs::read_to_string(path) {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return none(),
         Err(error) => {
@@ -193,7 +450,7 @@ fn with_plugins(
     plugins: Option<&Path>,
 ) -> Arc<Host> {
     let mut builder = Host::builder(prompts).with_resources(resources);
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+    if let Ok(runtime) = Handle::try_current() {
         builder =
             builder.with_rust_plugin(move |packs| plugin_mcp::install(packs, servers, runtime));
     }
@@ -246,7 +503,7 @@ pub struct PluginListing {
 /// Returns the I/O error when `directory` cannot be read, as when it does
 /// not exist.
 pub fn list_plugin_dir(directory: &Path) -> io::Result<PluginListing> {
-    let _ = std::fs::read_dir(directory)?;
+    let _ = fs::read_dir(directory)?;
     let mut packs = PackRegistry::new();
     // A listing only loads and unloads the Plugins, so it offers them
     // empty resources.
@@ -309,25 +566,22 @@ fn reachable_gateway(registry: &Registry) -> Option<(GatewayEndpoint, SecretStri
 }
 
 /// The Host finder over the agents folder at `agents_path`: the source
-/// `load_agent` reads for each name, or its refusal as [`agent_error`].
-/// It comes inside an `Arc`, as a Host's builder takes its finder.
+/// `load_agent` reads for each name, or its refusal mapped to
+/// [`ErrorCode::NotFound`] for unknown agents and [`ErrorCode::Io`] for
+/// unreadable sources. It comes inside an `Arc`, as a Host's builder
+/// takes its finder.
 fn agent_finder(agents_path: PathBuf) -> Arc<dyn PromptFinder> {
     Arc::new(move |name: &str| {
         load_agent(&agents_path, name)
             .map(|(_file, source)| source)
-            .map_err(|refusal| agent_error(&refusal))
+            .map_err(|refusal| {
+                let code = match refusal {
+                    LaunchError::UnknownAgent { .. } => ErrorCode::NotFound,
+                    _ => ErrorCode::Io,
+                };
+                Error::new(code, refusal.to_string(), code.prose())
+            })
     })
-}
-
-/// The Host finder's failure for an agent `load_agent` refused: the
-/// refusal's display text, under `NotFound` for an agent discovery does
-/// not list and `Io` for one whose source cannot be read.
-fn agent_error(refusal: &LaunchError) -> Error {
-    let code = match refusal {
-        LaunchError::UnknownAgent { .. } => ErrorCode::NotFound,
-        _ => ErrorCode::Io,
-    };
-    Error::new(code, refusal.to_string(), code.prose())
 }
 
 /// The server's launcher of agent conversations: discovery, launch,
@@ -452,44 +706,34 @@ impl AgentSessions {
             })?;
         let conversation = self.inner.conversations.open(name);
         let receivers = Receivers::subscribe(&conversation);
-        status::spawn_reporter(
+        spawn_reporter(
             &conversation,
             self.inner.registry.push(),
             self.inner.backoff.clone(),
         );
-        tokio::spawn(self.clone().drive(conversation.clone()));
+        let sessions = self.clone();
+        let run_conversation = conversation.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = run_conversation.closing() => {}
+                () = sessions.inner.broker.chat_model_ready() => {}
+            }
+            let recorder = run_conversation
+                .recorder(sessions.inner.recorder.for_agent(run_conversation.agent()));
+            let setup = RunSetup::new(recorder, sessions.inner.broker.clone(), TokioTimer)
+                .vfs(run_vfs())
+                .has_user(true)
+                .streaming(live_pieces(run_conversation.clone()));
+            let setup = with_host_state(&sessions.inner.registry, setup);
+            run_conversation
+                .run(
+                    Arc::clone(&sessions.inner.host),
+                    run_conversation.agent(),
+                    setup,
+                )
+                .await;
+        });
         Ok((conversation, receivers))
-    }
-
-    /// Runs `conversation`'s one run of its agent. The setup's selected
-    /// model is read once the menu's catalog holds a chat-capable model,
-    /// so a pick made while the catalog was empty is the one the run
-    /// binds; a close during that wait ends the run before it begins.
-    async fn drive(self, conversation: Conversation) {
-        tokio::select! {
-            () = conversation.closing() => {}
-            () = self.inner.broker.chat_model_ready() => {}
-        }
-        let setup = with_host_state(&self.inner.registry, self.setup_for(&conversation));
-        conversation
-            .run(Arc::clone(&self.inner.host), conversation.agent(), setup)
-            .await;
-    }
-
-    /// The setup of `conversation`'s run before the Host state is read:
-    /// its recorder tee over a run-log handle naming its agent, the
-    /// server's inference broker, the stock tokio timer, its filesystem, a
-    /// user, since every conversation has an operator, and the streaming
-    /// callback that publishes each live piece into the conversation.
-    fn setup_for(&self, conversation: &Conversation) -> RunSetup {
-        let recorder = conversation.recorder(self.inner.recorder.for_agent(conversation.agent()));
-        // The broker is a handle, and the setup owns one. The callback is
-        // `'static`, and the caller still needs the conversation to run
-        // the run, so the callback takes a handle to it.
-        RunSetup::new(recorder, self.inner.broker.clone(), TokioTimer)
-            .vfs(language_guide::run_vfs())
-            .has_user(true)
-            .streaming(live_pieces(conversation.clone()))
     }
 
     /// The running conversation with this id, when one exists: how a
@@ -519,13 +763,11 @@ impl AgentSessions {
 /// own round into `conversation`, under the round's id. It sends on the
 /// conversation's own broadcast and returns, and it calls nothing of the
 /// Harness.
-fn live_pieces(
-    conversation: Conversation,
-) -> impl Fn(Round, runvil::harness::Delta) + Send + Sync + 'static {
+fn live_pieces(conversation: Conversation) -> impl Fn(Round, HarnessDelta) + Send + Sync + 'static {
     move |round, piece| {
         let (kind, content) = match piece {
-            runvil::harness::Delta::Text(text) => (DeltaKind::Text, text),
-            runvil::harness::Delta::Reasoning(text) => (DeltaKind::Reasoning, text),
+            HarnessDelta::Text(text) => (DeltaKind::Text, text),
+            HarnessDelta::Reasoning(text) => (DeltaKind::Reasoning, text),
             // The enum is non-exhaustive across the crate seam; any other
             // piece has no delta kind and stays unshown.
             _ => return,

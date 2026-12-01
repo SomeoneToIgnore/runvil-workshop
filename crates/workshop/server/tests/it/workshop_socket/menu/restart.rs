@@ -1,19 +1,13 @@
-//! The sidecar restart sequence of a `switch_profile` event: a selection
-//! the gateway must restart to load shuts the supervised sidecar down,
-//! waits for the supervisor's replacement generation, and refreshes
-//! through it; a LAN gateway settles with the restart notice instead;
-//! a replacement that never appears fails within the bound.
+//! The sidecar restart sequence of a `switch_profile` event and LAN
+//! deferred-restart notices.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use futures_util::SinkExt;
-use tokio_tungstenite::tungstenite;
+use axum::routing::post;
+use serde_json::{Value, json};
 
 use workshop_server::fixtures::{
     ValidatedGateway, gateway_updater, replace_gateway, run_validated_gateway_fixture_process,
@@ -21,43 +15,26 @@ use workshop_server::fixtures::{
 };
 use workshop_server::{AppState, ResolvedGateway};
 
-use crate::common::{serve_router, spawn_gateway, test_config};
+use crate::common::{JsonSocket, serve_router, spawn_gateway, test_config};
 
-use super::super::{frames_until, spawn_session_server};
-use super::{busy_frames, failed_switch_frames, profile_routes, recording_switch, switching};
+use super::super::spawn_session_server;
+use super::{
+    MENU_WAIT, busy_frames, collect_until, ensure_frame, failed_switch_frames, profile_gateway,
+    profile_routes, recording_switch, seed_profiles, seed_ready_menu, switching,
+};
 
-/// The bearer the sidecar fixture expects and the workshop presents.
 const SIDECAR_KEY: &str = "sidecar-key";
-
-/// How long the fixture may take to report the shutdown request.
 const SHUTDOWN_OBSERVATION: Duration = Duration::from_secs(10);
 
-/// The named child-process half of [`ValidatedGateway`]: the fixture
-/// spawns a copy of this test binary with this test's name, which
-/// `spawn_sidecar_server` derives from this module's path.
 #[test]
 #[ignore = "runs only as a named child process"]
 fn validated_gateway_fixture_process() {
     run_validated_gateway_fixture_process();
 }
 
-/// A gateway API mock that dies with the switch: the selection answers
-/// `restart_required: true` and flips `dead`, after which every other
-/// route answers 503, so a catalog or status read against the old
-/// generation after the shutdown would fail loudly.
 fn dying_sidecar_api() -> Router {
     let dead = Arc::new(AtomicBool::new(false));
-    let unless_dead = |dead: &Arc<AtomicBool>, body: serde_json::Value| -> Response {
-        if dead.load(Ordering::Relaxed) {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        } else {
-            axum::Json(body).into_response()
-        }
-    };
     let on_switch = Arc::clone(&dead);
-    let on_status = Arc::clone(&dead);
-    let on_profiles = Arc::clone(&dead);
-    let on_models = Arc::clone(&dead);
     Router::new()
         .route(
             "/admin/switch-profile",
@@ -65,73 +42,29 @@ fn dying_sidecar_api() -> Router {
                 let dead = Arc::clone(&on_switch);
                 async move {
                     dead.store(true, Ordering::Relaxed);
-                    axum::Json(serde_json::json!({"profile": "beta", "restart_required": true}))
+                    axum::Json(json!({"profile": "beta", "restart_required": true}))
                 }
             }),
         )
-        .route(
-            "/admin/status",
-            get(move || {
-                let dead = Arc::clone(&on_status);
-                async move { unless_dead(&dead, serde_json::json!({"profile": "main"})) }
-            }),
-        )
-        .route(
-            "/admin/profiles",
-            get(move || {
-                let dead = Arc::clone(&on_profiles);
-                async move { unless_dead(&dead, serde_json::json!({"profiles": ["main", "beta"]})) }
-            }),
-        )
-        .route(
-            "/v1/models",
-            get(move || {
-                let dead = Arc::clone(&on_models);
-                async move {
-                    unless_dead(
-                        &dead,
-                        serde_json::json!({"object": "list", "data": [
-                            {"id": "model-before-restart", "object": "model"}
-                        ]}),
-                    )
-                }
-            }),
-        )
+        .merge(profile_gateway(
+            Some("main"),
+            json!([{"id": "model-before-restart", "object": "model"}]),
+            Some(dead),
+        ))
 }
 
-/// The relaunched sidecar's API: it serves `beta` and a catalog that
-/// only it can have produced.
 fn relaunched_sidecar_api() -> Router {
-    Router::new()
-        .route(
-            "/admin/status",
-            get(|| async { axum::Json(serde_json::json!({"profile": "beta"})) }),
-        )
-        .route(
-            "/admin/profiles",
-            get(|| async { axum::Json(serde_json::json!({"profiles": ["main", "beta"]})) }),
-        )
-        .route(
-            "/v1/models",
-            get(|| async {
-                axum::Json(serde_json::json!({"object": "list", "data": [
-                    {"id": "model-after-restart", "object": "model"}
-                ]}))
-            }),
-        )
+    profile_gateway(
+        Some("beta"),
+        json!([{"id": "model-after-restart", "object": "model"}]),
+        None,
+    )
 }
 
-/// A workshop server whose gateway snapshot is a supervised sidecar: the
-/// validated identity (shutdown authority) is the named fixture process,
-/// and the API surface is the mock at `api_url`. Returns the `/ws` URL,
-/// the state directory, the shared state, and the fixture for shutdown
-/// observation.
 async fn spawn_sidecar_server(
     api_url: &str,
     restart_bound: Option<Duration>,
 ) -> (String, tempfile::TempDir, AppState, ValidatedGateway) {
-    // libtest names a test by its path below the crate root, so the
-    // binary's own name (`it`) is dropped from `module_path!()`.
     let module = module_path!()
         .split_once("::")
         .map_or(module_path!(), |(_, rest)| rest);
@@ -153,105 +86,63 @@ async fn spawn_sidecar_server(
     (format!("{base}/ws"), state_dir, state, gateway)
 }
 
-/// Waits off the executor for the fixture to report the shutdown
-/// request, handing the fixture back.
 async fn observe_shutdown(mut gateway: ValidatedGateway) -> (ValidatedGateway, bool) {
     tokio::task::spawn_blocking(move || {
         let hit = gateway.received_shutdown(SHUTDOWN_OBSERVATION);
         (gateway, hit)
     })
     .await
-    .expect("the observation thread completes")
+    .expect("observation thread completes")
 }
 
 #[tokio::test]
 async fn a_sidecar_restart_climbs_the_ladder_and_refreshes_through_the_replacement() {
     let dying_url = spawn_gateway(dying_sidecar_api()).await;
     let (url, _state_dir, state, gateway) = spawn_sidecar_server(&dying_url, None).await;
-    state.menu().set_gateway_reachable(true);
-    state.menu().set_profiles(
-        vec!["main".to_string(), "beta".to_string()],
-        Some("main".to_string()),
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .expect("connect to /ws");
+    seed_profiles(&state, Some("main"));
+    let mut socket = JsonSocket::connect(&url).await;
 
-    let switch = serde_json::json!({"type": "switch_profile", "name": "beta"}).to_string();
     socket
-        .send(tungstenite::Message::Text(switch.into()))
-        .await
-        .expect("the switch frame is sent");
-    // The pending snapshot and the busy frame both precede the shutdown;
-    // the shutdown observation below is the sync point for the restart.
-    let mut frames = frames_until(&mut socket, |frame| {
-        frame["type"] == "workbench" && frame["switching"] == "beta"
+        .send_json(&json!({"type": "switch_profile", "name": "beta"}))
+        .await;
+    let mut frames = collect_until(&mut socket, |f| {
+        f["type"] == "workbench" && f["switching"] == "beta"
     })
     .await;
-    let pending = frames.last().expect("the pending snapshot was pushed");
-    assert_eq!(
-        pending["switch_in_flight"], true,
-        "the switch is marked in flight while the sequence runs: {pending}"
-    );
+    assert_eq!(frames.last().expect("pending")["switch_in_flight"], true);
 
     let (_gateway, shutdown_hit) = observe_shutdown(gateway).await;
-    assert!(
-        shutdown_hit,
-        "the sequence posts the authenticated shutdown to the sidecar identity"
-    );
+    assert!(shutdown_hit, "authenticated shutdown posted to sidecar");
 
-    // The supervisor's relaunch: a higher generation at a different
-    // port, serving the selected profile.
     let relaunched_url = spawn_gateway(relaunched_sidecar_api()).await;
-    assert_ne!(
-        relaunched_url, dying_url,
-        "the replacement binds a fresh port"
-    );
+    assert_ne!(relaunched_url, dying_url);
     replace_gateway(&gateway_updater(&state), &relaunched_url, SIDECAR_KEY)
-        .expect("the replacement generation publishes");
+        .expect("replacement generation publishes");
 
     frames.extend(
-        frames_until(&mut socket, |frame| {
-            frame["type"] == "workbench"
-                && frame["switching"].is_null()
-                && frame["active"] == "beta"
+        collect_until(&mut socket, |f| {
+            f["type"] == "workbench" && f["switching"].is_null() && f["active"] == "beta"
         })
         .await,
     );
-    assert_eq!(
-        busy_frames(&frames),
-        [switching("\"beta\"")],
-        "one busy frame holds the bar up across the whole restart sequence"
-    );
+    assert_eq!(busy_frames(&frames), [switching("\"beta\"")]);
     let catalog = frames
         .iter()
-        .find(|frame| frame["type"] == "models")
-        .expect("the refetched catalog arrives as a models frame");
+        .find(|f| f["type"] == "models")
+        .expect("refetched catalog arrives");
     assert_eq!(
         catalog["models"],
-        serde_json::json!([{"id": "model-after-restart", "object": "model"}]),
-        "the catalog refresh hits the replacement port, never the dead one"
+        json!([{"id": "model-after-restart", "object": "model"}])
     );
-    let settled = frames.last().expect("the settled snapshot is last");
-    assert_eq!(
-        settled["selected"], "model-after-restart",
-        "the settled snapshot selects from the replacement's catalog"
-    );
+    let settled = frames.last().expect("settled snapshot is last");
+    assert_eq!(settled["selected"], "model-after-restart");
     assert_eq!(settled["chat_ready"], true);
-    assert_eq!(
-        settled["switch_in_flight"], false,
-        "the completed switch clears the in-flight mark"
-    );
-    if !frames
-        .iter()
-        .any(|frame| frame["type"] == "status" && frame["label"] == "Ready")
-    {
-        frames_until(&mut socket, |frame| {
-            frame["type"] == "status" && frame["label"] == "Ready"
-        })
-        .await;
-    }
-    socket.close(None).await.expect("close the socket");
+    assert_eq!(settled["switch_in_flight"], false);
+    ensure_frame(&mut socket, &mut frames, |f| {
+        f["type"] == "status" && f["label"] == "Ready"
+    })
+    .await;
+    socket.close().await;
 }
 
 #[tokio::test]
@@ -259,195 +150,149 @@ async fn a_replacement_that_never_appears_fails_within_the_bound() {
     let dying_url = spawn_gateway(dying_sidecar_api()).await;
     let (url, _state_dir, state, gateway) =
         spawn_sidecar_server(&dying_url, Some(Duration::from_millis(600))).await;
-    state.menu().set_gateway_reachable(true);
-    state.menu().set_profiles(
-        vec!["main".to_string(), "beta".to_string()],
-        Some("main".to_string()),
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .expect("connect to /ws");
+    seed_profiles(&state, Some("main"));
+    let mut socket = JsonSocket::connect(&url).await;
 
-    let switch = serde_json::json!({"type": "switch_profile", "name": "beta"}).to_string();
     socket
-        .send(tungstenite::Message::Text(switch.into()))
-        .await
-        .expect("the switch frame is sent");
-    frames_until(&mut socket, |frame| {
-        frame["type"] == "status" && frame["busy"] == true
-    })
-    .await;
+        .send_json(&json!({"type": "switch_profile", "name": "beta"}))
+        .await;
+    socket
+        .recv_until(MENU_WAIT, |f| f["type"] == "status" && f["busy"] == true)
+        .await;
     let (_gateway, shutdown_hit) = observe_shutdown(gateway).await;
-    assert!(shutdown_hit, "the shutdown went out before the wait began");
+    assert!(shutdown_hit, "shutdown went out before the wait began");
 
-    let frames = frames_until(&mut socket, |frame| {
-        frame["type"] == "status" && frame["severity"] == "error"
-    })
-    .await;
-    let failure = frames.last().expect("the failure status is last");
+    let failure = socket
+        .recv_until(MENU_WAIT, |f| {
+            f["type"] == "status" && f["severity"] == "error"
+        })
+        .await;
     assert_eq!(failure["label"], "Profile switch failed");
     assert_eq!(
-        failure["description"], "gateway did not return after restart",
-        "the timeout names the missing replacement"
+        failure["description"],
+        "gateway did not return after restart"
     );
-    let restored = frames_until(&mut socket, |frame| {
-        frame["type"] == "workbench" && frame["switching"].is_null()
-    })
-    .await;
-    let restored = restored.last().expect("the restored snapshot is last");
-    assert_eq!(
-        restored["active"], "main",
-        "the menu keeps the last known profile after a failed restart"
-    );
-    socket.close(None).await.expect("close the socket");
+    let restored = socket
+        .recv_until(MENU_WAIT, |f| {
+            f["type"] == "workbench" && f["switching"].is_null()
+        })
+        .await;
+    assert_eq!(restored["active"], "main");
+    socket.close().await;
 }
 
 #[tokio::test]
 async fn a_sidecar_that_cannot_take_its_shutdown_fails_the_switch() {
     let dying_url = spawn_gateway(dying_sidecar_api()).await;
     let (url, _state_dir, state, gateway) = spawn_sidecar_server(&dying_url, None).await;
-    // The validated identity outlives its process, so the shutdown
-    // request has no sidecar to reach.
     drop(gateway);
-    state.menu().set_gateway_reachable(true);
-    state.menu().set_profiles(
-        vec!["main".to_string(), "beta".to_string()],
-        Some("main".to_string()),
-    );
+    seed_profiles(&state, Some("main"));
     let (failure, restored) = failed_switch_frames(&url).await;
     assert!(
         failure["description"]
             .as_str()
-            .expect("the failure has a description")
+            .expect("failure description")
             .starts_with("the gateway did not accept its shutdown request: "),
-        "the failure names the refused shutdown: {failure}"
+        "{failure}"
     );
-    assert_eq!(
-        restored["active"], "main",
-        "the menu keeps the last known profile after a refused shutdown"
-    );
+    assert_eq!(restored["active"], "main");
 }
 
-#[tokio::test]
-async fn a_lan_gateway_that_needs_a_restart_settles_with_the_notice() {
-    let (switch, received) = recording_switch(Some("beta"), true);
-    let base_url = spawn_gateway(switch.merge(profile_routes(Some("main")))).await;
-    let (url, _state_dir, state) = spawn_session_server(&base_url).await;
-    state.catalog().publish(vec![serde_json::json!(
-        {"id": "test-model", "object": "model", "owned_by": "runvil"}
-    )]);
-    state.menu().set_gateway_reachable(true);
-    state.menu().set_profiles(
-        vec!["main".to_string(), "beta".to_string()],
-        Some("main".to_string()),
-    );
-    state
-        .menu()
-        .set_selected("test-model")
-        .expect("the id is in the catalog");
-    let (mut socket, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .expect("connect to /ws");
+struct DeferredNoticeCase {
+    label: &'static str,
+    initial_active: Option<&'static str>,
+    target: Option<&'static str>,
+    busy_target: &'static str,
+    expected_notice: &'static str,
+}
 
-    let switch = serde_json::json!({"type": "switch_profile", "name": "beta"}).to_string();
-    socket
-        .send(tungstenite::Message::Text(switch.into()))
-        .await
-        .expect("the switch frame is sent");
-    frames_until(&mut socket, |frame| {
-        frame["type"] == "workbench" && frame["switching"] == "beta"
-    })
-    .await;
-    let mut frames = frames_until(&mut socket, |frame| {
-        frame["type"] == "status" && frame["label"] == "Profile selected"
-    })
-    .await;
-    let notice = frames.last().expect("the notice is last");
-    assert_eq!(
-        notice["description"], "profile \"beta\" selected; restart the gateway to load it",
-        "a gateway the workshop does not supervise is restarted by hand"
-    );
-    assert_eq!(notice["severity"], "info", "the notice is not a failure");
-    assert_eq!(
-        busy_frames(&frames),
-        [switching("\"beta\"")],
-        "the bar goes busy once and the deferred notice ends it"
-    );
-    assert_eq!(
-        notice["busy"], false,
-        "the notice is the non-busy frame that rests the bar"
-    );
-    assert_eq!(
-        received.lock().expect("the recorder lock is healthy").len(),
-        1,
-        "the selection was persisted exactly once"
-    );
-    // Every frame read so far follows the pending snapshot, so a settled
-    // snapshot among them is the finish, not the connect-time replay.
-    let is_settled =
-        |frame: &serde_json::Value| frame["type"] == "workbench" && frame["switching"].is_null();
-    if !frames.iter().any(is_settled) {
-        frames.extend(frames_until(&mut socket, is_settled).await);
+const DEFERRED_NOTICE_CASES: &[DeferredNoticeCase] = &[
+    DeferredNoticeCase {
+        label: "named-profile-from-main",
+        initial_active: Some("main"),
+        target: Some("beta"),
+        busy_target: "\"beta\"",
+        expected_notice: "profile \"beta\" selected; restart the gateway to load it",
+    },
+    DeferredNoticeCase {
+        label: "no-profile-from-main",
+        initial_active: Some("main"),
+        target: None,
+        busy_target: "no profile",
+        expected_notice: "no profile selected; restart the gateway to unload the running profile",
+    },
+    DeferredNoticeCase {
+        label: "named-profile-from-none",
+        initial_active: None,
+        target: Some("beta"),
+        busy_target: "\"beta\"",
+        expected_notice: "profile \"beta\" selected; restart the gateway to load it",
+    },
+    DeferredNoticeCase {
+        label: "same-profile-from-main",
+        initial_active: Some("main"),
+        target: Some("main"),
+        busy_target: "\"main\"",
+        expected_notice: "profile \"main\" selected; restart the gateway to load it",
+    },
+    DeferredNoticeCase {
+        label: "no-profile-from-none",
+        initial_active: None,
+        target: None,
+        busy_target: "no profile",
+        expected_notice: "no profile selected; restart the gateway to unload the running profile",
+    },
+];
+
+#[tokio::test]
+async fn lan_gateway_deferred_restart_notices() {
+    for case in DEFERRED_NOTICE_CASES {
+        let label = case.label;
+        let (switch, received) = recording_switch(case.target, true);
+        let base_url = spawn_gateway(switch.merge(profile_routes(case.initial_active))).await;
+        let (url, _state_dir, state) = spawn_session_server(&base_url).await;
+        seed_ready_menu(&state, case.initial_active, true);
+        let mut socket = JsonSocket::connect(&url).await;
+
+        socket
+            .send_json(&json!({"type": "switch_profile", "name": case.target}))
+            .await;
+        let pending_frames = collect_until(&mut socket, |f| {
+            f["type"] == "workbench" && f["switch_in_flight"] == true
+        })
+        .await;
+        let mut post_pending = collect_until(&mut socket, |f| {
+            f["type"] == "status" && f["label"] == "Profile selected"
+        })
+        .await;
+        let notice = post_pending.last().expect("notice is last").clone();
+        assert_eq!(notice["description"], case.expected_notice, "{label}");
+        assert_eq!(notice["severity"], "info", "{label}");
+        assert_eq!(notice["busy"], false, "{label}");
+        let all_frames: Vec<Value> = pending_frames
+            .into_iter()
+            .chain(post_pending.iter().cloned())
+            .collect();
+        assert_eq!(
+            busy_frames(&all_frames),
+            [switching(case.busy_target)],
+            "{label}"
+        );
+        assert_eq!(
+            received.lock().expect("recorder lock").as_slice(),
+            [json!({"name": case.target})],
+            "{label}"
+        );
+
+        let settled = ensure_frame(&mut socket, &mut post_pending, |f| {
+            f["type"] == "workbench" && f["switch_in_flight"] == false
+        })
+        .await;
+        let expected_active = case
+            .initial_active
+            .map_or(Value::Null, |name| Value::String(name.to_owned()));
+        assert_eq!(settled["active"], expected_active, "{label}");
+        assert_eq!(settled["chat_ready"], true, "{label}");
+        socket.close().await;
     }
-    let settled = frames
-        .iter()
-        .find(|frame| is_settled(frame))
-        .expect("the settled snapshot was pushed");
-    assert_eq!(
-        settled["active"], "main",
-        "the running profile is unchanged until the operator restarts"
-    );
-    assert_eq!(
-        settled["chat_ready"], true,
-        "chat stays usable on the running profile"
-    );
-    socket.close(None).await.expect("close the socket");
-}
-
-#[tokio::test]
-async fn a_lan_gateway_deferring_no_profile_settles_with_the_unload_notice() {
-    let (switch, received) = recording_switch(None, true);
-    let base_url = spawn_gateway(switch.merge(profile_routes(Some("main")))).await;
-    let (url, _state_dir, state) = spawn_session_server(&base_url).await;
-    state.catalog().publish(vec![serde_json::json!(
-        {"id": "test-model", "object": "model", "owned_by": "runvil"}
-    )]);
-    state.menu().set_gateway_reachable(true);
-    state.menu().set_profiles(
-        vec!["main".to_string(), "beta".to_string()],
-        Some("main".to_string()),
-    );
-    state
-        .menu()
-        .set_selected("test-model")
-        .expect("the id is in the catalog");
-    let (mut socket, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .expect("connect to /ws");
-
-    let switch = serde_json::json!({"type": "switch_profile", "name": null}).to_string();
-    socket
-        .send(tungstenite::Message::Text(switch.into()))
-        .await
-        .expect("the switch frame is sent");
-    let frames = frames_until(&mut socket, |frame| {
-        frame["type"] == "status" && frame["label"] == "Profile selected"
-    })
-    .await;
-    let notice = frames.last().expect("the notice is last");
-    assert_eq!(
-        notice["description"],
-        "no profile selected; restart the gateway to unload the running profile",
-        "the null selection reads as its own sentence, not as a profile named \"no profile\""
-    );
-    assert_eq!(notice["severity"], "info", "the notice is not a failure");
-    assert_eq!(
-        received
-            .lock()
-            .expect("the recorder lock is healthy")
-            .as_slice(),
-        [serde_json::json!({"name": null})],
-        "the null selection reached the gateway exactly once"
-    );
-    socket.close(None).await.expect("close the socket");
 }

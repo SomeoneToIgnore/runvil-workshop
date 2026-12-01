@@ -9,6 +9,7 @@
 //! keeps the default deny.
 
 use anyhow::Context as _;
+use tauri::WebviewWindow;
 use webkit2gtk::{
     PermissionRequestExt as _, SettingsExt as _, UserMediaPermissionRequest, WebViewExt as _,
     glib::Cast as _,
@@ -21,7 +22,7 @@ use webkit2gtk::{
 /// Returns an error when the closure cannot be dispatched to the webview's
 /// thread; the caller logs it and the mic stays unavailable, nothing else
 /// breaks.
-pub(crate) fn grant_media_permissions(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+pub(crate) fn grant_media_permissions(window: &WebviewWindow) -> anyhow::Result<()> {
     window
         .with_webview(|webview| {
             let webview = webview.inner();

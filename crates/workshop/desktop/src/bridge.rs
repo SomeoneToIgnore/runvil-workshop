@@ -27,10 +27,10 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use anyhow::Context as _;
+use tauri::WebviewWindow;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-    COREWEBVIEW2_PERMISSION_STATE_ALLOW, ICoreWebView2, ICoreWebView2File,
-    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Settings3,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, ICoreWebView2File, ICoreWebView2Settings3,
     ICoreWebView2WebMessageReceivedEventArgs, ICoreWebView2WebMessageReceivedEventArgs2,
 };
 use webview2_com::{PermissionRequestedEventHandler, WebMessageReceivedEventHandler, take_pwstr};
@@ -53,80 +53,82 @@ const DROP_MESSAGE: &str = "workspace-drop";
 /// Returns an error when the webview dispatch or a COM subscription fails;
 /// the caller logs it and Explorer drops plus the mic grant degrade,
 /// nothing else.
-pub(crate) fn attach(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+pub(crate) fn attach(window: &WebviewWindow) -> anyhow::Result<()> {
     let window_for_handler = window.clone();
     let (tx, rx) = mpsc::channel();
     window
         .with_webview(move |webview| {
-            let _ = tx.send(attach_handlers(&webview, window_for_handler));
+            let result = (|| -> windows_core::Result<()> {
+                let controller = webview.controller();
+                // SAFETY: `controller` is the live controller of this window's webview,
+                // called on the webview's own thread (with_webview guarantees it), and
+                // the generated out-param write is valid by construction.
+                let core = unsafe { controller.CoreWebView2()? };
+
+                // WebView2's built-in keyboard shortcuts (Ctrl+=, Ctrl+-, F5, Ctrl+U,
+                // etc.) race the app's JS keydown handler. Disabling them here makes
+                // the JS handler in shortcuts.ts the sole zoom path.
+                // SAFETY: `core` is the live interface supplied by the webview controller,
+                // and this call runs on that webview's thread.
+                let settings = unsafe { core.Settings()? };
+                let settings3: ICoreWebView2Settings3 = settings.cast()?;
+                // SAFETY: `settings3` was queried from the live settings interface and is
+                // called on the owning webview thread.
+                unsafe { settings3.SetAreBrowserAcceleratorKeysEnabled(false)? };
+
+                // Forward the real OS paths of a `workspace-drop` message's attached `File`
+                // objects into the page's grant flow. The dispatch is queued onto the next
+                // event-loop turn, never run inside the callback: on a real Explorer drop
+                // the message can arrive with the OLE drop still on the UI thread's stack,
+                // and eval'ing into the page from inside the callback is the reentrancy
+                // that hangs the app (WebView2Feedback #2498/#3559).
+                let mut token = 0_i64;
+                let drop_handler =
+                    WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        handle_web_message(&args, |paths| {
+                            let dispatch_window = window_for_handler.clone();
+                            if let Err(error) = window_for_handler.run_on_main_thread(move || {
+                                dispatch_file_drop(&dispatch_window, &paths);
+                            }) {
+                                eprintln!("could not queue the file-drop dispatch: {error}");
+                            }
+                        });
+                        Ok(())
+                    }));
+                // SAFETY: `core` is live on its owning thread, `drop_handler` outlives the
+                // subscription (the webview holds it), and `token` is a valid out-pointer
+                // to a stack local.
+                unsafe { core.add_WebMessageReceived(&drop_handler, &raw mut token)? };
+
+                // Grant the microphone automatically. Every other permission kind returns
+                // without a `SetState` call, keeping WebView2's default handling.
+                let permission_handler =
+                    PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                        // SAFETY: `args` is the live event argument WebView2 handed the handler,
+                        // and `kind` is a valid out-pointer to a stack local.
+                        unsafe { args.PermissionKind(&raw mut kind) }?;
+                        if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                            // SAFETY: `args` is live as above.
+                            unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW) }?;
+                        }
+                        Ok(())
+                    }));
+                // SAFETY: same preconditions as the drop subscription above.
+                unsafe { core.add_PermissionRequested(&permission_handler, &raw mut token) }
+            })();
+            let _ = tx.send(result);
         })
         .context("dispatch the bridge attach to the webview thread")?;
     rx.recv()
         .context("the webview bridge attach did not answer")?
         .context("attach the WebView2 bridge")
-}
-
-/// The COM subscriptions, run on the thread that owns the webview.
-fn attach_handlers(
-    webview: &tauri::webview::PlatformWebview,
-    window: tauri::WebviewWindow,
-) -> windows_core::Result<()> {
-    let controller = webview.controller();
-    // SAFETY: `controller` is the live controller of this window's webview,
-    // called on the webview's own thread (with_webview guarantees it), and
-    // the generated out-param write is valid by construction.
-    let core = unsafe { controller.CoreWebView2()? };
-    disable_browser_accelerator_keys(&core)?;
-    attach_drop_bridge(&core, window)?;
-    attach_permission_grant(&core)?;
-    Ok(())
-}
-
-/// WebView2's built-in keyboard shortcuts (Ctrl+=, Ctrl+-, F5, Ctrl+U,
-/// etc.) race the app's JS keydown handler. Disabling them here makes
-/// the JS handler in shortcuts.ts the sole zoom path.
-fn disable_browser_accelerator_keys(core: &ICoreWebView2) -> windows_core::Result<()> {
-    // SAFETY: `core` is the live interface supplied by the webview controller,
-    // and this call runs on that webview's thread.
-    let settings = unsafe { core.Settings()? };
-    let settings3: ICoreWebView2Settings3 = settings.cast()?;
-    // SAFETY: `settings3` was queried from the live settings interface and is
-    // called on the owning webview thread.
-    unsafe { settings3.SetAreBrowserAcceleratorKeysEnabled(false) }
-}
-
-/// The drop half: forward the real OS paths of a `workspace-drop`
-/// message's attached `File` objects into the page's grant flow. The
-/// dispatch is queued onto the next event-loop turn, never run inside
-/// the callback: on a real Explorer drop the message can arrive with
-/// the OLE drop still on the UI thread's stack, and eval'ing into the
-/// page from inside the callback is the reentrancy that hangs the app
-/// (WebView2Feedback #2498/#3559).
-fn attach_drop_bridge(
-    core: &ICoreWebView2,
-    window: tauri::WebviewWindow,
-) -> windows_core::Result<()> {
-    let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else {
-            return Ok(());
-        };
-        let window = window.clone();
-        handle_web_message(&args, move |paths| {
-            let queued = window.run_on_main_thread({
-                let window = window.clone();
-                move || dispatch_file_drop(&window, &paths)
-            });
-            if let Err(error) = queued {
-                eprintln!("could not queue the file-drop dispatch: {error}");
-            }
-        });
-        Ok(())
-    }));
-    let mut token = 0_i64;
-    // SAFETY: `core` is live on its owning thread, `handler` outlives the
-    // subscription (the webview holds it), and `token` is a valid out-pointer
-    // to a stack local.
-    unsafe { core.add_WebMessageReceived(&handler, &raw mut token) }
 }
 
 /// Handles one web message: when it is the drop message with file
@@ -144,35 +146,6 @@ fn handle_web_message(
             defer(paths);
         }
     }
-}
-
-/// The permission half: grant the microphone automatically. Every other
-/// permission kind returns without a `SetState` call, keeping WebView2's
-/// default handling.
-fn attach_permission_grant(core: &ICoreWebView2) -> windows_core::Result<()> {
-    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else {
-            return Ok(());
-        };
-        grant_microphone(&args)
-    }));
-    let mut token = 0_i64;
-    // SAFETY: same preconditions as the drop subscription above.
-    unsafe { core.add_PermissionRequested(&handler, &raw mut token) }
-}
-
-/// Answers one permission request: allow for the microphone, default
-/// handling for everything else.
-fn grant_microphone(args: &ICoreWebView2PermissionRequestedEventArgs) -> windows_core::Result<()> {
-    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-    // SAFETY: `args` is the live event argument WebView2 handed the handler,
-    // and `kind` is a valid out-pointer to a stack local.
-    unsafe { args.PermissionKind(&raw mut kind) }?;
-    if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
-        // SAFETY: `args` is live as above.
-        unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW) }?;
-    }
-    Ok(())
 }
 
 /// The message's string payload, or `None` when the message is not a
@@ -341,94 +314,86 @@ mod tests {
         FakeArgs { message, objects }.into()
     }
 
-    /// A fake file attachment, as the plain IUnknown the collection holds.
-    fn file_object(path: &'static str) -> IUnknown {
-        let file = ICoreWebView2File::from(FakeFile { path });
-        match file.cast() {
-            Ok(unknown) => unknown,
-            Err(error) => panic!("a file must cast to IUnknown: {error}"),
+    // `Some(path)` is a file attachment; `None` is a non-file COM attachment.
+    type Case = (
+        &'static str,
+        Option<&'static str>,
+        &'static [Option<&'static str>],
+        &'static [&'static str],
+        bool,
+    );
+
+    const CASES: &[Case] = &[
+        (
+            "drop with files",
+            Some(DROP_MESSAGE),
+            &[
+                Some(r"C:\Users\Vinnie\Documents\project"),
+                Some(r"D:\src\notes.md"),
+            ],
+            &[r"C:\Users\Vinnie\Documents\project", r"D:\src\notes.md"],
+            true,
+        ),
+        (
+            "drop skips non-file",
+            Some(DROP_MESSAGE),
+            &[None, Some(r"C:\only\this\one.txt")],
+            &[r"C:\only\this\one.txt"],
+            true,
+        ),
+        (
+            "drop only non-file",
+            Some(DROP_MESSAGE),
+            &[None],
+            &[],
+            false,
+        ),
+        ("drop empty", Some(DROP_MESSAGE), &[], &[], false),
+        (
+            "other message",
+            Some("other-message"),
+            &[Some(r"D:\src\notes.md")],
+            &[r"D:\src\notes.md"],
+            false,
+        ),
+        (
+            "non-string with file",
+            None,
+            &[Some(r"D:\src\notes.md")],
+            &[r"D:\src\notes.md"],
+            false,
+        ),
+        ("non-string empty", None, &[], &[], false),
+    ];
+
+    fn attachment_object(path: Option<&'static str>) -> IUnknown {
+        match path {
+            Some(path) => ICoreWebView2File::from(FakeFile { path })
+                .cast()
+                .unwrap_or_else(|e| panic!("file casts to IUnknown: {e}")),
+            None => ICoreWebView2ObjectCollectionView::from(FakeObjects {
+                objects: Vec::new(),
+            })
+            .cast()
+            .unwrap_or_else(|e| panic!("collection casts to IUnknown: {e}")),
         }
     }
 
     #[test]
-    fn the_drop_message_string_is_read_back() {
-        let args = args_with(Some(DROP_MESSAGE), Vec::new());
-        assert_eq!(message_string(&args).as_deref(), Some(DROP_MESSAGE));
-    }
-
-    #[test]
-    fn a_non_string_message_reads_as_none() {
-        let args = args_with(None, Vec::new());
-        assert_eq!(message_string(&args), None);
-    }
-
-    #[test]
-    fn file_attachments_become_their_os_paths() {
-        let files = vec![
-            file_object(r"C:\Users\Vinnie\Documents\project"),
-            file_object(r"D:\src\notes.md"),
-        ];
-        let args = args_with(Some(DROP_MESSAGE), files);
-        assert_eq!(
-            dropped_paths(&args),
-            vec![
-                PathBuf::from(r"C:\Users\Vinnie\Documents\project"),
-                PathBuf::from(r"D:\src\notes.md"),
-            ]
-        );
-    }
-
-    #[test]
-    fn non_file_attachments_are_skipped() {
-        // The collection object itself is included as a non-file IUnknown.
-        let not_a_file: IUnknown = ICoreWebView2ObjectCollectionView::from(FakeObjects {
-            objects: Vec::new(),
-        })
-        .cast()
-        .unwrap_or_else(|error| panic!("a collection must cast to IUnknown: {error}"));
-        let objects = vec![not_a_file, file_object(r"C:\only\this\one.txt")];
-        let args = args_with(Some(DROP_MESSAGE), objects);
-        assert_eq!(
-            dropped_paths(&args),
-            vec![PathBuf::from(r"C:\only\this\one.txt")]
-        );
-    }
-
-    #[test]
-    fn a_message_with_no_attachments_yields_no_paths() {
-        let args = args_with(Some(DROP_MESSAGE), Vec::new());
-        assert!(dropped_paths(&args).is_empty());
-    }
-
-    #[test]
-    fn a_drop_message_defers_its_paths() {
-        let args = args_with(
-            Some(DROP_MESSAGE),
-            vec![file_object(r"C:\Users\Vinnie\Documents\project")],
-        );
-        let (tx, rx) = std::sync::mpsc::channel();
-        handle_web_message(&args, move |paths| {
-            tx.send(paths).expect("the test channel is open");
-        });
-        assert_eq!(
-            rx.recv().expect("the drop's paths were deferred"),
-            vec![PathBuf::from(r"C:\Users\Vinnie\Documents\project")]
-        );
-    }
-
-    #[test]
-    fn a_non_drop_message_defers_nothing() {
-        let args = args_with(Some("other-message"), vec![file_object(r"D:\src\notes.md")]);
-        let called = std::cell::Cell::new(false);
-        handle_web_message(&args, |_| called.set(true));
-        assert!(!called.get());
-    }
-
-    #[test]
-    fn a_drop_message_with_no_files_defers_nothing() {
-        let args = args_with(Some(DROP_MESSAGE), Vec::new());
-        let called = std::cell::Cell::new(false);
-        handle_web_message(&args, |_| called.set(true));
-        assert!(!called.get());
+    fn web_message_handling_cases() {
+        for &(label, message, attachments, expected, defers) in CASES {
+            let objects = attachments.iter().copied().map(attachment_object).collect();
+            let args = args_with(message, objects);
+            assert_eq!(
+                message_string(&args).as_deref(),
+                message,
+                "{label}: message"
+            );
+            let expected: Vec<PathBuf> = expected.iter().map(PathBuf::from).collect();
+            assert_eq!(dropped_paths(&args), expected, "{label}: dropped_paths");
+            let mut deferred = None;
+            handle_web_message(&args, |paths| deferred = Some(paths));
+            assert_eq!(deferred, defers.then_some(expected), "{label}: deferred");
+        }
     }
 }

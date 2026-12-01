@@ -1,9 +1,13 @@
 //! Child-process protocol for the named local gateway fixture.
 
+use std::env;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::thread;
 
 use super::{CONTROL_ADDRESS_ENV, EXPECTED_KEY_ENV, INSTANCE_LEASE_RUN_DIR_ENV};
+use crate::discovery::GatewayInstanceLease;
 
 /// Serves health, bearer, and shutdown requests inside the named child.
 #[expect(
@@ -11,16 +15,16 @@ use super::{CONTROL_ADDRESS_ENV, EXPECTED_KEY_ENV, INSTANCE_LEASE_RUN_DIR_ENV};
     reason = "the isolated fixture process fails immediately with the failed invariant"
 )]
 pub(super) fn run() {
-    let Ok(control_address) = std::env::var(CONTROL_ADDRESS_ENV) else {
+    let Ok(control_address) = env::var(CONTROL_ADDRESS_ENV) else {
         return;
     };
-    let _instance_lease = std::env::var_os(INSTANCE_LEASE_RUN_DIR_ENV).map(|run_dir| {
-        crate::discovery::GatewayInstanceLease::try_acquire(std::path::Path::new(&run_dir))
+    let _instance_lease = env::var_os(INSTANCE_LEASE_RUN_DIR_ENV).map(|run_dir| {
+        GatewayInstanceLease::try_acquire(Path::new(&run_dir))
             .expect("acquire named fixture process lease")
             .expect("the named fixture is the process lease owner")
     });
     let expected_key =
-        std::env::var(EXPECTED_KEY_ENV).expect("the fixture child receives an expected key");
+        env::var(EXPECTED_KEY_ENV).expect("the fixture child receives an expected key");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind named fixture Gateway");
     let port = listener
         .local_addr()
@@ -37,7 +41,7 @@ pub(super) fn run() {
         let mut connection_control = control
             .try_clone()
             .expect("clone the fixture control connection");
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             while let Some(shutdown) = answer_request(&mut stream, expected_key.as_bytes()) {
                 if shutdown {
                     connection_control
@@ -87,41 +91,48 @@ fn has_bearer(request: &[u8], expected_key: &[u8]) -> bool {
     })
 }
 
-#[test]
-fn bearer_credentials_are_byte_exact_and_case_sensitive() {
-    let expected = b"CaseSensitive-Key";
-    assert!(has_bearer(
-        b"GET / HTTP/1.1\r\naUtHoRiZaTiOn: bEaReR CaseSensitive-Key\r\n\r\n",
-        expected
-    ));
+#[cfg(test)]
+mod tests {
+    use std::net::Shutdown;
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind credential regression");
-    let address = listener.local_addr().expect("read regression address");
-    let client = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(address).expect("connect credential regression");
-        stream
-            .write_all(
-                b"GET /protected HTTP/1.1\r\nAuthorization: Bearer casesensitive-key\r\n\r\n",
-            )
-            .expect("send wrong-case credential");
-        stream
-            .shutdown(std::net::Shutdown::Write)
-            .expect("finish fixture request");
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .expect("read fixture response");
-        response
-    });
-    let (mut server, _) = listener.accept().expect("accept credential regression");
-    assert!(
-        !answer_request(&mut server, expected).expect("the fixture answers the request"),
-        "an unauthorized request cannot report shutdown"
-    );
-    drop(server);
-    let response = client.join().expect("credential regression client joins");
-    assert!(
-        response.starts_with("HTTP/1.1 401 Unauthorized"),
-        "the shared fixture rejects a bearer that differs only by case: {response}"
-    );
+    use super::*;
+
+    #[test]
+    fn bearer_credentials_are_byte_exact_and_case_sensitive() {
+        let expected = b"CaseSensitive-Key";
+        assert!(has_bearer(
+            b"GET / HTTP/1.1\r\naUtHoRiZaTiOn: bEaReR CaseSensitive-Key\r\n\r\n",
+            expected
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind credential regression");
+        let address = listener.local_addr().expect("read regression address");
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).expect("connect credential regression");
+            stream
+                .write_all(
+                    b"GET /protected HTTP/1.1\r\nAuthorization: Bearer casesensitive-key\r\n\r\n",
+                )
+                .expect("send wrong-case credential");
+            stream
+                .shutdown(Shutdown::Write)
+                .expect("finish fixture request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read fixture response");
+            response
+        });
+        let (mut server, _) = listener.accept().expect("accept credential regression");
+        assert!(
+            !answer_request(&mut server, expected).expect("the fixture answers the request"),
+            "an unauthorized request cannot report shutdown"
+        );
+        drop(server);
+        let response = client.join().expect("credential regression client joins");
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "the shared fixture rejects a bearer that differs only by case: {response}"
+        );
+    }
 }

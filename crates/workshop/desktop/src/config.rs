@@ -13,10 +13,11 @@
 //! where the installer lays it out: beside Workshop on Windows, and
 //! inside Workshop's bundle on macOS and Linux.
 
+use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use workshop_server_api::Config;
+use workshop_server_api::{AgentsConfig, Config, GatewayConfig, ServerConfig, discovery};
 
 /// Canonical file name searched for at each candidate location.
 const CONFIG_FILE_NAME: &str = "workshop.toml";
@@ -43,18 +44,18 @@ const DESKTOP_BIND: &str = "127.0.0.1:0";
 /// Returns an error when a discovered file cannot be loaded or the
 /// executable or current directory cannot be determined.
 pub(crate) fn load() -> anyhow::Result<Config> {
-    let exe = std::env::current_exe().context("locate the executable")?;
+    let exe = env::current_exe().context("locate the executable")?;
     let exe_dir = exe
         .parent()
         .context("the executable has no parent directory")?;
-    let cwd = std::env::current_dir().context("locate the current directory")?;
-    let appimage = workshop_server_api::discovery::running_appimage(
+    let cwd = env::current_dir().context("locate the current directory")?;
+    let appimage = discovery::running_appimage(
         &exe,
-        std::env::var_os("APPIMAGE").as_deref(),
-        std::env::var_os("APPDIR").as_deref(),
+        env::var_os("APPIMAGE").as_deref(),
+        env::var_os("APPDIR").as_deref(),
     );
-    let plugins = workshop_server_api::discovery::installed_plugin_dir(&exe, appimage.as_deref());
-    let mut config = load_in(exe_dir, &cwd, std::env::home_dir().as_deref())?;
+    let plugins = discovery::installed_plugin_dir(&exe, appimage.as_deref());
+    let mut config = load_in(exe_dir, &cwd, env::home_dir().as_deref())?;
     name_plugin_dir(&mut config, plugins);
     Ok(config)
 }
@@ -64,16 +65,25 @@ pub(crate) fn load() -> anyhow::Result<Config> {
 /// candidate and anchoring the no-file default at the current directory,
 /// matching `Config::parse`'s anchor degradation.
 fn load_in(exe_dir: &Path, cwd: &Path, home: Option<&Path>) -> anyhow::Result<Config> {
-    let candidates = candidates_from(exe_dir, cwd, home);
-    match first_existing(&candidates) {
-        Some(path) => {
-            let mut config =
-                Config::load(&path).with_context(|| format!("load {}", path.display()))?;
-            shape_for_desktop(&mut config);
-            Ok(config)
-        }
-        None => Ok(default_config(home)),
+    if let Some(path) = candidates_from(exe_dir, cwd, home).find(|path| path.is_file()) {
+        let mut config = Config::load(&path).with_context(|| format!("load {}", path.display()))?;
+        DESKTOP_BIND.clone_into(&mut config.server.bind);
+        return Ok(config);
     }
+    let mut config = Config {
+        gateway: GatewayConfig {
+            base_url: String::new(),
+            api_key: String::new(),
+        },
+        server: ServerConfig {
+            bind: DESKTOP_BIND.to_owned(),
+            state_dir: PathBuf::new(),
+        },
+        agents: AgentsConfig::default(),
+    };
+    let anchor = home.map_or_else(|| PathBuf::from("."), profile_dir);
+    config.anchor_path_defaults(&anchor);
+    Ok(config)
 }
 
 /// Gives `config` the installation's Plugin directory, `installed`, unless
@@ -86,48 +96,23 @@ fn name_plugin_dir(config: &mut Config, installed: Option<PathBuf>) {
 
 /// Builds the candidate list in search order from the three base
 /// directories.
-fn candidates_from(exe_dir: &Path, cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = vec![exe_dir.join(CONFIG_FILE_NAME), cwd.join(CONFIG_FILE_NAME)];
-    if let Some(home) = home {
-        candidates.push(profile_dir(home).join(CONFIG_FILE_NAME));
-    }
-    candidates
-}
-
-/// Returns the first candidate path that exists, if any.
-fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|path| path.is_file()).cloned()
+fn candidates_from(
+    exe_dir: &Path,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> impl Iterator<Item = PathBuf> {
+    [
+        Some(exe_dir.join(CONFIG_FILE_NAME)),
+        Some(cwd.join(CONFIG_FILE_NAME)),
+        home.map(|home| profile_dir(home).join(CONFIG_FILE_NAME)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// The profile directory: `<home>/.runvil`.
 fn profile_dir(home: &Path) -> PathBuf {
     home.join(".runvil")
-}
-
-/// Forces the listener settings the desktop app owns onto a loaded config: the
-/// ephemeral loopback bind.
-fn shape_for_desktop(config: &mut Config) {
-    config.server.bind = DESKTOP_BIND.to_string();
-}
-
-/// The no-file configuration: no explicit gateway (endpoint resolution
-/// attaches through the gateway discovery file or fails plainly), with the
-/// state and agent prompt paths anchored at the profile directory.
-fn default_config(home: Option<&Path>) -> Config {
-    let mut config = Config {
-        gateway: workshop_server_api::GatewayConfig {
-            base_url: String::new(),
-            api_key: String::new(),
-        },
-        server: workshop_server_api::ServerConfig {
-            bind: DESKTOP_BIND.to_string(),
-            state_dir: PathBuf::new(),
-        },
-        agents: workshop_server_api::AgentsConfig::default(),
-    };
-    let anchor = home.map_or_else(|| PathBuf::from("."), profile_dir);
-    config.anchor_path_defaults(&anchor);
-    config
 }
 
 #[cfg(test)]
@@ -156,11 +141,12 @@ mod tests {
 
     #[test]
     fn candidates_are_ordered_exe_then_cwd_then_profile() {
-        let candidates = candidates_from(
+        let candidates: Vec<_> = candidates_from(
             Path::new("exe-dir"),
             Path::new("cwd-dir"),
             Some(Path::new("home-dir")),
-        );
+        )
+        .collect();
         assert_eq!(
             candidates,
             vec![
@@ -173,8 +159,8 @@ mod tests {
 
     #[test]
     fn a_missing_home_skips_the_profile_candidate() {
-        let candidates = candidates_from(Path::new("exe-dir"), Path::new("cwd-dir"), None);
-        assert_eq!(candidates.len(), 2, "no profile candidate without a home");
+        let candidates = candidates_from(Path::new("exe-dir"), Path::new("cwd-dir"), None).count();
+        assert_eq!(candidates, 2, "no profile candidate without a home");
     }
 
     #[test]

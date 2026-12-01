@@ -7,44 +7,16 @@ use workshop_support::{STATE_BUCKET_VALUE_CAP, StateBucketValue};
 
 use super::*;
 use crate::Workspace;
-use crate::workspace_file::ui_state_kv::UI_STATE_KEYS;
+use crate::test_support::{empty_contents, kv_row_count, reopen_contents, sample_values};
 
 /// A validated put of `text` under `key`, as the route builds one.
 fn bucket(key: &str, text: &str) -> StateBucketValue {
     StateBucketValue::new(key, &UI_STATE_KEYS, text.as_bytes()).expect("the fixture is a valid put")
 }
 
-/// A contents value with no grants, no window, and no ui state.
-fn bare_contents(name: &str) -> WorkspaceContents {
-    WorkspaceContents {
-        name: name.to_string(),
-        grants: Vec::new(),
-        window_state: None,
-        ui_state: empty_ui_state(),
-    }
-}
-
-/// Opens `path`, reads its ui state, and closes it again.
-async fn reopen_ui_state(path: &Path) -> BTreeMap<&'static str, Option<serde_json::Value>> {
-    let file = WorkspaceFile::open(path).await.expect("the file reopens");
-    let state = file.read_ui_state().await.expect("ui state reads");
-    file.close().await;
-    state
-}
-
-/// How many rows the kv table of the closed file at `path` holds.
-async fn kv_row_count(path: &Path) -> i64 {
-    let conn = open_database(path).await.expect("the closed file opens");
-    let mut rows = conn
-        .query("SELECT count(*) FROM kv", ())
-        .await
-        .expect("kv counts");
-    let row = rows
-        .next()
-        .await
-        .expect("the count row reads")
-        .expect("count yields one row");
-    row.get(0).expect("count is an integer")
+/// Writes a validated bucket value into `file`.
+async fn put_bucket(file: &WorkspaceFile, put: &StateBucketValue) -> Result<(), WorkspaceError> {
+    file.put_ui_state(put.key(), put.text().to_owned()).await
 }
 
 #[test]
@@ -60,26 +32,19 @@ fn the_allow_list_names_exactly_the_three_workspace_keys() {
 async fn each_allowed_key_round_trips_through_create_put_close_and_open() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("state.rvwork");
-    let file = WorkspaceFile::create(&path, &bare_contents("State"))
+    let file = WorkspaceFile::create(&path, &empty_contents("State"))
         .await
         .expect("creates");
-    let values = [
-        ("layout", json!({ "version": 3, "zones": { "tree": 240 } })),
-        ("tree", json!({ "expanded": ["C:\\projects\\zebra"] })),
-        (
-            "closed_editors",
-            json!({ "paths": ["C:\\projects\\zebra\\a.md"] }),
-        ),
-    ];
+    let values = sample_values();
 
     for (key, value) in &values {
-        file.put_ui_state(&bucket(key, &value.to_string()))
+        put_bucket(&file, &bucket(key, &value.to_string()))
             .await
             .expect("an allowed key writes");
     }
     file.close().await;
 
-    let state = reopen_ui_state(&path).await;
+    let state = reopen_contents(&path).await.ui_state;
     for (key, value) in &values {
         assert_eq!(
             state.get(key).cloned().flatten().as_ref(),
@@ -94,15 +59,15 @@ async fn each_allowed_key_round_trips_through_create_put_close_and_open() {
 async fn a_second_put_replaces_the_first_and_the_text_is_stored_verbatim() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("replace.rvwork");
-    let file = WorkspaceFile::create(&path, &bare_contents("Replace"))
+    let file = WorkspaceFile::create(&path, &empty_contents("Replace"))
         .await
         .expect("creates");
 
-    file.put_ui_state(&bucket("tree", r#"{"expanded":[]}"#))
+    put_bucket(&file, &bucket("tree", r#"{"expanded":[]}"#))
         .await
         .expect("first put");
     let second = bucket("tree", r#"{"expanded":["C:\\b","C:\\a"]}"#);
-    file.put_ui_state(&second).await.expect("second put");
+    put_bucket(&file, &second).await.expect("second put");
     file.close().await;
 
     let conn = open_database(&path).await.expect("the closed file opens");
@@ -129,16 +94,16 @@ async fn a_second_put_replaces_the_first_and_the_text_is_stored_verbatim() {
 async fn a_row_that_no_longer_parses_reads_as_none_beside_intact_rows() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = dir.path().join("corrupt.rvwork");
-    let file = WorkspaceFile::create(&path, &bare_contents("Corrupt"))
+    let file = WorkspaceFile::create(&path, &empty_contents("Corrupt"))
         .await
         .expect("creates");
-    file.put_ui_state(&bucket("layout", r#"{"version":3}"#))
+    put_bucket(&file, &bucket("layout", r#"{"version":3}"#))
         .await
         .expect("layout writes");
-    file.put_ui_state(&bucket("tree", r#"{"expanded":[]}"#))
+    put_bucket(&file, &bucket("tree", r#"{"expanded":[]}"#))
         .await
         .expect("tree writes");
-    file.put_ui_state(&bucket("closed_editors", r#"{"paths":["C:\\a"]}"#))
+    put_bucket(&file, &bucket("closed_editors", r#"{"paths":["C:\\a"]}"#))
         .await
         .expect("closed editors write");
     file.close().await;
@@ -155,7 +120,7 @@ async fn a_row_that_no_longer_parses_reads_as_none_beside_intact_rows() {
     .expect("the tree row is corrupted in place");
     drop(conn);
 
-    let state = reopen_ui_state(&path).await;
+    let state = reopen_contents(&path).await.ui_state;
     assert_eq!(state.len(), 3, "every key is still present");
     assert_eq!(
         state.get("tree").cloned().flatten(),
@@ -206,9 +171,7 @@ async fn a_file_with_no_ui_state_rows_reads_all_three_as_none() {
     .expect("window row inserts");
     drop(conn);
 
-    let file = WorkspaceFile::open(&path).await.expect("the file opens");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
+    let contents = reopen_contents(&path).await;
 
     assert_eq!(contents.ui_state, empty_ui_state());
     assert_eq!(
@@ -223,19 +186,16 @@ async fn save_as_leaves_the_new_files_three_keys_empty() {
     let home = tempfile::TempDir::new().expect("tempdir");
     let first_path = home.path().join("first.rvwork");
     let second_path = home.path().join("second.rvwork");
-    let first = WorkspaceFile::create(&first_path, &bare_contents("First"))
+    let first = WorkspaceFile::create(&first_path, &empty_contents("First"))
         .await
         .expect("the first file creates");
-    first
-        .put_ui_state(&bucket("layout", r#"{"version":3}"#))
+    put_bucket(&first, &bucket("layout", r#"{"version":3}"#))
         .await
         .expect("layout writes");
-    first
-        .put_ui_state(&bucket("tree", r#"{"expanded":["C:\\x"]}"#))
+    put_bucket(&first, &bucket("tree", r#"{"expanded":["C:\\x"]}"#))
         .await
         .expect("tree writes");
-    first
-        .put_ui_state(&bucket("closed_editors", r#"{"paths":[]}"#))
+    put_bucket(&first, &bucket("closed_editors", r#"{"paths":[]}"#))
         .await
         .expect("closed editors write");
     first.close().await;
@@ -252,14 +212,15 @@ async fn save_as_leaves_the_new_files_three_keys_empty() {
     workspace.close_backing_for_test().await;
 
     assert_eq!(
-        reopen_ui_state(&second_path).await,
+        reopen_contents(&second_path).await.ui_state,
         empty_ui_state(),
         "the SPA is the one writer of these keys after save as"
     );
     assert_eq!(kv_row_count(&second_path).await, 0);
     assert_eq!(
-        reopen_ui_state(&first_path)
+        reopen_contents(&first_path)
             .await
+            .ui_state
             .get("layout")
             .cloned()
             .flatten(),

@@ -8,16 +8,18 @@
 //! publication permanently. Explicitly configured endpoints never receive
 //! an updater from the desktop app.
 
-mod publication;
-mod shutdown;
-
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tokio::sync::watch;
 
 use crate::client::{GatewayClient, GatewayError};
+use crate::discovery::{self, CancellationToken, ShutdownError, ValidatedConnection};
+
+/// Cancellable replacement lock retry cadence.
+const REPLACEMENT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// One immutable generation of every gateway client credential.
 pub struct GatewaySnapshot {
@@ -28,7 +30,7 @@ pub struct GatewaySnapshot {
     /// Monotonic generation assigned before this snapshot is published.
     generation: u64,
     /// Proven local gateway boot, absent for an explicitly configured endpoint.
-    identity: Option<crate::discovery::ValidatedConnection>,
+    identity: Option<ValidatedConnection>,
 }
 
 impl fmt::Debug for GatewaySnapshot {
@@ -67,6 +69,34 @@ impl GatewaySnapshot {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Whether this generation is a supervised local sidecar: it holds
+    /// a validated local gateway boot, so the workshop may shut it down
+    /// and its supervisor relaunches the sibling. An explicitly configured
+    /// endpoint (a LAN gateway) never is.
+    #[must_use]
+    pub fn is_sidecar(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    /// Requests shutdown from the validated local gateway this snapshot
+    /// names, posting the authenticated `POST /shutdown`.
+    ///
+    /// Returns `Ok(false)` without sending a request when the snapshot
+    /// came from explicit configuration and therefore grants no local
+    /// shutdown authority. The request is blocking I/O; an async caller
+    /// runs it off the executor.
+    ///
+    /// # Errors
+    /// Returns [`ShutdownError`] when the local gateway refuses the request or
+    /// cannot be reached.
+    pub fn request_shutdown(&self) -> Result<bool, ShutdownError> {
+        let Some(identity) = self.identity.as_ref() else {
+            return Ok(false);
+        };
+        discovery::request_shutdown(identity)?;
+        Ok(true)
     }
 }
 
@@ -123,7 +153,7 @@ impl GatewayBinding {
     pub fn new_with_identity(
         base_url: &str,
         api_key: &str,
-        identity: Option<crate::discovery::ValidatedConnection>,
+        identity: Option<ValidatedConnection>,
     ) -> Result<Self, GatewayError> {
         Ok(Self::from_snapshot(build_snapshot(
             base_url, api_key, identity,
@@ -189,7 +219,7 @@ impl GatewayBinding {
         &self,
         base_url: &str,
         api_key: &str,
-        identity: Option<crate::discovery::ValidatedConnection>,
+        identity: Option<ValidatedConnection>,
     ) -> Result<(), GatewayPublicationError> {
         let snapshot = build_snapshot(base_url, api_key, identity)?;
         self.publish_snapshot(snapshot)
@@ -202,6 +232,46 @@ impl GatewayBinding {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.commit(&mut publication, snapshot)
+    }
+
+    fn replace_with_identity_cancellable_with_wait(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        identity: ValidatedConnection,
+        cancellation: &CancellationToken,
+        mut wait: impl FnMut(&CancellationToken, Duration) -> bool,
+    ) -> Result<bool, GatewayPublicationError> {
+        let canceled_outcome = || {
+            if self.publication_closed() {
+                Err(GatewayPublicationError::PublicationClosed)
+            } else {
+                Ok(false)
+            }
+        };
+        if cancellation.is_canceled() {
+            return canceled_outcome();
+        }
+        let snapshot = build_snapshot(base_url, api_key, Some(identity))?;
+        cancellation
+            .run_if_active(|| {
+                let mut publication = loop {
+                    match self.publication.try_lock() {
+                        Ok(publication) => break publication,
+                        Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                        Err(TryLockError::WouldBlock) => {
+                            if wait(cancellation, REPLACEMENT_RETRY_INTERVAL) {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                };
+                if cancellation.is_canceled() {
+                    return Ok(false);
+                }
+                self.commit(&mut publication, snapshot).map(|()| true)
+            })
+            .unwrap_or_else(canceled_outcome)
     }
 
     /// Stores `snapshot` as the next generation under the held publication
@@ -275,12 +345,36 @@ impl GatewayUpdater {
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn replace_sidecar(
         &self,
-        connection: &crate::discovery::ValidatedConnection,
+        connection: &ValidatedConnection,
     ) -> Result<(), GatewayPublicationError> {
         self.binding.replace_with_identity(
             &format!("http://127.0.0.1:{}", connection.port()),
             connection.api_key(),
             Some(connection.clone()),
+        )
+    }
+
+    /// Atomically replaces the local gateway unless caller cancellation wins.
+    ///
+    /// Returns `Ok(false)` without publication when cancellation wins while
+    /// another publisher owns the replacement lock.
+    ///
+    /// # Errors
+    /// Returns [`GatewayPublicationError::Build`] if the replacement clients
+    /// cannot initialize, or
+    /// [`GatewayPublicationError::PublicationClosed`] after teardown revokes
+    /// replacement publication.
+    pub fn replace_sidecar_cancellable(
+        &self,
+        connection: &ValidatedConnection,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, GatewayPublicationError> {
+        self.binding.replace_with_identity_cancellable_with_wait(
+            &format!("http://127.0.0.1:{}", connection.port()),
+            connection.api_key(),
+            connection.clone(),
+            cancellation,
+            CancellationToken::wait_timeout,
         )
     }
 
@@ -311,6 +405,21 @@ impl GatewayUpdater {
     pub fn publication_closed(&self) -> bool {
         self.binding.publication_closed()
     }
+
+    /// Requests shutdown from the validated local gateway in the current
+    /// consumer snapshot, as that snapshot's
+    /// [`GatewaySnapshot::request_shutdown`] does.
+    ///
+    /// Returns `Ok(false)` without sending a request when the current gateway
+    /// came from explicit configuration and therefore grants no local shutdown
+    /// authority.
+    ///
+    /// # Errors
+    /// Returns [`ShutdownError`] when the current local gateway refuses the
+    /// request or cannot be reached.
+    pub fn request_shutdown(&self) -> Result<bool, ShutdownError> {
+        self.binding.snapshot().request_shutdown()
+    }
 }
 
 /// Builds all clients before publication so URL and bearer never tear.
@@ -318,7 +427,7 @@ impl GatewayUpdater {
 fn build_snapshot(
     base_url: &str,
     api_key: &str,
-    identity: Option<crate::discovery::ValidatedConnection>,
+    identity: Option<ValidatedConnection>,
 ) -> Result<GatewaySnapshot, GatewayError> {
     Ok(GatewaySnapshot {
         client: GatewayClient::new(base_url, api_key)?,

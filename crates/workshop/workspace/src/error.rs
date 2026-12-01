@@ -9,10 +9,10 @@
 //! message.
 
 use std::io;
+use std::string::FromUtf8Error;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-
 use workshop_protocol::ErrorEnvelope;
 use workshop_support::{LEAK_DETAIL, StateBucketError, envelope_response, render_message};
 
@@ -110,7 +110,7 @@ pub enum WorkspaceError {
     NotUtf8 {
         /// Where the bytes stopped being UTF-8.
         #[source]
-        source: std::string::FromUtf8Error,
+        source: FromUtf8Error,
     },
 
     /// The file or body exceeds the size limit.

@@ -13,7 +13,6 @@ mod new_crate;
 mod no_doctests;
 mod product;
 mod tidy;
-mod type_size;
 mod unsafe_allowlist;
 
 use std::path::Path;

@@ -2,27 +2,34 @@
 //!
 //! The one route a browser page reaches with credentials gets a stricter
 //! Origin rule than the cross-site guard applies to the rest of the socket:
-//! a browser `Origin` must match the request's own authority. That rule
-//! lives in the private `origin` child module.
+//! a browser `Origin` must match the request's own authority - same host
+//! (IP compared by value, domain compared ASCII case-insensitively) and the
+//! same explicit port. An absent `Origin` denotes a native client, which is
+//! admitted as long as the request authority is present and valid. Missing
+//! or malformed values fail closed.
 
+use std::future::Future;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::extract::ws::{CloseFrame as BrowserCloseFrame, Message as BrowserMessage};
-use axum::extract::ws::{WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::extract::ws::{
+    CloseFrame as BrowserCloseFrame, Message as BrowserMessage, Utf8Bytes as BrowserUtf8Bytes,
+    WebSocket, WebSocketUpgrade,
+};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, HeaderName, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio_tungstenite::tungstenite::Message as GatewayMessage;
+use tokio_tungstenite::tungstenite::Utf8Bytes as GatewayUtf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as GatewayCloseFrame;
-
-use crate::app::AppState;
 use workshop_gateway::GatewayRealtimeSocket;
 
-#[path = "realtime-origin.rs"]
-mod origin;
+use crate::app::AppState;
 
 const RELAY_IO_DEADLINE: Duration = Duration::from_millis(500);
 
@@ -39,7 +46,17 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !same_origin_allowed(&uri, &headers) {
+    let Ok(origin) = single_header(&headers, header::ORIGIN) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let authority = match uri.authority() {
+        Some(authority) => Some(authority.as_str()),
+        None => match single_header(&headers, header::HOST) {
+            Ok(authority) => authority,
+            Err(()) => return StatusCode::FORBIDDEN.into_response(),
+        },
+    };
+    if !same_origin_authority_allowed(origin, authority) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if ws.requested_protocols().next().is_some() {
@@ -55,20 +72,7 @@ async fn upgrade(
     }
 }
 
-fn same_origin_allowed(uri: &Uri, headers: &HeaderMap) -> bool {
-    let Ok(origin) = single_header(headers, header::ORIGIN) else {
-        return false;
-    };
-    let authority = match uri.authority() {
-        Some(authority) => Some(authority.as_str()),
-        None => match single_header(headers, header::HOST) {
-            Ok(authority) => authority,
-            Err(()) => return false,
-        },
-    };
-    origin::same_origin_authority_allowed(origin, authority)
-}
-fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Result<Option<&str>, ()> {
+fn single_header(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>, ()> {
     let mut values = headers.get_all(name).iter();
     let Some(first) = values.next() else {
         return Ok(None);
@@ -79,27 +83,96 @@ fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Result<Option
     first.to_str().map(Some).map_err(|_| ())
 }
 
+/// Whether a Workshop WebSocket `Origin` matches its request authority.
+///
+/// An absent `Origin` denotes a native client, but the request authority
+/// must still be present and valid. A browser `Origin` must be an exact
+/// HTTP origin whose normalized authority equals the validated request
+/// authority. Missing or malformed values and host or port mismatches fail
+/// closed.
+fn same_origin_authority_allowed(origin: Option<&str>, request_authority: Option<&str>) -> bool {
+    let Some(request) = request_authority.and_then(parse_authority) else {
+        return false;
+    };
+    origin.is_none_or(|origin| {
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("http") {
+            return false;
+        }
+        let Some(origin) = parse_authority(authority) else {
+            return false;
+        };
+        if origin.port_u16() != request.port_u16() {
+            return false;
+        }
+        let parse_ip = |host: &str| {
+            host.strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(host)
+                .parse::<IpAddr>()
+                .ok()
+        };
+        match (parse_ip(origin.host()), parse_ip(request.host())) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => origin.host().eq_ignore_ascii_case(request.host()),
+            _ => false,
+        }
+    })
+}
+
+/// Parses an authority and rejects ports outside the `u16` range.
+fn parse_authority(authority: &str) -> Option<Authority> {
+    let port = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed.find(']')?;
+        match &bracketed[close + 1..] {
+            "" => None,
+            suffix => Some(suffix.strip_prefix(':')?),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) if !host.is_empty() && !port.contains(':') => Some(port),
+            Some(_) => return None,
+            None => None,
+        }
+    };
+    if authority.contains('@')
+        || port.is_some_and(|port| port.is_empty() || port.parse::<u16>().is_err())
+    {
+        return None;
+    }
+    let authority = authority.parse::<Authority>().ok()?;
+    if authority.host().is_empty() {
+        return None;
+    }
+    Some(authority)
+}
+
 async fn relay(mut browser: WebSocket, mut gateway: GatewayRealtimeSocket) {
     loop {
         tokio::select! {
             gateway_frame = gateway.next() => {
                 let Some(Ok(frame)) = gateway_frame else {
-                    close_browser(&mut browser).await;
+                    let _ = bounded(browser.close()).await;
                     return;
                 };
                 match frame {
                     GatewayMessage::Text(text) => {
-                        if !send_browser(&mut browser, BrowserMessage::Text(text.to_string().into())).await {
+                        let Ok(text) = BrowserUtf8Bytes::try_from(Bytes::from(text)) else {
+                            return;
+                        };
+                        if !bounded(browser.send(BrowserMessage::Text(text))).await {
                             return;
                         }
                     }
                     GatewayMessage::Binary(bytes) => {
-                        if !send_browser(&mut browser, BrowserMessage::Binary(bytes.to_vec().into())).await {
+                        if !bounded(browser.send(BrowserMessage::Binary(bytes))).await {
                             return;
                         }
                     }
                     GatewayMessage::Ping(_) => {
-                        if !flush_gateway(&mut gateway).await {
+                        if !bounded(gateway.flush()).await {
                             return;
                         }
                     }
@@ -107,32 +180,36 @@ async fn relay(mut browser: WebSocket, mut gateway: GatewayRealtimeSocket) {
                     GatewayMessage::Close(frame) => {
                         let outgoing = BrowserMessage::Close(frame.map(|frame| BrowserCloseFrame {
                             code: frame.code.into(),
-                            reason: frame.reason.to_string().into(),
+                            reason: BrowserUtf8Bytes::try_from(Bytes::from(frame.reason))
+                                .unwrap_or_default(),
                         }));
-                        let _sent = send_browser(&mut browser, outgoing).await;
-                        let _flushed = flush_gateway(&mut gateway).await;
+                        let _ = bounded(browser.send(outgoing)).await;
+                        let _ = bounded(gateway.flush()).await;
                         return;
                     }
                 }
             }
             browser_frame = browser.recv() => {
                 let Some(Ok(frame)) = browser_frame else {
-                    close_gateway(&mut gateway).await;
+                    let _ = bounded(gateway.close(None)).await;
                     return;
                 };
                 match frame {
                     BrowserMessage::Text(text) => {
-                        if !send_gateway(&mut gateway, GatewayMessage::Text(text.to_string().into())).await {
+                        let Ok(text) = GatewayUtf8Bytes::try_from(Bytes::from(text)) else {
+                            return;
+                        };
+                        if !bounded(gateway.send(GatewayMessage::Text(text))).await {
                             return;
                         }
                     }
                     BrowserMessage::Binary(bytes) => {
-                        if !send_gateway(&mut gateway, GatewayMessage::Binary(bytes.to_vec().into())).await {
+                        if !bounded(gateway.send(GatewayMessage::Binary(bytes))).await {
                             return;
                         }
                     }
                     BrowserMessage::Ping(_) => {
-                        if !flush_browser(&mut browser).await {
+                        if !bounded(browser.flush()).await {
                             return;
                         }
                     }
@@ -140,10 +217,11 @@ async fn relay(mut browser: WebSocket, mut gateway: GatewayRealtimeSocket) {
                     BrowserMessage::Close(frame) => {
                         let outgoing = GatewayMessage::Close(frame.map(|frame| GatewayCloseFrame {
                             code: frame.code.into(),
-                            reason: frame.reason.to_string().into(),
+                            reason: GatewayUtf8Bytes::try_from(Bytes::from(frame.reason))
+                                .unwrap_or_default(),
                         }));
-                        let _sent = send_gateway(&mut gateway, outgoing).await;
-                        let _flushed = flush_browser(&mut browser).await;
+                        let _ = bounded(gateway.send(outgoing)).await;
+                        let _ = bounded(browser.flush()).await;
                         return;
                     }
                 }
@@ -152,40 +230,12 @@ async fn relay(mut browser: WebSocket, mut gateway: GatewayRealtimeSocket) {
     }
 }
 
-async fn send_browser(browser: &mut WebSocket, message: BrowserMessage) -> bool {
+/// Runs one relay socket I/O operation under [`RELAY_IO_DEADLINE`].
+async fn bounded<T, E>(future: impl Future<Output = Result<T, E>>) -> bool {
     matches!(
-        tokio::time::timeout(RELAY_IO_DEADLINE, browser.send(message)).await,
-        Ok(Ok(()))
+        tokio::time::timeout(RELAY_IO_DEADLINE, future).await,
+        Ok(Ok(_))
     )
-}
-
-async fn send_gateway(gateway: &mut GatewayRealtimeSocket, message: GatewayMessage) -> bool {
-    matches!(
-        tokio::time::timeout(RELAY_IO_DEADLINE, gateway.send(message)).await,
-        Ok(Ok(()))
-    )
-}
-
-async fn flush_browser(browser: &mut WebSocket) -> bool {
-    matches!(
-        tokio::time::timeout(RELAY_IO_DEADLINE, browser.flush()).await,
-        Ok(Ok(()))
-    )
-}
-
-async fn flush_gateway(gateway: &mut GatewayRealtimeSocket) -> bool {
-    matches!(
-        tokio::time::timeout(RELAY_IO_DEADLINE, gateway.flush()).await,
-        Ok(Ok(()))
-    )
-}
-
-async fn close_browser(browser: &mut WebSocket) {
-    let _bounded = tokio::time::timeout(RELAY_IO_DEADLINE, browser.close()).await;
-}
-
-async fn close_gateway(gateway: &mut GatewayRealtimeSocket) {
-    let _bounded = tokio::time::timeout(RELAY_IO_DEADLINE, gateway.close(None)).await;
 }
 
 #[cfg(test)]

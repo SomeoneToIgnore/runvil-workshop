@@ -1,10 +1,13 @@
 //! Host binding tests: a run's setup takes the menu's selection.
 
 use harness_gateway_client::TokioTimer;
+use runvil::RunSetup;
 use runvil::harness::{MemoryRecorder, OfflineBroker};
+use runvil::model::ModelId;
 use workshop_menu::{CatalogBus, MenuBus};
+use workshop_registry::Registry;
 
-use super::*;
+use crate::agents::with_host_state;
 
 /// A setup with nothing selected.
 fn empty_setup() -> RunSetup {

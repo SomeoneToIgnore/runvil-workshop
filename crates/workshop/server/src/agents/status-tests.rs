@@ -3,12 +3,16 @@
 use std::fmt;
 use std::time::Duration;
 
+use runvil::event::Event;
 use runvil::ids::{ChainId, Provenance, RoundId, TaskId};
-use workshop_protocol::Severity;
-use workshop_registry::Registry;
+use tokio::sync::broadcast;
+use workshop_agents::{Delta, FailureKind, SessionEvent, SessionFailure};
+use workshop_protocol::{Activity, Severity};
+use workshop_registry::{Push, Registry};
 use workshop_status::StatusBus;
+use workshop_support::ReconnectBackoff;
 
-use super::*;
+use crate::agents::{on_delta, on_error, on_event, report};
 
 /// A push facade wired to a real status bus through the registry, with
 /// the bus's receiver and the registration guards a test reads through.

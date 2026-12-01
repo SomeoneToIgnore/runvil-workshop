@@ -5,13 +5,13 @@
 //! untouched, and the write failure answering the server-error envelope
 //! while the value stands in memory.
 
-use super::*;
-
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::Response;
 use tower::ServiceExt as _;
 use workshop_support::STATE_BUCKET_VALUE_CAP;
 
+use super::*;
 use crate::store::USER_STATE_FILE;
 
 /// Collects a response body already buffered in memory and parses it.
@@ -89,6 +89,63 @@ fn sample_values() -> [(&'static str, serde_json::Value); 4] {
     ]
 }
 
+#[derive(Clone, Copy)]
+enum RefusalKind {
+    Key,
+    TooLarge,
+    NotJson,
+}
+
+struct Case(
+    &'static str,
+    &'static str,
+    Option<&'static [u8]>,
+    RefusalKind,
+);
+
+const STATE_REFUSALS: &[Case] = &[
+    Case("unknown_key", "layout", Some(b"{}"), RefusalKind::Key),
+    Case(
+        "unknown_key_wrong_case",
+        "Zoom",
+        Some(b"{}"),
+        RefusalKind::Key,
+    ),
+    Case(
+        "unknown_key_beats_bad_json",
+        "layout",
+        Some(b"{"),
+        RefusalKind::Key,
+    ),
+    Case(
+        "unknown_key_beats_over_cap",
+        "layout",
+        None,
+        RefusalKind::Key,
+    ),
+    Case("over_cap_body", "zoom", None, RefusalKind::TooLarge),
+    Case("truncated_json", "zoom", Some(b"{"), RefusalKind::NotJson),
+    Case("empty_body", "zoom", Some(b""), RefusalKind::NotJson),
+    Case(
+        "plain_text_body",
+        "zoom",
+        Some(b"not json at all"),
+        RefusalKind::NotJson,
+    ),
+    Case(
+        "trailing_garbage_json",
+        "recent_files",
+        Some(b"[] extra"),
+        RefusalKind::NotJson,
+    ),
+    Case(
+        "non_utf8_body",
+        "zoom",
+        Some(&[0xff, 0xfe, b'"']),
+        RefusalKind::NotJson,
+    ),
+];
+
 #[tokio::test]
 async fn get_on_an_empty_store_returns_four_nulls_and_creates_no_file() {
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -153,58 +210,45 @@ async fn a_put_replaces_the_earlier_value() {
 }
 
 #[tokio::test]
-async fn an_unknown_key_is_refused_and_the_state_stands() {
+async fn refused_puts_return_error_envelopes_and_create_no_file() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let store = fresh_store(&dir);
+    let over_cap = format!("\"{}\"", "x".repeat(STATE_BUCKET_VALUE_CAP - 1));
+    assert_eq!(over_cap.len(), STATE_BUCKET_VALUE_CAP + 1);
 
-    let response = send(&store, put_request("layout", "{}")).await;
+    for &Case(label, key, raw, kind) in STATE_REFUSALS {
+        let (status, code) = match kind {
+            RefusalKind::Key => (StatusCode::BAD_REQUEST, "user_state_key"),
+            RefusalKind::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "user_state_too_large"),
+            RefusalKind::NotJson => (StatusCode::BAD_REQUEST, "user_state_not_json"),
+        };
+        let body = raw.map_or_else(|| Body::from(over_cap.clone()), Body::from);
+        let response = send(&store, put_request(key, body)).await;
+        assert_eq!(response.status(), status, "{label}");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let json = json_body(response).await;
-    assert_eq!(json["error"]["code"], "user_state_key");
-    let message = json["error"]["message"]
-        .as_str()
-        .expect("the envelope includes a message");
-    assert!(
-        message.contains("editor_settings, zoom, recent_files, commands_history"),
-        "the refusal names what is allowed: {message}"
-    );
-    assert_eq!(state_of(&store).await, all_null());
-    assert!(
-        !dir.path().join(USER_STATE_FILE).exists(),
-        "a refused put creates no file"
-    );
-}
-
-#[tokio::test]
-async fn an_over_cap_body_is_refused_and_the_state_stands() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let store = fresh_store(&dir);
-    let body = format!("\"{}\"", "x".repeat(STATE_BUCKET_VALUE_CAP - 1));
-    assert_eq!(
-        body.len(),
-        STATE_BUCKET_VALUE_CAP + 1,
-        "one byte past the cap"
-    );
-
-    let response = send(&store, put_request("zoom", body)).await;
-
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let json = json_body(response).await;
-    assert_eq!(json["error"]["code"], "user_state_too_large");
-    let message = json["error"]["message"]
-        .as_str()
-        .expect("the envelope includes a message");
-    assert!(
-        message.contains(&format!("{} bytes", STATE_BUCKET_VALUE_CAP + 1))
-            && message.contains(&format!("{STATE_BUCKET_VALUE_CAP} bytes")),
-        "the refusal names actual and cap: {message}"
-    );
-    assert_eq!(state_of(&store).await, all_null());
-    assert!(
-        !dir.path().join(USER_STATE_FILE).exists(),
-        "a refused put creates no file"
-    );
+        let json = json_body(response).await;
+        assert_eq!(json["error"]["code"], code, "{label}");
+        let message = json["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: envelope missing message"));
+        match kind {
+            RefusalKind::Key => assert!(
+                message.contains("editor_settings, zoom, recent_files, commands_history"),
+                "{label}: {message}"
+            ),
+            RefusalKind::TooLarge => assert!(
+                message.contains(&format!("{} bytes", STATE_BUCKET_VALUE_CAP + 1))
+                    && message.contains(&format!("{STATE_BUCKET_VALUE_CAP} bytes")),
+                "{label}: {message}"
+            ),
+            RefusalKind::NotJson => {}
+        }
+        assert_eq!(state_of(&store).await, all_null(), "{label}");
+        assert!(
+            !dir.path().join(USER_STATE_FILE).exists(),
+            "{label}: a refused put creates no file"
+        );
+    }
 }
 
 #[tokio::test]
@@ -220,57 +264,6 @@ async fn a_body_exactly_at_the_cap_is_accepted() {
     assert_eq!(
         state_of(&store).await["zoom"],
         serde_json::Value::String("x".repeat(STATE_BUCKET_VALUE_CAP - 2))
-    );
-}
-
-#[tokio::test]
-async fn a_non_json_body_is_refused_and_the_state_stands() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let store = fresh_store(&dir);
-
-    for body in ["{", "", "not json at all"] {
-        let response = send(&store, put_request("zoom", body)).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "for body {body:?}"
-        );
-        let json = json_body(response).await;
-        assert_eq!(json["error"]["code"], "user_state_not_json", "for {body:?}");
-    }
-    let response = send(
-        &store,
-        put_request("zoom", Body::from(vec![0xff, 0xfe, b'"'])),
-    )
-    .await;
-    assert_eq!(
-        response.status(),
-        StatusCode::BAD_REQUEST,
-        "bytes that are not UTF-8 are not JSON either"
-    );
-    assert_eq!(
-        json_body(response).await["error"]["code"],
-        "user_state_not_json"
-    );
-    assert_eq!(state_of(&store).await, all_null());
-    assert!(
-        !dir.path().join(USER_STATE_FILE).exists(),
-        "a refused put creates no file"
-    );
-}
-
-#[tokio::test]
-async fn an_unknown_key_is_refused_before_the_body_is_judged() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let store = fresh_store(&dir);
-
-    let response = send(&store, put_request("layout", "{")).await;
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(response).await["error"]["code"],
-        "user_state_key",
-        "the key refusal wins over the body refusal"
     );
 }
 

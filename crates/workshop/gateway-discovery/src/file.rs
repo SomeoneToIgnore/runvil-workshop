@@ -8,6 +8,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "test-fixtures")]
+use crate::atomic::write_atomic_owner_only;
 use crate::error::SidecarError;
 use crate::paths::gateway_discovery_file_path;
 
@@ -93,11 +95,10 @@ impl GatewayDiscoveryFile {
                 });
             }
         };
-        let file: GatewayDiscoveryFile =
-            serde_json::from_str(&raw).map_err(|source| SidecarError::Parse {
-                path: path.clone(),
-                source,
-            })?;
+        let file: GatewayDiscoveryFile = match serde_json::from_str(&raw) {
+            Ok(file) => file,
+            Err(source) => return Err(SidecarError::Parse { path, source }),
+        };
         if let Some(reason) = file.validation_error() {
             return Err(SidecarError::Invalid {
                 path,
@@ -137,7 +138,7 @@ impl GatewayDiscoveryFile {
         })?;
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|source| SidecarError::Serialize { source })?;
-        crate::atomic::write_atomic_owner_only(&path, &bytes)
+        write_atomic_owner_only(&path, &bytes)
             .map_err(|source| SidecarError::Write { path, source })
     }
 }

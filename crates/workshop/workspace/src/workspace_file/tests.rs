@@ -3,13 +3,21 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::actor::SCHEMA_V1;
 use super::*;
+use crate::test_support::{names_in, reopen_contents, seed_alien_database};
 
 #[path = "tests-mutations.rs"]
 mod mutations;
 #[path = "tests-ui-state-kv.rs"]
 mod ui_state_kv_tests;
+
+impl WorkspaceFile {
+    /// Whether `other` is a clone of this handle: both feed the same
+    /// actor, so the same connection to the file.
+    pub(crate) fn is_same_handle(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+}
 
 #[test]
 fn a_corrupt_database_error_says_the_file_is_not_a_database() {
@@ -101,12 +109,17 @@ fn sample_contents() -> WorkspaceContents {
 }
 
 /// Builds a v1-schema database at `path` with the given meta rows and
-/// nothing else, so tests can shape the meta table by hand.
-async fn seed_schema_with_meta(path: &Path, meta: &[(&str, &str)]) {
+/// optional `user_version`, so tests can shape the header and meta table.
+async fn seed_schema_with_meta(path: &Path, meta: &[(&str, &str)], user_version: Option<i64>) {
     let conn = open_database(path).await.expect("seed database opens");
     conn.execute_batch(SCHEMA_V1)
         .await
         .expect("the v1 schema applies");
+    if let Some(version) = user_version {
+        conn.execute(&format!("PRAGMA user_version = {version}"), ())
+            .await
+            .expect("user_version updates");
+    }
     for (key, value) in meta {
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -116,6 +129,26 @@ async fn seed_schema_with_meta(path: &Path, meta: &[(&str, &str)]) {
         .expect("meta row inserts");
     }
 }
+
+#[derive(Clone, Copy)]
+enum BadFile {
+    NoMeta,
+    Noise,
+    WrongFormat,
+    NoVersion,
+    MetaV2,
+    UserV2,
+}
+
+/// `(label, fixture, expected_unsupported_version_or_not_a_workspace)`.
+const OPEN_REFUSALS: &[(&str, BadFile, Option<&str>)] = &[
+    ("no_meta_table", BadFile::NoMeta, None),
+    ("random_bytes", BadFile::Noise, None),
+    ("wrong_format_name", BadFile::WrongFormat, None),
+    ("missing_version_row", BadFile::NoVersion, None),
+    ("meta_version_two", BadFile::MetaV2, Some("2")),
+    ("user_version_two", BadFile::UserV2, Some("2")),
+];
 
 #[tokio::test]
 async fn create_then_open_round_trips_name_grants_and_window_state() {
@@ -128,11 +161,7 @@ async fn create_then_open_round_trips_name_grants_and_window_state() {
         .expect("a fresh workspace file creates");
     created.close().await;
 
-    let opened = WorkspaceFile::open(&path)
-        .await
-        .expect("the created workspace file opens");
-    let contents = opened.contents().await.expect("contents read");
-    opened.close().await;
+    let contents = reopen_contents(&path).await;
 
     assert_eq!(contents.name, expected.name);
     assert_eq!(
@@ -154,72 +183,75 @@ async fn create_then_open_round_trips_name_grants_and_window_state() {
 }
 
 #[tokio::test]
-async fn a_database_without_a_meta_table_is_refused_and_left_byte_identical() {
+async fn open_refuses_invalid_workspace_files_without_modifying_them() {
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let path = dir.path().join("foreign.rvwork");
-    {
-        let conn = open_database(&path).await.expect("foreign database opens");
-        conn.execute_batch("CREATE TABLE notes (body TEXT NOT NULL);")
-            .await
-            .expect("a foreign table creates");
+
+    for &(label, fixture, unsupported) in OPEN_REFUSALS {
+        let path = dir.path().join(format!("{label}.rvwork"));
+        match fixture {
+            BadFile::NoMeta => seed_alien_database(&path).await,
+            BadFile::Noise => {
+                let noise: Vec<u8> = (0..4096u32)
+                    .map(|i| {
+                        u8::try_from((i.wrapping_mul(2_654_435_761) >> 13) & 0xff).unwrap_or(0)
+                    })
+                    .collect();
+                fs::write(&path, &noise).expect("noise writes");
+            }
+            BadFile::WrongFormat => {
+                seed_schema_with_meta(
+                    &path,
+                    &[(META_FORMAT, "other"), (META_VERSION, SUPPORTED_VERSION)],
+                    None,
+                )
+                .await;
+            }
+            BadFile::NoVersion => {
+                seed_schema_with_meta(&path, &[(META_FORMAT, FORMAT_NAME)], None).await;
+            }
+            BadFile::MetaV2 => {
+                seed_schema_with_meta(
+                    &path,
+                    &[(META_FORMAT, FORMAT_NAME), (META_VERSION, "2")],
+                    None,
+                )
+                .await;
+            }
+            BadFile::UserV2 => {
+                seed_schema_with_meta(
+                    &path,
+                    &[
+                        (META_FORMAT, FORMAT_NAME),
+                        (META_VERSION, SUPPORTED_VERSION),
+                    ],
+                    Some(2),
+                )
+                .await;
+            }
+        }
+        let before = fs::read(&path).expect("fixture reads");
+        let error = WorkspaceFile::open(&path).await.expect_err(label);
+
+        match unsupported {
+            None => assert!(
+                matches!(&error, WorkspaceFileError::NotAWorkspace { path: refused } if refused == &path),
+                "{label}: expected NotAWorkspace naming the path, got {error:?}"
+            ),
+            Some(expected_found) => assert!(
+                matches!(
+                    &error,
+                    WorkspaceFileError::UnsupportedVersion { found, supported }
+                        if found == expected_found && *supported == SUPPORTED_VERSION
+                ),
+                "{label}: expected UnsupportedVersion({expected_found}), got {error:?}"
+            ),
+        }
+        assert_eq!(
+            fs::read(&path).expect("fixture still reads"),
+            before,
+            "{label}: a refused open writes nothing to the file"
+        );
     }
-    let before = fs::read(&path).expect("the foreign file reads");
-
-    let error = WorkspaceFile::open(&path)
-        .await
-        .expect_err("a database with no meta table is not a workspace");
-
-    assert!(
-        matches!(&error, WorkspaceFileError::NotAWorkspace { path: refused } if refused == &path),
-        "expected NotAWorkspace naming the path, got {error:?}"
-    );
-    let after = fs::read(&path).expect("the foreign file still reads");
-    assert_eq!(before, after, "a refused open writes nothing to the file");
-}
-
-#[tokio::test]
-async fn a_random_bytes_file_is_refused() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let path = dir.path().join("noise.rvwork");
-    // A deterministic byte soup that is neither empty nor a SQLite header.
-    let noise: Vec<u8> = (0..4096u32)
-        .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 13) & 0xff).unwrap_or(0))
-        .collect();
-    fs::write(&path, &noise).expect("noise writes");
-
-    let error = WorkspaceFile::open(&path)
-        .await
-        .expect_err("random bytes are not a workspace");
-
-    assert!(
-        matches!(error, WorkspaceFileError::NotAWorkspace { .. }),
-        "expected NotAWorkspace, got {error:?}"
-    );
-    assert_eq!(
-        fs::read(&path).expect("noise still reads"),
-        noise,
-        "a refused open leaves the bytes alone"
-    );
-}
-
-#[tokio::test]
-async fn meta_version_two_is_refused_as_unsupported_version() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let path = dir.path().join("future.rvwork");
-    seed_schema_with_meta(&path, &[(META_FORMAT, FORMAT_NAME), (META_VERSION, "2")]).await;
-
-    let error = WorkspaceFile::open(&path)
-        .await
-        .expect_err("a newer schema version is refused");
-
-    assert!(
-        matches!(
-            &error,
-            WorkspaceFileError::UnsupportedVersion { found, supported }
-                if found == "2" && *supported == SUPPORTED_VERSION
-        ),
-        "expected UnsupportedVersion {{ found: \"2\", supported: \"1\" }}, got {error:?}"
-    );
 }
 
 #[tokio::test]
@@ -232,6 +264,7 @@ async fn a_file_without_a_display_name_is_refused_when_its_contents_are_read() {
             (META_FORMAT, FORMAT_NAME),
             (META_VERSION, SUPPORTED_VERSION),
         ],
+        None,
     )
     .await;
 
@@ -262,17 +295,8 @@ async fn create_leaves_only_the_file_in_the_directory() {
 
     // No directory ceremony: the workspace is the file. Close checkpoints
     // and removes the database's `-wal` sidecar, so nothing else remains.
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir.path()).expect("the tempdir lists") {
-        let entry = entry.expect("entry reads");
-        assert!(
-            entry.file_type().expect("entry type reads").is_file(),
-            "create made a directory: {}",
-            entry.path().display()
-        );
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    assert_eq!(names, vec!["solo.rvwork".to_string()]);
+    assert!(path.is_file(), "create wrote a regular file");
+    assert_eq!(names_in(dir.path()), ["solo.rvwork"]);
 }
 
 #[tokio::test]
@@ -294,10 +318,7 @@ async fn a_failed_create_removes_the_half_written_file_so_a_retry_succeeds() {
     );
     assert!(!path.exists(), "a failed create leaves no file behind");
     assert!(
-        fs::read_dir(dir.path())
-            .expect("the tempdir lists")
-            .next()
-            .is_none(),
+        names_in(dir.path()).is_empty(),
         "a failed create leaves no sidecar behind"
     );
 

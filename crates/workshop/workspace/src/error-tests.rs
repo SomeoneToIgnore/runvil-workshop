@@ -1,10 +1,9 @@
 //! Workspace error tests: wire-code mapping, the JSON envelope, and debug-only source chains.
 
-use super::*;
-
 use axum::http::header;
 
-use crate::test_support::body_bytes;
+use super::*;
+use crate::test_support::json_body;
 
 /// A distinctive injected cause for leak-boundary assertions.
 fn injected_io() -> io::Error {
@@ -209,8 +208,7 @@ async fn the_json_envelope_has_message_code_and_content_type() {
         .get(header::CONTENT_TYPE)
         .expect("the envelope sets content-type");
     assert_eq!(content_type, "application/json");
-    let body = body_bytes(response).await;
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("the envelope is JSON");
+    let json = json_body(response).await;
     assert_eq!(
         json["error"]["message"],
         "path is outside every granted root"
@@ -250,8 +248,7 @@ async fn debug_builds_leak_detail_into_the_live_envelope() {
         source: injected_io(),
     }
     .into_response();
-    let body = body_bytes(response).await;
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("the envelope is JSON");
+    let json = json_body(response).await;
     assert_eq!(
         json["error"]["message"],
         "file cannot be read: injected disk failure"

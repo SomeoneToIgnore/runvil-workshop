@@ -3,257 +3,297 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use workshop_server_api::discovery::Resolution;
+use workshop_server_api::discovery::{CancellationToken, HealthError, LaunchDecision, Resolution};
 
-use super::{TestIdentity, assert_bounded_supervisor_shutdown, live_file, test_identity};
-use crate::gateway::supervisor::{
-    GatewaySupervisor, SupervisionProbe, SystemClock, launch_and_attach_cancellable_with,
-    run_effect_if_active, run_supervision, wait_for_launched_file_cancellable_with,
+use super::{TestIdentity, live_file, test_identity};
+use crate::gateway::{
+    GatewaySupervisor, SupervisionProbe, SupervisorShutdown, SystemClock, WaitClock,
+    launch_and_attach_cancellable_with, run_supervision, wait_for_launched_file_cancellable_with,
 };
 
-#[test]
-fn exit_joins_a_supervisor_blocked_in_resolve_before_recovery() {
-    let (entered, blocked) = mpsc::channel();
-    let recoveries = Arc::new(AtomicUsize::new(0));
-    let worker_recoveries = Arc::clone(&recoveries);
-    let finished = Arc::new(AtomicBool::new(false));
-    let worker_finished = Arc::clone(&finished);
-    let supervisor = GatewaySupervisor::spawn(move |cancellation| {
-        run_supervision(
-            test_identity(live_file(54_375, "stable-key")),
-            |_, cancellation| {
-                entered.send(()).expect("announce blocked resolve");
-                let _ = cancellation.wait_timeout(Duration::from_secs(30));
-                SupervisionProbe::Missing
-            },
-            |_| -> anyhow::Result<TestIdentity> {
-                worker_recoveries.fetch_add(1, Ordering::SeqCst);
-                anyhow::bail!("recovery must not start after cancellation")
-            },
-            |_, _| Ok::<(), anyhow::Error>(()),
-            |delay, cancellation| cancellation.wait_timeout(delay),
-            &cancellation,
-        );
-        worker_finished.store(true, Ordering::SeqCst);
-    })
-    .expect("spawn test supervisor");
-    blocked
-        .recv_timeout(Duration::from_secs(1))
-        .expect("the resolve phase blocks deterministically");
+const BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const ENTER_TIMEOUT: Duration = Duration::from_secs(1);
 
-    assert_bounded_supervisor_shutdown(supervisor, &finished);
-    assert_eq!(
-        recoveries.load(Ordering::SeqCst),
-        0,
-        "cancellation prevents every later recovery launch"
-    );
+type PhaseRun = fn(&'static str, CancellationToken, mpsc::Sender<()>, Arc<AtomicUsize>);
+
+struct BlockingClock {
+    label: &'static str,
+    entered: mpsc::Sender<()>,
 }
 
-#[test]
-fn exit_joins_a_supervisor_blocked_in_validation_before_publication() {
-    let (entered, blocked) = mpsc::channel();
-    let publications = Arc::new(AtomicUsize::new(0));
-    let worker_publications = Arc::clone(&publications);
-    let finished = Arc::new(AtomicBool::new(false));
-    let worker_finished = Arc::clone(&finished);
-    let supervisor = GatewaySupervisor::spawn(move |cancellation| {
-        run_supervision(
-            test_identity(live_file(54_375, "stable-key")),
-            |current, cancellation| {
-                entered.send(()).expect("announce blocked validation");
-                let _ = cancellation.wait_timeout(Duration::from_secs(30));
-                SupervisionProbe::Replacement(current.clone())
-            },
-            |_| -> anyhow::Result<TestIdentity> {
-                panic!("canceled validation cannot start recovery")
-            },
-            |_, _| {
-                worker_publications.fetch_add(1, Ordering::SeqCst);
-                Ok::<(), anyhow::Error>(())
-            },
-            |delay, cancellation| cancellation.wait_timeout(delay),
-            &cancellation,
-        );
-        worker_finished.store(true, Ordering::SeqCst);
-    })
-    .expect("spawn test supervisor");
-    blocked
-        .recv_timeout(Duration::from_secs(1))
-        .expect("the validation phase blocks deterministically");
+impl WaitClock for BlockingClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 
-    assert_bounded_supervisor_shutdown(supervisor, &finished);
-    assert_eq!(
-        publications.load(Ordering::SeqCst),
-        0,
-        "canceled validation cannot publish into the snapshot"
-    );
+    fn pause(&self, _delay: Duration, cancellation: &CancellationToken) -> bool {
+        signal_and_wait(self.label, &self.entered, cancellation)
+    }
 }
 
-#[test]
-fn exit_joins_a_supervisor_blocked_in_health_wait_before_resolve() {
-    let run = tempfile::TempDir::new().expect("tempdir");
-    live_file(54_375, "stable-key")
-        .write_to(run.path())
-        .expect("write candidate");
-    let run_dir = run.path().to_owned();
-    let (entered, blocked) = mpsc::channel();
-    let resolves = Arc::new(AtomicUsize::new(0));
-    let worker_resolves = Arc::clone(&resolves);
-    let finished = Arc::new(AtomicBool::new(false));
-    let worker_finished = Arc::clone(&finished);
-    let supervisor = GatewaySupervisor::spawn(move |cancellation| {
-        let result = wait_for_launched_file_cancellable_with(
-            &run_dir,
-            Duration::from_secs(30),
-            &cancellation,
-            &SystemClock,
-            |_, _, cancellation| {
-                entered.send(()).expect("announce blocked health wait");
-                let _ = cancellation.wait_timeout(Duration::from_secs(30));
-                Err(workshop_server_api::discovery::HealthError::Canceled)
-            },
-            |_, _| {
-                worker_resolves.fetch_add(1, Ordering::SeqCst);
-                Ok(Resolution::Absent)
-            },
-            || None,
-        );
-        assert!(result.is_err(), "the canceled health wait is rejected");
-        worker_finished.store(true, Ordering::SeqCst);
-    })
-    .expect("spawn test supervisor");
-    blocked
-        .recv_timeout(Duration::from_secs(1))
-        .expect("the health-wait phase blocks deterministically");
-
-    assert_bounded_supervisor_shutdown(supervisor, &finished);
-    assert_eq!(
-        resolves.load(Ordering::SeqCst),
-        0,
-        "canceled health waiting cannot start a later resolve"
-    );
+fn signal_and_wait(
+    label: &str,
+    entered: &mpsc::Sender<()>,
+    cancellation: &CancellationToken,
+) -> bool {
+    entered
+        .send(())
+        .unwrap_or_else(|e| panic!("{label}: announce blocked phase: {e}"));
+    cancellation.wait_timeout(BLOCK_TIMEOUT)
 }
 
-#[test]
-fn exit_joins_a_supervisor_blocked_in_launch_race_before_spawn() {
-    let run = tempfile::TempDir::new().expect("tempdir");
-    let decision =
-        workshop_server_api::discovery::launch_or_attach(run.path(), Duration::from_secs(1))
-            .expect("acquire a launch decision");
-    let run_dir = run.path().to_owned();
-    let (entered, blocked) = mpsc::channel();
-    let launches = Arc::new(AtomicUsize::new(0));
-    let worker_launches = Arc::clone(&launches);
-    let finished = Arc::new(AtomicBool::new(false));
-    let worker_finished = Arc::clone(&finished);
-    let supervisor = GatewaySupervisor::spawn(move |cancellation| {
-        let mut decision = Some(decision);
-        let result = launch_and_attach_cancellable_with(
-            &run_dir,
-            Path::new("unused-gateway"),
-            &cancellation,
-            |_, _, cancellation| {
-                entered.send(()).expect("announce blocked launch race");
-                let _ = cancellation.wait_timeout(Duration::from_secs(30));
-                Ok(decision.take().expect("one launch decision"))
-            },
-            |_, _| {
-                worker_launches.fetch_add(1, Ordering::SeqCst);
-                Ok(42)
-            },
-            |_, _, _| anyhow::bail!("the canceled launch cannot wait for health"),
-        );
-        assert!(result.is_err(), "the canceled launch race is rejected");
-        worker_finished.store(true, Ordering::SeqCst);
-    })
-    .expect("spawn test supervisor");
-    blocked
-        .recv_timeout(Duration::from_secs(1))
-        .expect("the launch race blocks deterministically");
-
-    assert_bounded_supervisor_shutdown(supervisor, &finished);
-    assert_eq!(
-        launches.load(Ordering::SeqCst),
-        0,
-        "canceled launch racing cannot create a process"
-    );
+fn stable_identity() -> TestIdentity {
+    test_identity(live_file(54_375, "stable-key"))
 }
 
-#[test]
-fn exit_joins_a_supervisor_blocked_inside_launch_without_process_creation() {
-    let run = tempfile::TempDir::new().expect("tempdir");
-    let decision =
-        workshop_server_api::discovery::launch_or_attach(run.path(), Duration::from_secs(1))
-            .expect("acquire a launch decision");
-    let run_dir = run.path().to_owned();
+fn assert_canceled_phase(label: &'static str, expected_count: usize, run: PhaseRun) {
     let (entered, blocked) = mpsc::channel();
-    let launches = Arc::new(AtomicUsize::new(0));
-    let worker_launches = Arc::clone(&launches);
+    let count = Arc::new(AtomicUsize::new(0));
+    let worker_count = Arc::clone(&count);
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = Arc::clone(&finished);
     let supervisor = GatewaySupervisor::spawn(move |cancellation| {
-        let mut decision = Some(decision);
-        let result = launch_and_attach_cancellable_with(
-            &run_dir,
-            Path::new("unused-gateway"),
-            &cancellation,
-            |_, _, _| Ok(decision.take().expect("one launch decision")),
-            |_, cancellation| {
-                entered.send(()).expect("announce blocked launch");
-                if cancellation.wait_timeout(Duration::from_secs(30)) {
-                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
-                }
-                worker_launches.fetch_add(1, Ordering::SeqCst);
-                Ok(42)
-            },
-            |_, _, _| anyhow::bail!("the canceled launch cannot wait for health"),
-        );
-        assert!(result.is_err(), "the canceled launch is rejected");
+        run(label, cancellation, entered, worker_count);
         worker_finished.store(true, Ordering::SeqCst);
     })
-    .expect("spawn test supervisor");
+    .unwrap_or_else(|e| panic!("{label}: spawn supervisor: {e}"));
     blocked
-        .recv_timeout(Duration::from_secs(1))
-        .expect("the process launch blocks deterministically inside its effect gate");
+        .recv_timeout(ENTER_TIMEOUT)
+        .unwrap_or_else(|e| panic!("{label}: phase did not block in time: {e}"));
 
-    assert_bounded_supervisor_shutdown(supervisor, &finished);
-    assert_eq!(
-        launches.load(Ordering::SeqCst),
-        0,
-        "the canceled launch has no post-cancel effect"
-    );
+    assert_eq!(supervisor.shutdown(), SupervisorShutdown::Joined, "{label}");
+    assert!(finished.load(Ordering::SeqCst), "{label}: worker exited");
+    assert_eq!(count.load(Ordering::SeqCst), expected_count, "{label}");
 }
 
-#[test]
-fn exit_joins_a_supervisor_blocked_inside_publication_without_replacement() {
-    let (entered, blocked) = mpsc::channel();
-    let publications = Arc::new(AtomicUsize::new(0));
-    let worker_publications = Arc::clone(&publications);
-    let finished = Arc::new(AtomicBool::new(false));
-    let worker_finished = Arc::clone(&finished);
-    let supervisor = GatewaySupervisor::spawn(move |cancellation| {
-        let result = run_effect_if_active(&cancellation, "gateway publication", |cancellation| {
-            entered.send(()).expect("announce blocked publication");
-            if cancellation.wait_timeout(Duration::from_secs(30)) {
-                anyhow::bail!("gateway publication was canceled");
-            }
-            worker_publications.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        });
-        assert!(result.is_err(), "the canceled publication is rejected");
-        worker_finished.store(true, Ordering::SeqCst);
-    })
-    .expect("spawn test supervisor");
-    blocked
-        .recv_timeout(Duration::from_secs(1))
-        .expect("snapshot publication blocks deterministically inside its effect gate");
-
-    assert_bounded_supervisor_shutdown(supervisor, &finished);
-    assert_eq!(
-        publications.load(Ordering::SeqCst),
+const CANCELLATION_CASES: &[(&str, usize, PhaseRun)] = &[
+    (
+        "resolve before recovery",
         0,
-        "cancellation prevents authoritative snapshot replacement"
-    );
+        |label, cancel, entered, count| {
+            run_supervision(
+                stable_identity(),
+                |_, c| {
+                    signal_and_wait(label, &entered, c);
+                    SupervisionProbe::Missing
+                },
+                |_| -> anyhow::Result<TestIdentity> {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("{label}: recovery started after cancel")
+                },
+                |_, _| Ok::<(), anyhow::Error>(()),
+                |d, c| c.wait_timeout(d),
+                &cancel,
+            );
+        },
+    ),
+    (
+        "validation before publication",
+        0,
+        |label, cancel, entered, count| {
+            run_supervision(
+                stable_identity(),
+                |cur, c| {
+                    signal_and_wait(label, &entered, c);
+                    SupervisionProbe::Replacement(cur.clone())
+                },
+                |_| -> anyhow::Result<TestIdentity> { panic!("{label}: unexpected recovery") },
+                |_, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), anyhow::Error>(())
+                },
+                |d, c| c.wait_timeout(d),
+                &cancel,
+            );
+        },
+    ),
+    (
+        "supervision wait before next probe",
+        1,
+        |label, cancel, entered, count| {
+            run_supervision(
+                stable_identity(),
+                |cur, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    SupervisionProbe::Replacement(cur.clone())
+                },
+                |_| -> anyhow::Result<TestIdentity> {
+                    panic!("{label}: healthy gateway recovered")
+                },
+                |_, _| Ok::<(), anyhow::Error>(()),
+                |d, c| {
+                    entered.send(()).unwrap_or_else(|e| panic!("{label}: {e}"));
+                    c.wait_timeout(d)
+                },
+                &cancel,
+            );
+        },
+    ),
+    (
+        "backoff wait after failed recovery",
+        1,
+        |label, cancel, entered, count| {
+            run_supervision(
+                stable_identity(),
+                |_, _| SupervisionProbe::Missing,
+                |_| -> anyhow::Result<TestIdentity> {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("injected failure")
+                },
+                |_, _| Ok::<(), anyhow::Error>(()),
+                |d, c| {
+                    entered.send(()).unwrap_or_else(|e| panic!("{label}: {e}"));
+                    c.wait_timeout(d)
+                },
+                &cancel,
+            );
+        },
+    ),
+    (
+        "health wait before resolve",
+        0,
+        |label, cancel, entered, count| {
+            let run = tempfile::TempDir::new().expect("tempdir");
+            live_file(54_375, "stable-key")
+                .write_to(run.path())
+                .expect("write");
+            let res = wait_for_launched_file_cancellable_with(
+                run.path(),
+                BLOCK_TIMEOUT,
+                &cancel,
+                &SystemClock,
+                |_, _, c| {
+                    signal_and_wait(label, &entered, c);
+                    Err(HealthError::Canceled)
+                },
+                |_, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Resolution::Absent)
+                },
+                || None,
+            );
+            assert!(res.is_err(), "{label}: canceled wait rejected");
+        },
+    ),
+    (
+        "launch wait pause before next poll",
+        0,
+        |label, cancel, entered, count| {
+            let run = tempfile::TempDir::new().expect("tempdir");
+            let clock = BlockingClock { label, entered };
+            let res = wait_for_launched_file_cancellable_with(
+                run.path(),
+                BLOCK_TIMEOUT,
+                &cancel,
+                &clock,
+                |_, _, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_, _| Ok(Resolution::Absent),
+                || None,
+            );
+            assert!(res.is_err(), "{label}: canceled pause rejected");
+        },
+    ),
+    (
+        "launch race before spawn",
+        0,
+        |label, cancel, entered, count| {
+            let run = tempfile::TempDir::new().expect("tempdir");
+            let mut decision = Some(
+                workshop_server_api::discovery::launch_or_attach(run.path(), ENTER_TIMEOUT)
+                    .expect("launch decision"),
+            );
+            let res = launch_and_attach_cancellable_with(
+                run.path(),
+                Path::new("unused-gateway"),
+                &cancel,
+                |_, _, c| {
+                    signal_and_wait(label, &entered, c);
+                    Ok(decision.take().expect("decision"))
+                },
+                |_, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(42)
+                },
+                |_, _, _| anyhow::bail!("{label}: unexpected health wait"),
+            );
+            assert!(res.is_err(), "{label}: canceled launch race rejected");
+        },
+    ),
+    (
+        "launch race attach before return",
+        0,
+        |label, cancel, entered, count| {
+            let run = tempfile::TempDir::new().expect("tempdir");
+            let res = launch_and_attach_cancellable_with(
+                run.path(),
+                Path::new("unused-gateway"),
+                &cancel,
+                |_, _, c| {
+                    signal_and_wait(label, &entered, c);
+                    Ok(LaunchDecision::Attach(live_file(54_375, "stable-key")))
+                },
+                |_, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(42)
+                },
+                |_, _, _| anyhow::bail!("{label}: unexpected health wait"),
+            );
+            assert!(res.is_err(), "{label}: canceled attach rejected");
+        },
+    ),
+    (
+        "process launch effect gate",
+        0,
+        |label, cancel, entered, count| {
+            let run = tempfile::TempDir::new().expect("tempdir");
+            let mut decision = Some(
+                workshop_server_api::discovery::launch_or_attach(run.path(), ENTER_TIMEOUT)
+                    .expect("launch decision"),
+            );
+            let res = launch_and_attach_cancellable_with(
+                run.path(),
+                Path::new("unused-gateway"),
+                &cancel,
+                |_, _, _| Ok(decision.take().expect("decision")),
+                |_, c| {
+                    if signal_and_wait(label, &entered, c) {
+                        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(42)
+                },
+                |_, _, _| anyhow::bail!("{label}: unexpected health wait"),
+            );
+            assert!(res.is_err(), "{label}: canceled launch rejected");
+        },
+    ),
+    (
+        "publication effect gate",
+        0,
+        |label, cancel, entered, count| {
+            let res = cancel
+                .run_if_active(|| {
+                    if signal_and_wait(label, &entered, &cancel) {
+                        anyhow::bail!("publication canceled");
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .ok_or_else(|| anyhow::anyhow!("publication canceled"))
+                .and_then(|outcome| outcome);
+            assert!(res.is_err(), "{label}: canceled publication rejected");
+        },
+    ),
+];
+
+#[test]
+fn exit_joins_a_supervisor_blocked_in_any_recovery_phase() {
+    for &(label, expected_count, run) in CANCELLATION_CASES {
+        assert_canceled_phase(label, expected_count, run);
+    }
 }

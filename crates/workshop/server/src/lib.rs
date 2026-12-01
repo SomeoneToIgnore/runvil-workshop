@@ -19,9 +19,9 @@
 //! `workshop_socket` (the two sockets share `websocket`), the
 //! domain services (`workshop-gateway`, `workshop-status`,
 //! `workshop-menu`), and the vocabulary crates (`workshop-protocol`,
-//! `workshop-registry`, `workshop-support`) are assembled in `app`
-//! (helpers in `app::compose`), where every subsystem self-registers its
-//! routes, state handles, and push channels into the registry.
+//! `workshop-registry`, `workshop-support`) are assembled in `app`,
+//! where every subsystem self-registers its routes, state handles, and
+//! push channels into the registry.
 //!
 //! ## Invariants
 //!
@@ -63,7 +63,6 @@ mod agents;
 mod app;
 mod assets;
 mod cross_site;
-mod csp;
 mod error;
 mod routes;
 mod serve;

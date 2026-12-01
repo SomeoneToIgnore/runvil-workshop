@@ -5,3 +5,4 @@ mod fidelity;
 mod read;
 mod recorder;
 mod result;
+mod support;

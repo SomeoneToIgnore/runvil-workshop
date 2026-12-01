@@ -47,14 +47,12 @@
 //!   `AgentRecorder` a launch gets from `TursoRecorder::for_agent` is the
 //!   only `RunRecorder` here, and it writes its agent at `begin_run`.
 
-mod append;
 mod error;
-mod read;
+mod log;
 mod record;
 mod recorder;
-mod schema;
 
-pub use append::RunLog;
 pub use error::LogError;
+pub use log::RunLog;
 pub use record::{Record, RecordFilter, RecordKind, RunId, RunMeta, RunRow, Seq, StoredRecord};
 pub use recorder::{AgentRecorder, TursoRecorder};

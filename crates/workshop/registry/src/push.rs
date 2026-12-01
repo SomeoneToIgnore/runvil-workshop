@@ -14,6 +14,7 @@
 //! Every intent degrades to a no-op while its sink slot is empty, so a
 //! producer spawned before its subsystem registers never fails.
 
+use serde_json::Value;
 use workshop_protocol::{Activity, Severity, StatusBarUpdate};
 
 use crate::Registry;
@@ -96,7 +97,7 @@ impl Push {
     /// entries. The single choke point for catalog publishes: the menu
     /// revalidates its selection against the new catalog and republishes
     /// the workbench snapshot when it changed.
-    pub fn push_models_catalog(&self, models: Vec<serde_json::Value>) {
+    pub fn push_models_catalog(&self, models: Vec<Value>) {
         if let Some(catalog) = self.registry.sink::<dyn CatalogSink>() {
             catalog.publish(models);
         }

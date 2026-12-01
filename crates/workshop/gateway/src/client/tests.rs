@@ -1,18 +1,23 @@
 //! Tests for the gateway client: the client basics live here beside the
-//! shared mock-server helper; the progress, socket, switch, and timeout
+//! test-only timeout override; the progress, socket, switch, and timeout
 //! areas each have their own submodule.
 
 use super::*;
+use crate::test_support::serve;
 
 mod progress;
 mod socket;
 mod switch;
 mod timeouts;
 
-/// Binds `app` on a free loopback port and returns its base URL.
-async fn serve(app: axum::Router) -> String {
-    let (addr, _handle) = workshop_support::fixtures::serve(app).await;
-    format!("http://{addr}")
+impl GatewayClient {
+    /// Overrides the request and probe bounds, so tests can trip them
+    /// without waiting out the production values.
+    pub(crate) fn with_timeouts_for_test(mut self, request: Duration, health: Duration) -> Self {
+        self.request_timeout = request;
+        self.health_timeout = health;
+        self
+    }
 }
 
 #[test]

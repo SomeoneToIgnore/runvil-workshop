@@ -4,8 +4,6 @@
 //! `/user/state`) self-register their routes through the registry
 //! instead of appearing here.
 
-pub(crate) mod assets;
 pub(crate) mod gateway_config;
-pub(crate) mod health;
 pub(crate) mod prompts;
 pub(crate) mod realtime;

@@ -1,8 +1,13 @@
-//! The embedded workshop UI assets and the file-serving helper; the routes
-//! that expose them sit in [`crate::routes::assets`].
+//! The embedded workshop UI assets and the routes that serve them.
 
+use std::path;
+
+use axum::Router;
+use axum::extract::Path;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde_json::Value;
 
 use crate::error::AppError;
 
@@ -12,11 +17,11 @@ use crate::error::AppError;
 /// recompile; release builds embed them into the binary.
 #[derive(rust_embed::Embed)]
 #[folder = "$OUT_DIR/ui-dist/"]
-pub(crate) struct UiAssets;
+struct UiAssets;
 
 /// How long a cache may hold one asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CachePolicy {
+enum CachePolicy {
     /// A stable URL whose content changes between builds (`index.html`,
     /// the logical `app.js` route): force revalidation on every load, so
     /// a heuristic cache never serves a stale script against a newer
@@ -38,118 +43,130 @@ impl CachePolicy {
     }
 }
 
-/// The build's logical-to-hashed name map, parsed from the UI build's
-/// `manifest.json`. The server resolves the stable routes (`/app.js`,
-/// `/app.css`) through it to the current hashed files.
-#[derive(Clone, Debug)]
-pub(crate) struct AssetManifest {
-    /// The hashed bundle path serving the logical `app.js`.
-    app_js: String,
-    /// The hashed bundle path serving the logical `app.css`.
-    app_css: String,
-}
-
-impl AssetManifest {
-    /// The hashed target for one logical name, or None when the manifest
-    /// does not map it.
-    pub(crate) fn resolve(&self, logical: &str) -> Option<&str> {
-        match logical {
-            "app.js" => Some(&self.app_js),
-            "app.css" => Some(&self.app_css),
-            _ => None,
-        }
-    }
-}
-
-/// The server's webview asset layer: the embedded UI bundle.
-pub(crate) struct EmbeddedAssets;
-
-impl EmbeddedAssets {
-    /// Returns one asset's bytes, or None when the name is absent.
-    pub(crate) fn get(path: &str) -> Option<Vec<u8>> {
-        UiAssets::get(path).map(|asset| asset.data.into_owned())
-    }
-
-    /// The build's asset manifest, or None when the build emitted none.
-    pub(crate) fn manifest() -> Option<AssetManifest> {
-        let asset = UiAssets::get("manifest.json")?;
-        // A parse failure is safe to ignore: the build writes the manifest
-        // itself and embeds it beside the assets, so malformed JSON means a
-        // corrupt build output rather than user input. Treating it as "no
-        // manifest" degrades the logical routes to the same AssetMissing
-        // 404 a missing manifest produces, instead of panicking the server.
-        let value: serde_json::Value = serde_json::from_slice(&asset.data).ok()?;
-        let target = |logical: &str| value.get(logical)?.as_str().map(str::to_string);
-        Some(AssetManifest {
-            app_js: target("app.js")?,
-            app_css: target("app.css")?,
-        })
-    }
+/// The UI asset routes: the index page, the bundled script and styles
+/// (stable logical routes resolving through the build's manifest, plus
+/// the content-hashed `bundle/` files the stamped index page loads
+/// directly), the code-split chunks the bundle lazy-loads, the PCM
+/// worklet, and the program icon at 1x and 2x. Stateless: every response
+/// comes straight from [`UiAssets`].
+pub(crate) fn routes() -> Router {
+    Router::new()
+        .route(
+            "/",
+            get(|| async {
+                ui_asset(
+                    "index.html",
+                    "text/html; charset=utf-8",
+                    CachePolicy::Revalidate,
+                )
+            }),
+        )
+        .route(
+            "/app.js",
+            get(|| async { logical_asset("app.js", "text/javascript; charset=utf-8") }),
+        )
+        .route(
+            "/app.css",
+            get(|| async { logical_asset("app.css", "text/css; charset=utf-8") }),
+        )
+        .route(
+            "/style.css",
+            get(|| async {
+                ui_asset(
+                    "style.css",
+                    "text/css; charset=utf-8",
+                    CachePolicy::Revalidate,
+                )
+            }),
+        )
+        .route(
+            "/pcm-worklet.js",
+            get(|| async {
+                ui_asset(
+                    "pcm-worklet.js",
+                    "text/javascript; charset=utf-8",
+                    CachePolicy::Revalidate,
+                )
+            }),
+        )
+        .route(
+            "/bundle/{*name}",
+            get(|Path(name): Path<String>| async move { hashed_asset("bundle", &name) }),
+        )
+        .route(
+            "/chunks/{*name}",
+            get(|Path(name): Path<String>| async move { hashed_asset("chunks", &name) }),
+        )
+        .route(
+            "/icons/runvil-icon.png",
+            get(|| async {
+                ui_asset(
+                    "icons/runvil-icon.png",
+                    "image/png",
+                    CachePolicy::Revalidate,
+                )
+            }),
+        )
+        .route(
+            "/icons/runvil-icon@2x.png",
+            get(|| async {
+                ui_asset(
+                    "icons/runvil-icon@2x.png",
+                    "image/png",
+                    CachePolicy::Revalidate,
+                )
+            }),
+        )
 }
 
 /// Serves one embedded UI asset with the given content type and cache
 /// policy.
-pub(crate) fn ui_asset(path: &str, content_type: &'static str, cache: CachePolicy) -> Response {
-    match EmbeddedAssets::get(path) {
-        Some(data) => (
+fn ui_asset(path: &str, content_type: &'static str, cache: CachePolicy) -> Response {
+    match UiAssets::get(path) {
+        Some(asset) => (
             [
                 (header::CONTENT_TYPE, content_type),
                 (header::CACHE_CONTROL, cache.header_value()),
             ],
-            data,
+            asset.data,
         )
             .into_response(),
         None => AppError::AssetMissing(path.to_string()).into_response(),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use axum::http::StatusCode;
-
-    use super::*;
-
-    /// Asserts an asset name answers 404 rather than file contents.
-    fn assert_asset_misses(path: &str) {
-        let response = ui_asset(path, "text/plain; charset=utf-8", CachePolicy::Revalidate);
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "{path:?} must not escape the asset root"
-        );
-    }
-
-    // These pin traversal parity between the two build profiles: release
-    // misses the embed map by construction, while a debug build reads
-    // `$OUT_DIR/ui-dist/` from disk at request time and must refuse names
-    // resolving outside it. That guarantee covers request-supplied names
-    // only: rust-embed 8.12.0 deliberately still serves an out-of-root
-    // symlink planted inside the asset root, a bypass outside the parity
-    // pinned here. The absolute target names this crate's own manifest - a
-    // file that exists on disk - so it can only fail on containment; the
-    // relative targets may also fail on absence.
-
-    #[test]
-    fn relative_traversal_answers_not_found() {
-        assert_asset_misses("../../Cargo.toml");
-    }
-
-    #[test]
-    fn backslash_traversal_answers_not_found() {
-        assert_asset_misses(r"..\..\Cargo.toml");
-    }
-
-    #[test]
-    fn absolute_path_answers_not_found() {
-        assert_asset_misses(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
-    }
-
-    #[test]
-    fn the_cache_policies_render_their_header_values() {
-        assert_eq!(CachePolicy::Revalidate.header_value(), "no-cache");
-        assert_eq!(
-            CachePolicy::Immutable.header_value(),
-            "public, max-age=31536000, immutable"
-        );
+/// Serves one logical bundle route by resolving the build's `manifest.json`
+/// to the current content-hashed file. A parse failure or missing manifest
+/// degrades to the same `AssetMissing` 404 rather than panicking.
+fn logical_asset(logical: &str, content_type: &'static str) -> Response {
+    let manifest = UiAssets::get("manifest.json")
+        .and_then(|asset| serde_json::from_slice::<Value>(&asset.data).ok());
+    match manifest
+        .as_ref()
+        .and_then(|value| value.get(logical))
+        .and_then(Value::as_str)
+    {
+        Some(target) => ui_asset(target, content_type, CachePolicy::Revalidate),
+        None => AppError::AssetMissing(logical.to_string()).into_response(),
     }
 }
+
+/// Serves one content-hashed entry or code-split chunk under `prefix`
+/// (`bundle` or `chunks`). Only the two kinds esbuild emits (`.js`, `.css`)
+/// are served, and the responses are cached immutably.
+fn hashed_asset(prefix: &str, name: &str) -> Response {
+    let full = format!("{prefix}/{name}");
+    let extension = path::Path::new(name).extension();
+    let content_type = if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("js")) {
+        "text/javascript; charset=utf-8"
+    } else if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("css")) {
+        "text/css; charset=utf-8"
+    } else {
+        return AppError::AssetMissing(full).into_response();
+    };
+    ui_asset(&full, content_type, CachePolicy::Immutable)
+}
+
+#[cfg(test)]
+#[path = "assets-tests.rs"]
+mod tests;

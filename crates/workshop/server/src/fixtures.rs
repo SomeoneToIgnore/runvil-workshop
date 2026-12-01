@@ -1,6 +1,17 @@
 //! Integration-test seams that exercise Workshop behavior in-process.
 
 #[cfg(feature = "test-fixtures")]
+use std::time::Duration;
+
+#[cfg(feature = "test-fixtures")]
+use workshop_gateway::{GatewayBinding, GatewayClient};
+
+#[cfg(feature = "test-fixtures")]
+use crate::{
+    AppState, Config, GatewayPublicationError, GatewayUpdater, ServerHandle, SpawnError, serve,
+};
+
+#[cfg(feature = "test-fixtures")]
 pub use crate::app::state_with_gateway_and_restart_bound;
 pub use crate::app::{Omit, state_with_gateway, state_with_gateway_omitting};
 pub use workshop_gateway::{GatewayHealth, Heartbeat};
@@ -19,7 +30,7 @@ pub use workshop_gateway::test_gateway::{ValidatedGateway, run_validated_gateway
 /// Returns the embedding binary's restricted Gateway publisher from fixture state.
 #[cfg(feature = "test-fixtures")]
 #[must_use]
-pub fn gateway_updater(state: &crate::AppState) -> crate::GatewayUpdater {
+pub fn gateway_updater(state: &AppState) -> GatewayUpdater {
     state.gateway_updater()
 }
 
@@ -27,15 +38,15 @@ pub fn gateway_updater(state: &crate::AppState) -> crate::GatewayUpdater {
 /// sidecar capability.
 ///
 /// # Errors
-/// Returns [`crate::GatewayPublicationError::Build`] when the fixture client
+/// Returns [`GatewayPublicationError::Build`] when the fixture client
 /// cannot initialize, or
-/// [`crate::GatewayPublicationError::PublicationClosed`] after teardown.
+/// [`GatewayPublicationError::PublicationClosed`] after teardown.
 #[cfg(feature = "test-fixtures")]
 pub fn replace_gateway(
-    updater: &crate::GatewayUpdater,
+    updater: &GatewayUpdater,
     base_url: &str,
     api_key: &str,
-) -> Result<(), crate::GatewayPublicationError> {
+) -> Result<(), GatewayPublicationError> {
     updater.replace_fixture(base_url, api_key)
 }
 
@@ -43,14 +54,14 @@ pub fn replace_gateway(
 #[cfg(feature = "test-fixtures")]
 #[must_use]
 pub fn spawn_heartbeat(
-    client: workshop_gateway::GatewayClient,
+    client: GatewayClient,
     push: Push,
     health: GatewayHealth,
-    interval: std::time::Duration,
+    interval: Duration,
     backoff: ReconnectBackoff,
 ) -> Heartbeat {
     workshop_gateway::spawn_heartbeat(
-        workshop_gateway::GatewayBinding::from_client(client),
+        GatewayBinding::from_client(client),
         push,
         health,
         interval,
@@ -70,6 +81,6 @@ fn validated_gateway_fixture_process() {
 
 /// Spawns a Workshop test server against the explicit configured Gateway.
 #[cfg(feature = "test-fixtures")]
-pub fn spawn(config: crate::Config) -> Result<crate::ServerHandle, crate::SpawnError> {
-    crate::serve::spawn_resolved(config)
+pub fn spawn(config: Config) -> Result<ServerHandle, SpawnError> {
+    serve::spawn_resolved(config)
 }

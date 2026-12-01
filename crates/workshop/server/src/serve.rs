@@ -10,13 +10,21 @@
 //! barrier reports [`Termination`] back through [`ServerHandle::shutdown`],
 //! so a held socket can never park the embedding binary.
 
+use std::io;
+use std::net::SocketAddr;
 use std::sync::mpsc;
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::app::{StateError, router, state_with_gateway};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::TcpListener;
+use tokio::runtime;
+use tokio::sync::oneshot;
+use workshop_gateway::discovery::ValidatedConnection;
 use workshop_gateway::{GatewayUpdater, ResolvedGateway};
 use workshop_support::Config;
+
+use crate::app::{StateError, router, state_with_gateway};
 
 /// How long a signaled shutdown waits for in-flight connections to drain
 /// before the watchdog abandons the graceful path. axum's drain waits on
@@ -50,10 +58,10 @@ pub enum Termination {
 pub struct ServerHandle {
     url: String,
     gateway: GatewayUpdater,
-    initial_gateway_identity: Option<workshop_gateway::discovery::ValidatedConnection>,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    initial_gateway_identity: Option<ValidatedConnection>,
+    shutdown: Option<oneshot::Sender<()>>,
     stopped: mpsc::Receiver<Termination>,
-    thread: Option<JoinHandle<std::io::Result<()>>>,
+    thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl ServerHandle {
@@ -75,9 +83,7 @@ impl ServerHandle {
     /// Returns the validated local Gateway identity initially published into
     /// server state, or `None` when explicit configuration won resolution.
     #[must_use]
-    pub fn initial_gateway_identity(
-        &self,
-    ) -> Option<&workshop_gateway::discovery::ValidatedConnection> {
+    pub fn initial_gateway_identity(&self) -> Option<&ValidatedConnection> {
         self.initial_gateway_identity.as_ref()
     }
 
@@ -92,7 +98,7 @@ impl ServerHandle {
     /// # Errors
     /// Returns `std::io::Error` if the server stopped with an error or the
     /// server thread panicked.
-    pub fn shutdown(mut self) -> std::io::Result<Termination> {
+    pub fn shutdown(mut self) -> io::Result<Termination> {
         self.gateway.close_publication();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -101,7 +107,7 @@ impl ServerHandle {
         self.join_inner()?;
         // The barrier is sent on every post-readiness path, so a missing
         // report means the thread died without running its teardown.
-        stopped.map_err(|_| std::io::Error::other("the server thread stopped without reporting"))
+        stopped.map_err(|_| io::Error::other("the server thread stopped without reporting"))
     }
 
     /// Waits for the server thread to finish on its own, without signaling
@@ -110,17 +116,17 @@ impl ServerHandle {
     /// # Errors
     /// Returns `std::io::Error` if the server stopped with an error or the
     /// server thread panicked.
-    pub fn join(mut self) -> std::io::Result<()> {
+    pub fn join(mut self) -> io::Result<()> {
         self.join_inner()
     }
 
-    fn join_inner(&mut self) -> std::io::Result<()> {
+    fn join_inner(&mut self) -> io::Result<()> {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
         match thread.join() {
             Ok(result) => result,
-            Err(_) => Err(std::io::Error::other("workshop server thread panicked")),
+            Err(_) => Err(io::Error::other("workshop server thread panicked")),
         }
     }
 }
@@ -150,7 +156,7 @@ pub enum SpawnError {
     /// thread could not be spawned.
     #[non_exhaustive]
     #[error("start workshop server")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 }
 
 /// Spawns the workshop server on a dedicated thread and blocks until the
@@ -175,15 +181,6 @@ pub(crate) fn spawn_resolved(config: Config) -> Result<ServerHandle, SpawnError>
     spawn_inner(config, Some(gateway), SHUTDOWN_GRACE)
 }
 
-/// [`spawn`] with the shutdown grace window injectable, so tests prove the
-/// forced path in milliseconds instead of waiting out the real window.
-/// Discovery is bypassed, so a test never consults the real run directory.
-#[cfg(test)]
-fn spawn_with_grace(config: Config, grace: Duration) -> Result<ServerHandle, SpawnError> {
-    let gateway = ResolvedGateway::from_config(&config.gateway);
-    spawn_inner(config, Some(gateway), grace)
-}
-
 fn spawn_inner(
     config: Config,
     gateway: Option<ResolvedGateway>,
@@ -201,13 +198,100 @@ fn spawn_inner(
     };
     let initial_gateway_identity = gateway.identity().cloned();
     let (ready_tx, ready_rx) = mpsc::channel();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (stopped_tx, stopped_rx) = mpsc::channel();
-    let thread = std::thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("workshop-server".to_string())
-        .spawn(move || serve_thread(config, gateway, ready_tx, shutdown_rx, &stopped_tx, grace))
+        .spawn(move || {
+            // The server thread's body: build a runtime, build state, bind, reopen
+            // the last workspace, signal readiness through `ready_tx`, then serve
+            // until `shutdown_rx` resolves. Startup failures report through
+            // `ready_tx`; only serving failures become the thread's return value.
+            let runtime = match runtime::Builder::new_multi_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(SpawnError::Io(error)));
+                    return Ok(());
+                }
+            };
+            let (outcome, result) = runtime.block_on(async move {
+                let state = match state_with_gateway(&config, &gateway) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(SpawnError::State(error)));
+                        return (Termination::Graceful, Ok(()));
+                    }
+                };
+                let listener = match reuse_bind(&config.server.bind) {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(SpawnError::Io(error)));
+                        return (Termination::Graceful, Ok(()));
+                    }
+                };
+                let address = match listener.local_addr() {
+                    Ok(address) => address,
+                    Err(error) => return (Termination::Graceful, Err(error)),
+                };
+                // The last-used workspace is restored after the bind, so a failed
+                // bind never opens its file, and before readiness, so readiness
+                // means the grants are already in place; a pointer that cannot be
+                // followed starts ephemeral and never fails boot.
+                state.reopen_last_workspace().await;
+                let app = router(state.clone());
+                let _ = ready_tx.send(Ok((format!("http://{address}"), state.gateway_updater())));
+                // The subsystems' registered background tasks start with serving
+                // and stop inside the same graceful-shutdown signal, so they
+                // never outlive the server.
+                let tasks: Vec<_> = state
+                    .registry()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.spawn())
+                    .collect();
+                let (draining_tx, draining_rx) = oneshot::channel();
+                let serve = async {
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                            // Arm the watchdog before draining the background
+                            // tasks, so the grace window bounds the whole stop.
+                            let _ = draining_tx.send(());
+                            for task in tasks {
+                                task.shutdown().await;
+                            }
+                        })
+                        .await
+                };
+                // axum's graceful shutdown waits for every connection it still
+                // tracks - a request wedged mid-body parks it, while WebSockets
+                // detach at upgrade (both pinned by the shutdown tests); once the
+                // window lapses the watchdog wins the select and the graceful
+                // wait is abandoned with the serve future.
+                let watchdog = async {
+                    let _ = draining_rx.await;
+                    tokio::time::sleep(grace).await;
+                };
+                let outcome = tokio::select! {
+                    result = serve => (Termination::Graceful, result),
+                    () = watchdog => (Termination::Forced, Ok(())),
+                };
+                state.close_gateway_publication();
+                outcome
+            });
+            // The barrier reports before teardown: the embedding binary's join is
+            // bounded by RUNTIME_TEARDOWN, not by what abandoned tasks still hold.
+            let _ = stopped_tx.send(outcome);
+            // A graceful serve-return is not quiescence: sessions that detached at
+            // upgrade can still be running, so both endings take the bounded
+            // teardown - canceled tasks collapse at their next yield, and a wedged
+            // blocking task is abandoned so it cannot park the embedding binary.
+            // Never `process::exit` here - this crate runs inside embedding binaries.
+            runtime.shutdown_timeout(RUNTIME_TEARDOWN);
+            result
+        })
         .map_err(|e| {
-            SpawnError::Io(std::io::Error::new(
+            SpawnError::Io(io::Error::new(
                 e.kind(),
                 format!("spawn the workshop-server thread: {e}"),
             ))
@@ -227,128 +311,25 @@ fn spawn_inner(
         }
         Err(_) => {
             let _ = thread.join();
-            Err(SpawnError::Io(std::io::Error::other(
+            Err(SpawnError::Io(io::Error::other(
                 "workshop server thread exited before binding",
             )))
         }
     }
 }
 
-/// The server thread's body: build a runtime, build state, bind, reopen
-/// the last workspace, signal readiness through `ready`, then serve until
-/// `shutdown` resolves. When it does, a watchdog bounds the graceful drain
-/// at `grace` before tearing the runtime down anyway, and `stopped` reports
-/// which of the two endings ran.
-///
-/// Startup failures are reported through `ready`; only serving failures
-/// become the thread's return value.
-fn serve_thread(
-    config: Config,
-    gateway: ResolvedGateway,
-    ready: mpsc::Sender<Result<(String, GatewayUpdater), SpawnError>>,
-    shutdown: tokio::sync::oneshot::Receiver<()>,
-    stopped: &mpsc::Sender<Termination>,
-    grace: Duration,
-) -> std::io::Result<()> {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let _ = ready.send(Err(SpawnError::Io(error)));
-            return Ok(());
-        }
-    };
-    let (outcome, result) = runtime.block_on(async move {
-        let state = match state_with_gateway(&config, &gateway) {
-            Ok(state) => state,
-            Err(error) => {
-                let _ = ready.send(Err(SpawnError::State(error)));
-                return (Termination::Graceful, Ok(()));
-            }
-        };
-        let listener = match reuse_bind(&config.server.bind) {
-            Ok(listener) => listener,
-            Err(error) => {
-                let _ = ready.send(Err(SpawnError::Io(error)));
-                return (Termination::Graceful, Ok(()));
-            }
-        };
-        let address = match listener.local_addr() {
-            Ok(address) => address,
-            Err(error) => return (Termination::Graceful, Err(error)),
-        };
-        // The last-used workspace is restored after the bind, so a failed
-        // bind never opens its file, and before readiness, so readiness
-        // means the grants are already in place; a pointer that cannot be
-        // followed starts ephemeral and never fails boot.
-        state.reopen_last_workspace().await;
-        let app = router(state.clone());
-        let _ = ready.send(Ok((format!("http://{address}"), state.gateway_updater())));
-        // The subsystems' registered background tasks start with serving
-        // and stop inside the same graceful-shutdown signal, so they
-        // never outlive the server.
-        let tasks: Vec<_> = state
-            .registry()
-            .tasks()
-            .iter()
-            .map(|task| task.spawn())
-            .collect();
-        let (draining_tx, draining_rx) = tokio::sync::oneshot::channel();
-        let serve = async {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown.await;
-                    // Arm the watchdog before draining the background
-                    // tasks, so the grace window bounds the whole stop.
-                    let _ = draining_tx.send(());
-                    for task in tasks {
-                        task.shutdown().await;
-                    }
-                })
-                .await
-        };
-        // axum's graceful shutdown waits for every connection it still
-        // tracks - a request wedged mid-body parks it, while WebSockets
-        // detach at upgrade (both pinned by the shutdown tests); once the
-        // window lapses the watchdog wins the select and the graceful
-        // wait is abandoned with the serve future.
-        let watchdog = async {
-            let _ = draining_rx.await;
-            tokio::time::sleep(grace).await;
-        };
-        let outcome = tokio::select! {
-            result = serve => (Termination::Graceful, result),
-            () = watchdog => (Termination::Forced, Ok(())),
-        };
-        state.close_gateway_publication();
-        outcome
-    });
-    // The barrier reports before teardown: the embedding binary's join is
-    // bounded by RUNTIME_TEARDOWN, not by what abandoned tasks still hold.
-    let _ = stopped.send(outcome);
-    // A graceful serve-return is not quiescence: sessions that detached at
-    // upgrade can still be running, so both endings take the bounded
-    // teardown - canceled tasks collapse at their next yield, and a wedged
-    // blocking task is abandoned so it cannot park the embedding binary.
-    // Never `process::exit` here - this crate runs inside embedding binaries.
-    runtime.shutdown_timeout(RUNTIME_TEARDOWN);
-    result
-}
-
 /// Parses `address` as a socket address and refuses any that is not
-/// loopback, with [`std::io::ErrorKind::InvalidInput`] either way.
-fn loopback_address(address: &str) -> std::io::Result<std::net::SocketAddr> {
-    let addr: std::net::SocketAddr = address.parse().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+/// loopback, with [`io::ErrorKind::InvalidInput`] either way.
+fn loopback_address(address: &str) -> io::Result<SocketAddr> {
+    let addr: SocketAddr = address.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
             format!("parse bind address {address}: {e}"),
         )
     })?;
     if !addr.ip().is_loopback() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             format!("refusing to bind {addr}: the workshop server binds only to loopback"),
         ));
     }
@@ -357,20 +338,16 @@ fn loopback_address(address: &str) -> std::io::Result<std::net::SocketAddr> {
 
 /// Binds a TCP listener with `SO_REUSEADDR` so a restart doesn't fail on
 /// TIME_WAIT sockets from the previous instance.
-fn reuse_bind(address: &str) -> std::io::Result<tokio::net::TcpListener> {
+fn reuse_bind(address: &str) -> io::Result<TcpListener> {
     // A second line of defense behind `spawn_inner`'s check: the socket
     // itself never binds a non-loopback address.
     let addr = loopback_address(address)?;
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
-    tokio::net::TcpListener::from_std(socket.into())
+    TcpListener::from_std(socket.into())
 }
 
 #[cfg(test)]

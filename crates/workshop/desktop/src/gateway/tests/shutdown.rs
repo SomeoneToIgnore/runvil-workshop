@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use super::validated_gateway;
-use crate::gateway::supervisor::{
-    GatewaySupervisor, SUPERVISOR_SHUTDOWN_BUDGET, SupervisedGatewayIdentity, SupervisionProbe,
-    SupervisorShutdown, run_supervision,
+use super::{TestIdentity, live_file, test_identity};
+use crate::gateway::{
+    GatewaySupervisor, SUPERVISOR_SHUTDOWN_BUDGET, SupervisionProbe, SupervisorShutdown,
+    run_supervision,
 };
+use crate::test_support::{validated_gateway, workshop_server};
 
 /// How long a test waits for a teardown that must finish while its worker
 /// is still parked. Shorter than [`SUPERVISOR_SHUTDOWN_BUDGET`], so a
@@ -20,16 +21,6 @@ const _: () = assert!(TEARDOWN_DEADLINE.as_millis() < SUPERVISOR_SHUTDOWN_BUDGET
 /// A shutdown budget longer than [`TEARDOWN_DEADLINE`], so a teardown that
 /// waits it out fails instead of passing late.
 const UNREACHED_BUDGET: Duration = Duration::from_secs(3600);
-
-/// A supervised identity reduced to its process boot.
-#[derive(Clone)]
-struct Boot(u64);
-
-impl SupervisedGatewayIdentity for Boot {
-    fn same_boot(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
 
 /// Runs `teardown` on its own thread while the caller keeps the worker
 /// parked. A teardown that waits for the worker cannot finish, so it
@@ -148,7 +139,7 @@ fn a_shut_down_supervisor_launches_nothing_when_its_gateway_later_disappears() {
     let worker_launches = Arc::clone(&launches);
     let supervisor = GatewaySupervisor::spawn(move |cancellation| {
         run_supervision(
-            Boot(1),
+            test_identity(live_file(54_375, "stable-key")),
             |current, _| {
                 if worker_gone.load(Ordering::SeqCst) {
                     SupervisionProbe::Missing
@@ -156,9 +147,9 @@ fn a_shut_down_supervisor_launches_nothing_when_its_gateway_later_disappears() {
                     SupervisionProbe::Replacement(current.clone())
                 }
             },
-            |_| -> anyhow::Result<Boot> {
+            |_| -> anyhow::Result<TestIdentity> {
                 worker_launches.fetch_add(1, Ordering::SeqCst);
-                Ok(Boot(2))
+                Ok(test_identity(live_file(54_376, "replacement-key")))
             },
             |_, _| Ok::<(), anyhow::Error>(()),
             |delay, cancellation| {
@@ -184,19 +175,7 @@ fn a_shut_down_supervisor_launches_nothing_when_its_gateway_later_disappears() {
 
 #[test]
 fn shutdown_revokes_publication_before_waking_a_late_worker() {
-    let state_dir = tempfile::TempDir::new().expect("create Workshop state directory");
-    let server = workshop_server_api::fixtures::spawn(workshop_server_api::Config {
-        gateway: workshop_server_api::GatewayConfig {
-            base_url: "http://127.0.0.1:54375".to_owned(),
-            api_key: "old-key".to_owned(),
-        },
-        server: workshop_server_api::ServerConfig {
-            bind: "127.0.0.1:0".to_owned(),
-            state_dir: state_dir.path().to_owned(),
-        },
-        agents: workshop_server_api::AgentsConfig::default(),
-    })
-    .expect("spawn Workshop");
+    let (_state_dir, server) = workshop_server(54_375, "old-key");
     let updater = server.gateway_updater();
     let worker_updater = updater.clone();
     let replacement_gateway = validated_gateway("replacement-key");

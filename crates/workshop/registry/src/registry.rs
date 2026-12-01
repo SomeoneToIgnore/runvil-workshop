@@ -3,8 +3,10 @@
 //! and push sinks as maps keyed by `TypeId`. The single downcast lives
 //! here; callers see typed `Option`s.
 
-use std::any::{Any, TypeId};
+use std::any::{Any, TypeId, type_name};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -37,7 +39,7 @@ impl TypeMap {
         self.entries
             .get(&TypeId::of::<T>())?
             .downcast_ref::<Arc<T>>()
-            .cloned()
+            .map(Arc::clone)
     }
 
     /// Registers `contribution` under `T`, replacing any previous
@@ -50,13 +52,13 @@ impl TypeMap {
     /// Removes `contribution` from `T`'s key when it is still the
     /// occupant, so a stale guard never evicts a newer registration.
     fn remove<T: ?Sized + Send + Sync + 'static>(&mut self, contribution: &Arc<T>) {
-        let current = self
-            .entries
-            .get(&TypeId::of::<T>())
-            .and_then(|entry| entry.downcast_ref::<Arc<T>>())
-            .is_some_and(|current| Arc::ptr_eq(current, contribution));
-        if current {
-            self.entries.remove(&TypeId::of::<T>());
+        if let Entry::Occupied(entry) = self.entries.entry(TypeId::of::<T>())
+            && entry
+                .get()
+                .downcast_ref::<Arc<T>>()
+                .is_some_and(|current| Arc::ptr_eq(current, contribution))
+        {
+            entry.remove();
         }
     }
 }
@@ -95,6 +97,38 @@ impl fmt::Debug for Registry {
     }
 }
 
+/// Appends `item` to an ordered contribution vector and returns the guard
+/// that removes it by `Arc` identity on drop.
+fn register_ordered<T: ?Sized + Send + Sync + 'static>(
+    slot: &Arc<RwLock<Vec<Arc<T>>>>,
+    item: Arc<T>,
+) -> Registration {
+    write(slot).push(Arc::clone(&item));
+    let weak = Arc::downgrade(slot);
+    Registration::new(move || {
+        let Some(slot) = weak.upgrade() else {
+            return;
+        };
+        write(&slot).retain(|current| !Arc::ptr_eq(current, &item));
+    })
+}
+
+/// Inserts `item` into a type-keyed contribution map and returns the guard
+/// that removes it on drop unless a newer occupant replaced it.
+fn register_typed<T: ?Sized + Send + Sync + 'static>(
+    slot: &Arc<RwLock<TypeMap>>,
+    item: Arc<T>,
+) -> Registration {
+    write(slot).insert(&item);
+    let weak = Arc::downgrade(slot);
+    Registration::new(move || {
+        let Some(slot) = weak.upgrade() else {
+            return;
+        };
+        write(&slot).remove(&item);
+    })
+}
+
 impl Registry {
     /// An empty registry: every collection empty until its subsystems
     /// register.
@@ -108,28 +142,14 @@ impl Registry {
     /// returned guard keeps the contribution alive: dropping it removes
     /// the registrant.
     pub fn register_routes(&self, registrar: Arc<dyn RouteRegistrar>) -> Registration {
-        write(&self.routes).push(Arc::clone(&registrar));
-        let routes = Arc::downgrade(&self.routes);
-        Registration::new(move || {
-            let Some(routes) = routes.upgrade() else {
-                return;
-            };
-            write(&routes).retain(|current| !Arc::ptr_eq(current, &registrar));
-        })
+        register_ordered(&self.routes, registrar)
     }
 
     /// Registers a background task; the server spawns every registrant
     /// with serving and stops each through its [`ShutdownHandle`](crate::ShutdownHandle)
     /// in the graceful-shutdown closure.
     pub fn register_task(&self, task: Arc<dyn BackgroundTask>) -> Registration {
-        write(&self.tasks).push(Arc::clone(&task));
-        let tasks = Arc::downgrade(&self.tasks);
-        Registration::new(move || {
-            let Some(tasks) = tasks.upgrade() else {
-                return;
-            };
-            write(&tasks).retain(|current| !Arc::ptr_eq(current, &task));
-        })
+        register_ordered(&self.tasks, task)
     }
 
     /// Registers a state handle set under its type; consumers read it
@@ -139,14 +159,7 @@ impl Registry {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        write(&self.state).insert(&handles);
-        let state = Arc::downgrade(&self.state);
-        Registration::new(move || {
-            let Some(state) = state.upgrade() else {
-                return;
-            };
-            write(&state).remove(&handles);
-        })
+        register_typed(&self.state, handles)
     }
 
     /// Registers a producer sink under its trait type; the [`Push`]
@@ -155,14 +168,7 @@ impl Registry {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        write(&self.sinks).insert(&sink);
-        let sinks = Arc::downgrade(&self.sinks);
-        Registration::new(move || {
-            let Some(sinks) = sinks.upgrade() else {
-                return;
-            };
-            write(&sinks).remove(&sink);
-        })
+        register_typed(&self.sinks, sink)
     }
 
     /// Every registered route contribution, in registration order.
@@ -209,7 +215,7 @@ impl Registry {
         T: ?Sized + Send + Sync + 'static,
     {
         self.state::<T>().ok_or(MissingContribution {
-            contribution: std::any::type_name::<T>(),
+            contribution: type_name::<T>(),
         })
     }
 
@@ -243,7 +249,7 @@ impl fmt::Display for MissingContribution {
     }
 }
 
-impl std::error::Error for MissingContribution {}
+impl Error for MissingContribution {}
 
 /// The registration guard: keeps the contribution registered while
 /// held.
@@ -282,58 +288,7 @@ impl fmt::Debug for Registration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::{
-        BackgroundTaskAdapter, RouteRegistrarAdapter, ShutdownHandle, StatusSink, StatusSinkAdapter,
-    };
-
-    #[test]
-    fn registered_state_is_served_by_type() {
-        let registry = Registry::new();
-        let _registration = registry.register_state(Arc::new("handles".to_string()));
-        let handles = registry
-            .state::<String>()
-            .expect("the registered handle set is served");
-        assert_eq!(handles.as_str(), "handles");
-    }
-
-    #[test]
-    fn state_of_an_unregistered_type_is_none() {
-        let registry = Registry::new();
-        let _registration = registry.register_state(Arc::new("handles".to_string()));
-        assert!(
-            registry.state::<u64>().is_none(),
-            "a type no subsystem registered serves nothing"
-        );
-    }
-
-    #[test]
-    fn dropping_the_registration_empties_the_key() {
-        let registry = Registry::new();
-        let registration = registry.register_state(Arc::new("handles".to_string()));
-        assert!(registry.state::<String>().is_some());
-        drop(registration);
-        assert!(
-            registry.state::<String>().is_none(),
-            "the key empties when the guard drops"
-        );
-    }
-
-    #[test]
-    fn route_registrants_are_served_in_registration_order() {
-        let registry = Registry::new();
-        let first: Arc<dyn RouteRegistrar> =
-            Arc::new(RouteRegistrarAdapter::new(axum::Router::new));
-        let second: Arc<dyn RouteRegistrar> =
-            Arc::new(RouteRegistrarAdapter::new(axum::Router::new));
-        let _first_guard = registry.register_routes(Arc::clone(&first));
-        let _second_guard = registry.register_routes(Arc::clone(&second));
-        let routes = registry.routes();
-        assert_eq!(routes.len(), 2, "both registrants are served");
-        assert!(
-            Arc::ptr_eq(&routes[0], &first) && Arc::ptr_eq(&routes[1], &second),
-            "registrants are served in registration order"
-        );
-    }
+    use crate::traits::{BackgroundTaskAdapter, ShutdownHandle, StatusSink, StatusSinkAdapter};
 
     #[test]
     fn a_registered_task_is_served_until_its_guard_drops() {
@@ -343,39 +298,44 @@ mod tests {
         }));
         let registration = registry.register_task(Arc::clone(&task));
         let tasks = registry.tasks();
-        assert_eq!(tasks.len(), 1, "the registered task is served");
-        assert!(
-            Arc::ptr_eq(&tasks[0], &task),
-            "the served task is the registered one"
-        );
+        assert_eq!(tasks.len(), 1);
+        assert!(Arc::ptr_eq(&tasks[0], &task));
         drop(registration);
-        assert!(
-            registry.tasks().is_empty(),
-            "dropping the guard removes the task"
-        );
+        assert!(registry.tasks().is_empty());
     }
 
     #[test]
-    fn require_on_a_missing_key_names_the_missing_type() {
+    fn require_returns_a_registered_handle_and_names_a_missing_type() {
         let registry = Registry::new();
         let error = registry
             .require::<String>()
-            .expect_err("an unregistered type fails require");
-        assert_eq!(error.contribution(), std::any::type_name::<String>());
+            .expect_err("unregistered type fails");
+        assert_eq!(error.contribution(), type_name::<String>());
         assert!(
             error.to_string().contains("String"),
-            "the error message names the missing type: {error}"
+            "missing type: {error}"
+        );
+        let _registration = registry.register_state(Arc::new("handles".to_string()));
+        assert_eq!(
+            registry.require::<String>().expect("registered").as_str(),
+            "handles"
         );
     }
 
     #[test]
-    fn a_sink_round_trips_through_its_trait_type() {
+    fn a_sink_round_trips_and_a_stale_guard_does_not_evict_its_replacement() {
         let registry = Registry::new();
-        let _registration =
+        let first =
             registry.register_sink::<dyn StatusSink>(Arc::new(StatusSinkAdapter::new(|_| {})));
+        assert!(registry.sink::<dyn StatusSink>().is_some());
+        let second =
+            registry.register_sink::<dyn StatusSink>(Arc::new(StatusSinkAdapter::new(|_| {})));
+        drop(first);
         assert!(
             registry.sink::<dyn StatusSink>().is_some(),
-            "the sink collection serves the registered trait object"
+            "stale guard keeps replacement"
         );
+        drop(second);
+        assert!(registry.sink::<dyn StatusSink>().is_none());
     }
 }

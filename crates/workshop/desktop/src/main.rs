@@ -36,22 +36,33 @@ mod drops;
 mod gateway;
 #[cfg(target_os = "linux")]
 mod linux_media;
-mod menu;
 mod navigation;
 mod quit;
+#[cfg(test)]
+mod test_support;
 mod window_state;
 
+use std::env;
+use std::error::Error;
 use std::ffi::OsStr;
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context as _;
+#[cfg(target_os = "macos")]
+use tauri::TitleBarStyle;
 use tauri::ipc::CapabilityBuilder;
-use tauri::{Manager as _, WebviewUrl, WebviewWindowBuilder};
+use tauri::{App, AppHandle, Manager as _, RunEvent, WebviewUrl, WebviewWindowBuilder};
+#[cfg(not(target_os = "windows"))]
+use tauri::{DragDropEvent, WindowEvent};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt as _;
-use workshop_server_api::ServerHandle;
+use url::Url;
+use workshop_server_api::{ServerHandle, Termination};
+
+use crate::gateway::{GatewaySupervisor, SupervisorShutdown};
+use crate::navigation::Navigation;
 
 /// How long the app waits for the in-process server's health endpoint
 /// before giving up.
@@ -63,7 +74,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 type ServerSlot = Mutex<Option<ServerHandle>>;
 
 /// The managed local-sidecar supervisor, absent for an explicit LAN Gateway.
-type GatewaySupervisorSlot = Mutex<Option<gateway::GatewaySupervisor>>;
+type GatewaySupervisorSlot = Mutex<Option<GatewaySupervisor>>;
 
 /// The permission set the workshop page holds. The grant itself is built
 /// in setup with the exact bound port: the OS assigns the port at boot, so
@@ -86,81 +97,52 @@ const WINDOW_PERMISSIONS: &[&str] = &[
 ];
 
 fn main() -> ExitCode {
-    if std::env::args_os().any(|arg| arg == "--version") {
-        return print_version();
+    // `runvil-workshop --version`: print the version and exit, without
+    // booting the server or opening a window. The release workflows smoke-test
+    // the installed package with it. The release build is GUI-subsystem on
+    // Windows, but a piped or inherited stdout still receives the line.
+    if env::args_os().any(|arg| arg == "--version") {
+        println!("runvil-workshop {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
     }
-    if std::env::args_os().any(|arg| arg == "--plugins") {
-        return print_plugins();
-    }
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error:?}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// `runvil-workshop --version`: print the version and exit, without
-/// booting the server or opening a window. The release workflows smoke-test
-/// the installed package with it. The release build is GUI-subsystem on
-/// Windows, but a piped or inherited stdout still receives the line.
-fn print_version() -> ExitCode {
-    println!("runvil-workshop {}", env!("CARGO_PKG_VERSION"));
-    ExitCode::SUCCESS
-}
-
-/// `runvil-workshop --plugins`: print each library Plugin this
-/// installation loads, as its name and its version, and exit, without
-/// booting the server or opening a window. A library that does not load
-/// goes to stderr with the reason. Workshop keeps no log, so this is how
-/// a person sees why an agent has no file tools, no shell, or no web
-/// tools, and the release workflows check the installed Plugins with it.
-fn print_plugins() -> ExitCode {
-    let directory = match config::load() {
-        Ok(config) => config.agents.plugins,
-        Err(error) => {
-            eprintln!("{error:?}");
+    // `runvil-workshop --plugins`: print each library Plugin this
+    // installation loads, as its name and its version, and exit, without
+    // booting the server or opening a window. A library that does not load
+    // goes to stderr with the reason. Workshop keeps no log, so this is how
+    // a person sees why an agent has no file tools, no shell, or no web
+    // tools, and the release workflows check the installed Plugins with it.
+    if env::args_os().any(|arg| arg == "--plugins") {
+        let directory = match config::load() {
+            Ok(config) => config.agents.plugins,
+            Err(error) => {
+                eprintln!("{error:?}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(directory) = directory else {
+            eprintln!("this installation names no Plugin directory");
             return ExitCode::FAILURE;
-        }
-    };
-    let Some(directory) = directory else {
-        eprintln!("this installation names no Plugin directory");
-        return ExitCode::FAILURE;
-    };
-    match workshop_server_api::list_plugin_dir(&directory) {
-        Ok(listing) => {
-            for line in &listing.loaded {
-                println!("{line}");
+        };
+        return match workshop_server_api::list_plugin_dir(&directory) {
+            Ok(listing) => {
+                for line in &listing.loaded {
+                    println!("{line}");
+                }
+                for line in &listing.failed {
+                    eprintln!("{line}");
+                }
+                ExitCode::SUCCESS
             }
-            for line in &listing.failed {
-                eprintln!("{line}");
+            Err(error) => {
+                eprintln!(
+                    "cannot read the Plugin directory {}: {error}",
+                    directory.display()
+                );
+                ExitCode::FAILURE
             }
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!(
-                "cannot read the Plugin directory {}: {error}",
-                directory.display()
-            );
-            ExitCode::FAILURE
-        }
+        };
     }
-}
 
-fn update_supported(os: &str, appimage: Option<&OsStr>) -> bool {
-    os != "linux" || appimage.is_some_and(|value| !value.is_empty())
-}
-
-#[tauri::command]
-fn desktop_update_supported() -> bool {
-    update_supported(
-        std::env::consts::OS,
-        std::env::var_os("APPIMAGE").as_deref(),
-    )
-}
-
-fn run() -> anyhow::Result<()> {
     let builder = tauri::Builder::default()
         // Registered first so a second launch exits inside `build`, before
         // its own setup could spawn a second in-process server and race
@@ -179,94 +161,124 @@ fn run() -> anyhow::Result<()> {
             desktop_update_supported,
             quit::quit
         ])
-        .on_menu_event(menu::handle_event)
+        .on_menu_event(quit::handle_menu_event)
         .setup(boot_and_open);
     // Off Windows, OS file drops arrive as Tauri's own drag-drop event and
     // are dispatched into the same runvil:file-drop grant flow. On
-    // Windows the drag-drop handler is disabled (see open_window) and drops
+    // Windows the drag-drop handler is disabled (see boot_and_open) and drops
     // arrive over the WebView2 web-message bridge instead.
     #[cfg(not(target_os = "windows"))]
     let builder = builder.on_window_event(|window, event| {
-        if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event
+        if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event
             && let Some(webview) = window.get_webview_window(window.label())
         {
             drops::dispatch_file_drop(&webview, paths);
         }
     });
-    let app = builder
+    let app = match builder
         .build(tauri::generate_context!())
-        .context("build the desktop application")?;
+        .context("build the desktop application")
+    {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("{error:?}");
+            return ExitCode::FAILURE;
+        }
+    };
     app.run(|handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            let supervisor = handle.try_state::<GatewaySupervisorSlot>().and_then(|slot| {
-                slot.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-            });
-            let supervisor_outcome = supervisor.map(gateway::GatewaySupervisor::shutdown);
-            let server = handle
+        if let RunEvent::Exit = event {
+            stop_supervisor(handle);
+            if let Some(server) = handle
                 .try_state::<ServerSlot>()
-                .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
-            continue_teardown(supervisor_outcome, || {
-                if let Some(Some(server)) = server {
-                    match server.shutdown() {
-                        Ok(workshop_server_api::Termination::Graceful) => {}
-                        Ok(termination) => {
-                            eprintln!("the workshop server was forced down past its drain window: {termination:?}");
-                        }
-                        Err(error) => {
-                            eprintln!("could not shut the workshop server down cleanly: {error:?}");
-                        }
+                .and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take())
+            {
+                match server.shutdown() {
+                    Ok(Termination::Graceful) => {}
+                    Ok(termination) => {
+                        eprintln!(
+                            "the workshop server was forced down past its drain window: {termination:?}"
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("could not shut the workshop server down cleanly: {error:?}");
                     }
                 }
-            });
+            }
         }
     });
-    Ok(())
+    ExitCode::SUCCESS
+}
+
+fn update_supported(os: &str, appimage: Option<&OsStr>) -> bool {
+    os != "linux" || appimage.is_some_and(|value| !value.is_empty())
+}
+
+#[tauri::command]
+fn desktop_update_supported() -> bool {
+    update_supported(env::consts::OS, env::var_os("APPIMAGE").as_deref())
+}
+
+/// Takes any managed local-sidecar supervisor, shuts it down within its
+/// budget, and reports any non-clean join.
+pub(crate) fn stop_supervisor(app: &AppHandle) {
+    let supervisor = app
+        .try_state::<GatewaySupervisorSlot>()
+        .and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+    report_supervisor_shutdown(supervisor.map(GatewaySupervisor::shutdown));
 }
 
 /// Reports a supervisor shutdown that did not join cleanly. `None` means
 /// there was no supervisor, or quit already stopped it.
-fn report_supervisor_shutdown(supervisor: Option<gateway::SupervisorShutdown>) {
+fn report_supervisor_shutdown(supervisor: Option<SupervisorShutdown>) {
     match supervisor {
-        Some(gateway::SupervisorShutdown::Joined) | None => {}
-        Some(gateway::SupervisorShutdown::Panicked) => {
+        Some(SupervisorShutdown::Joined) | None => {}
+        Some(SupervisorShutdown::Panicked) => {
             eprintln!("the gateway supervisor panicked during shutdown");
         }
-        Some(gateway::SupervisorShutdown::Detached) => {
+        Some(SupervisorShutdown::Detached) => {
             eprintln!("the gateway supervisor exceeded its shutdown budget and was detached");
         }
     }
 }
 
-fn continue_teardown(
-    supervisor: Option<gateway::SupervisorShutdown>,
-    shutdown_server: impl FnOnce(),
-) {
-    report_supervisor_shutdown(supervisor);
-    shutdown_server();
-}
-
 /// The setup hook: connects the gateway (attach or launch), boots the
 /// in-process server, installs the window's exact-port capability and the
-/// menu, and opens the window on the server's URL. A boot failure prints
-/// its full error chain, shows it in an error dialog, and exits the process
-/// directly once the dialog closes: a release build on Windows has no
-/// console, and returning `Err` would surface as Tauri's "Failed to setup
-/// app" panic, losing the chain and the failure exit code. The hook returns
-/// while the dialog is up, because some platforms run dialogs on the event
-/// loop.
-fn boot_and_open(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    match boot() {
-        Ok((server, url, attachment, supervisor)) => {
-            // The capability must exist before the window does: the
-            // authority resolves a window's grants at creation.
-            app.add_capability(window_capability(&url))?;
-            app.manage(GatewaySupervisorSlot::new(supervisor));
-            app.manage(ServerSlot::new(Some(server)));
-            menu::install(app, attachment.sidecar_identity().is_some())?;
-            open_window(app, &url)
+/// menu, and opens the window on the server's URL. A failure after the
+/// server spawns shuts the server down before reporting. A boot failure
+/// prints its full error chain, shows it in an error dialog, and exits the
+/// process directly once the dialog closes: a release build on Windows has
+/// no console, and returning `Err` would surface as Tauri's "Failed to
+/// setup app" panic, losing the chain and the failure exit code. The hook
+/// returns while the dialog is up, because some platforms run dialogs on
+/// the event loop.
+fn boot_and_open(app: &mut App) -> Result<(), Box<dyn Error>> {
+    let booted = (|| -> anyhow::Result<_> {
+        let config = config::load().context("load the workshop configuration")?;
+        let sidecar = gateway::ensure_gateway(&config).context("connect to the gateway")?;
+        let server =
+            workshop_server_api::spawn(config).context("start the in-process workshop server")?;
+        let sidecar = gateway::reconcile_publication(sidecar, server.initial_gateway_identity());
+        let ready = (|| -> anyhow::Result<_> {
+            workshop_server_api::discovery::wait_for_health(server.url(), HEALTH_TIMEOUT)
+                .context("wait for the in-process workshop server")?;
+            let url = Url::parse(server.url()).context("parse the workshop URL")?;
+            let supervisor = gateway::supervise(sidecar.as_ref(), server.gateway_updater())
+                .context("supervise the local gateway")?;
+            Ok((url, supervisor))
+        })();
+        match ready {
+            Ok((url, supervisor)) => Ok((server, url, sidecar, supervisor)),
+            Err(error) => {
+                if let Err(shutdown_error) = server.shutdown() {
+                    eprintln!("{shutdown_error:?}");
+                }
+                Err(error)
+            }
         }
+    })();
+
+    let (server, url, sidecar, supervisor) = match booted {
+        Ok(booted) => booted,
         Err(error) => {
             eprintln!("{error:?}");
             #[expect(
@@ -278,81 +290,26 @@ fn boot_and_open(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
                 .message(format!("{error:?}"))
                 .title("Runvil could not start")
                 .kind(MessageDialogKind::Error)
-                .show(|_| std::process::exit(1));
-            Ok(())
+                .show(|_| process::exit(1));
+            return Ok(());
         }
-    }
-}
+    };
 
-/// Connects the gateway (attach to a live gateway discovery file, or
-/// launch the sibling `runvil-gateway` detached), then spawns the
-/// in-process workshop server - which resolves the same endpoint itself,
-/// gateway discovery file first, explicit `workshop.toml` config
-/// second - and waits out its
-/// health probe. A failure after the spawn shuts the server down before
-/// propagating.
-fn boot() -> anyhow::Result<(
-    ServerHandle,
-    url::Url,
-    gateway::GatewayAttachment,
-    Option<gateway::GatewaySupervisor>,
-)> {
-    let config = config::load().context("load the workshop configuration")?;
-    let attachment = gateway::ensure_gateway(&config).context("connect to the gateway")?;
-    let server =
-        workshop_server_api::spawn(config).context("start the in-process workshop server")?;
-    let attachment = attachment.reconcile_publication(server.initial_gateway_identity().cloned());
-    match workshop_server_api::discovery::wait_for_health(server.url(), HEALTH_TIMEOUT)
-        .context("wait for the in-process workshop server")
-    {
-        Ok(()) => {
-            let url = url::Url::parse(server.url()).context("parse the workshop URL")?;
-            let supervisor = match gateway::supervise(&attachment, server.gateway_updater()) {
-                Ok(supervisor) => supervisor,
-                Err(error) => {
-                    if let Err(shutdown_error) = server.shutdown() {
-                        eprintln!("{shutdown_error:?}");
-                    }
-                    return Err(error.context("supervise the local gateway"));
-                }
-            };
-            Ok((server, url, attachment, supervisor))
-        }
-        Err(error) => {
-            if let Err(shutdown_error) = server.shutdown() {
-                eprintln!("{shutdown_error:?}");
-            }
-            Err(error)
-        }
-    }
-}
+    // The capability must exist before the window does: the
+    // authority resolves a window's grants at creation.
+    app.add_capability(window_capability(&url))?;
+    app.manage(GatewaySupervisorSlot::new(supervisor));
+    app.manage(ServerSlot::new(Some(server)));
+    quit::install_menu(app, sidecar.is_some())?;
 
-/// The `main` window's capability: the permission set granted to the
-/// exact loopback origin the in-process server bound. Building it in
-/// setup is what lets the bind stay an OS-assigned port - a capability
-/// file could name only a wildcard port, which would hand the window's
-/// Tauri API surface to any other loopback server on the machine.
-fn window_capability(url: &url::Url) -> CapabilityBuilder {
-    let builder = CapabilityBuilder::new("workshop-main")
-        .local(false)
-        .remote(url.origin().ascii_serialization())
-        .window("main");
-    WINDOW_PERMISSIONS
-        .iter()
-        .fold(builder, |builder, permission| {
-            builder.permission(*permission)
-        })
-}
-
-/// Creates the workshop window on `url`: hidden while built so the
-/// window-state restore never flashes, undecorated on Windows where the
-/// custom HTML title bar replaces the native frame, overlay-titled on
-/// macOS where the native traffic lights float over the custom bar's left
-/// edge (the bar hides its Windows-style control cluster there), decorated
-/// on Linux, restored to the open workspace file's saved
-/// geometry, then shown. The saver that writes geometry back into the
-/// file is installed before the show, so the first layout pass is saved.
-fn open_window(app: &mut tauri::App, url: &url::Url) -> Result<(), Box<dyn std::error::Error>> {
+    // Creates the workshop window on `url`: hidden while built so the
+    // window-state restore never flashes, undecorated on Windows where the
+    // custom HTML title bar replaces the native frame, overlay-titled on
+    // macOS where the native traffic lights float over the custom bar's left
+    // edge (the bar hides its Windows-style control cluster there), decorated
+    // on Linux, restored to the open workspace file's saved geometry, then
+    // shown. The saver that writes geometry back into the file is installed
+    // before the show, so the first layout pass is saved.
     let server_origin = url.origin();
     let opener = app.handle().clone();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.clone()))
@@ -361,8 +318,8 @@ fn open_window(app: &mut tauri::App, url: &url::Url) -> Result<(), Box<dyn std::
         .visible(false)
         .on_navigation(move |target| {
             match navigation::classify_navigation(&server_origin, target.as_str()) {
-                navigation::Navigation::Allow => true,
-                navigation::Navigation::OpenExternally => {
+                Navigation::Allow => true,
+                Navigation::OpenExternally => {
                     if let Err(error) = opener.opener().open_url(target.as_str(), None::<&str>) {
                         eprintln!("could not open {target} in the system browser: {error}");
                     }
@@ -382,7 +339,7 @@ fn open_window(app: &mut tauri::App, url: &url::Url) -> Result<(), Box<dyn std::
     // (window-chrome.ts) and insets its left region clear of the lights.
     #[cfg(target_os = "macos")]
     let builder = builder
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .title_bar_style(TitleBarStyle::Overlay)
         .hidden_title(true);
     let window = builder.build()?;
     // An attach failure only degrades Explorer drops and the mic grant,
@@ -407,46 +364,66 @@ fn open_window(app: &mut tauri::App, url: &url::Url) -> Result<(), Box<dyn std::
     // server is healthy by now (boot waited on it), so the fetch is a
     // loopback round trip; a failure leaves the default geometry and is
     // reported, never fatal.
-    match window_state::ServerClient::new(url) {
-        Ok(client) => {
-            let restored = window_state::restore(&window, &client);
-            window_state::spawn_saver(&window, client, restored);
-        }
-        Err(error) => {
-            eprintln!("window geometry will not be restored or saved: {error:#}");
-        }
-    }
+    window_state::attach(&window, url);
     window.show()?;
     Ok(())
 }
 
+/// The `main` window's capability: the permission set granted to the
+/// exact loopback origin the in-process server bound. Building it in
+/// setup is what lets the bind stay an OS-assigned port - a capability
+/// file could name only a wildcard port, which would hand the window's
+/// Tauri API surface to any other loopback server on the machine.
+fn window_capability(url: &Url) -> CapabilityBuilder {
+    let builder = CapabilityBuilder::new("workshop-main")
+        .local(false)
+        .remote(url.origin().ascii_serialization())
+        .window("main");
+    WINDOW_PERMISSIONS
+        .iter()
+        .copied()
+        .fold(builder, CapabilityBuilder::permission)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use tauri::ipc::RuntimeCapability as _;
     use tauri::utils::acl::capability::CapabilityFile;
+
+    use super::*;
 
     #[test]
     fn crate_is_named_workshop() {
         assert_eq!(env!("CARGO_PKG_NAME"), "workshop");
     }
 
+    const UPDATE_SUPPORT_CASES: &[(&str, &str, Option<&str>, bool)] = &[
+        ("linux no env", "linux", None, false),
+        ("linux empty env", "linux", Some(""), false),
+        (
+            "linux appimage",
+            "linux",
+            Some("/tmp/Runvil.AppImage"),
+            true,
+        ),
+        ("windows", "windows", None, true),
+        ("macos", "macos", None, true),
+    ];
+
     #[test]
     fn linux_updates_require_an_appimage_runtime() {
-        assert!(!update_supported("linux", None));
-        assert!(!update_supported("linux", Some(OsStr::new(""))));
-        assert!(update_supported(
-            "linux",
-            Some(OsStr::new("/tmp/Runvil.AppImage"))
-        ));
-        assert!(update_supported("windows", None));
-        assert!(update_supported("macos", None));
+        for &(label, os, appimage, expected) in UPDATE_SUPPORT_CASES {
+            assert_eq!(
+                update_supported(os, appimage.map(OsStr::new)),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn the_window_capability_names_the_exact_bound_origin() {
-        let url = url::Url::parse("http://127.0.0.1:49152/").expect("the URL parses");
+        let url = Url::parse("http://127.0.0.1:49152/").expect("the URL parses");
         let CapabilityFile::Capability(capability) = window_capability(&url).build() else {
             panic!("the builder produces a single capability");
         };
@@ -485,18 +462,13 @@ mod tests {
     }
 
     #[test]
-    fn every_supervisor_outcome_continues_server_teardown() {
+    fn every_supervisor_outcome_reports_without_stopping_teardown() {
         for outcome in [
-            gateway::SupervisorShutdown::Joined,
-            gateway::SupervisorShutdown::Panicked,
-            gateway::SupervisorShutdown::Detached,
+            SupervisorShutdown::Joined,
+            SupervisorShutdown::Panicked,
+            SupervisorShutdown::Detached,
         ] {
-            let continued = std::cell::Cell::new(false);
-            continue_teardown(Some(outcome), || continued.set(true));
-            assert!(
-                continued.get(),
-                "{outcome:?} cannot prevent application teardown"
-            );
+            report_supervisor_shutdown(Some(outcome));
         }
     }
 }

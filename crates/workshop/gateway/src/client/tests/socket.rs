@@ -3,8 +3,6 @@
 
 use super::*;
 
-use crate::client::socket::realtime_url;
-
 #[test]
 fn an_http_gateway_upgrades_to_ws() {
     let url = realtime_url("http://127.0.0.1:8081").expect("http upgrades");

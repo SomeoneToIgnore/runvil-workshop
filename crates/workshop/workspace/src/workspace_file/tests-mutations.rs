@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::test_support::{empty_contents, names_in, reopen_contents};
 
 /// A grant row for `path`; the position is deliberately wrong so a test
 /// proves the file assigns its own.
@@ -13,16 +14,6 @@ fn grant(path: &str) -> GrantRow {
         path: PathBuf::from(path),
         position: 99,
         added_at: "2026-09-16T11:00:00Z".to_string(),
-    }
-}
-
-/// A contents value with no grants and no window.
-fn empty_contents(name: &str) -> WorkspaceContents {
-    WorkspaceContents {
-        name: name.to_string(),
-        grants: Vec::new(),
-        window_state: None,
-        ui_state: empty_ui_state(),
     }
 }
 
@@ -43,30 +34,6 @@ fn positions_of(contents: &WorkspaceContents) -> Vec<u32> {
 /// The five window fields as a tuple, for equality assertions.
 fn fields_of(state: WindowState) -> (u32, u32, i32, i32, bool) {
     (state.width, state.height, state.x, state.y, state.maximized)
-}
-
-/// The sorted names of every entry directly inside `dir`.
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .expect("the directory lists")
-        .map(|entry| {
-            entry
-                .expect("entry reads")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
-}
-
-/// Opens `path`, reads its contents, and closes it again.
-async fn reopen_contents(path: &Path) -> WorkspaceContents {
-    let file = WorkspaceFile::open(path).await.expect("the file reopens");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
-    contents
 }
 
 #[tokio::test]

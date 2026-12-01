@@ -20,6 +20,7 @@
 //! the updater replaces only that bundle or that file.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 // The installers, built in `cppalliance/runvil`, lay the payload out under
@@ -100,7 +101,7 @@ pub fn running_appimage(
     let under = |dir: &Path| workshop_exe.starts_with(dir);
     let inside = appimage.is_absolute()
         && appdir.is_absolute()
-        && (under(appdir) || std::fs::canonicalize(appdir).is_ok_and(|dir| under(&dir)));
+        && (under(appdir) || fs::canonicalize(appdir).is_ok_and(|dir| under(&dir)));
     inside.then(|| appimage.to_path_buf())
 }
 
@@ -121,7 +122,7 @@ fn first_file(candidates: Vec<PathBuf>) -> Option<PathBuf> {
 /// needs an execute bit: a downloaded AppImage starts without one, and
 /// launching it would fail.
 fn runnable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
+    let Ok(metadata) = fs::metadata(path) else {
         return false;
     };
     #[cfg(unix)]
@@ -150,7 +151,7 @@ fn gateway_candidates(
         candidates.push(dir.join(layout.gateway_exe()));
     }
     if matches!(layout, Layout::MacOs)
-        && let Some(dir) = bundle_dir(workshop_exe)
+        && let Some(dir) = app_bundle(workshop_exe).and_then(Path::parent)
     {
         candidates.push(bundle_exe(dir, GATEWAY_BUNDLE_NAME, layout.gateway_exe()));
     }
@@ -181,11 +182,13 @@ fn plugin_dir(layout: Layout, workshop_exe: &Path, appimage: Option<&Path>) -> O
             .and_then(|_| beside.parent()?.parent())
             .map(|mount| mount.join(APPIMAGE_PLUGIN_PARENT)),
     };
-    Some(
-        inside
-            .unwrap_or_else(|| beside.to_path_buf())
-            .join(PLUGIN_DIR_NAME),
-    )
+    Some(match inside {
+        Some(mut dir) => {
+            dir.push(PLUGIN_DIR_NAME);
+            dir
+        }
+        None => beside.join(PLUGIN_DIR_NAME),
+    })
 }
 
 /// The `.app` bundle `exe` runs from, when `exe` sits at
@@ -200,11 +203,6 @@ fn app_bundle(exe: &Path) -> Option<&Path> {
         && contents.file_name()? == "Contents"
         && bundle.extension()? == "app";
     is_bundle.then_some(bundle)
-}
-
-/// The directory holding the `.app` bundle `exe` runs from.
-fn bundle_dir(exe: &Path) -> Option<&Path> {
-    app_bundle(exe)?.parent()
 }
 
 fn bundle_exe(dir: &Path, bundle: &str, exe: &str) -> PathBuf {

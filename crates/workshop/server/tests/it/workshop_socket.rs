@@ -19,7 +19,6 @@ mod status;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -86,28 +85,4 @@ where
             return frame;
         }
     }
-}
-
-/// Reads frames until `accept` holds, within a generous deadline,
-/// returning every frame read - the accepted one last.
-async fn frames_until<S>(
-    socket: &mut S,
-    accept: impl Fn(&serde_json::Value) -> bool,
-) -> Vec<serde_json::Value>
-where
-    S: futures_util::Stream<Item = Result<tungstenite::Message, tungstenite::Error>> + Unpin,
-{
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let mut frames = Vec::new();
-        loop {
-            let frame = read_frame(socket).await;
-            let found = accept(&frame);
-            frames.push(frame);
-            if found {
-                return frames;
-            }
-        }
-    })
-    .await
-    .expect("the expected frame arrives within the deadline")
 }

@@ -7,6 +7,8 @@
 //! picker, or file-drop bridge. Other schemes (`about:blank`, `data:`)
 //! and unparseable values are left to the webview.
 
+use url::{Origin, Url};
+
 /// What the app does with a URL the webview wants to navigate to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Navigation {
@@ -20,8 +22,8 @@ pub(crate) enum Navigation {
 /// same-origin http(s) URL (the in-process server) loads in the webview,
 /// while any other absolute http(s) URL opens in the system browser.
 #[must_use]
-pub(crate) fn classify_navigation(server: &url::Origin, target: &str) -> Navigation {
-    let Ok(url) = url::Url::parse(target) else {
+pub(crate) fn classify_navigation(server: &Origin, target: &str) -> Navigation {
+    let Ok(url) = Url::parse(target) else {
         return Navigation::Allow;
     };
     if !matches!(url.scheme(), "http" | "https") {
@@ -36,90 +38,87 @@ pub(crate) fn classify_navigation(server: &url::Origin, target: &str) -> Navigat
 
 #[cfg(test)]
 mod tests {
+    use url::Url;
+
+    use super::Navigation::{Allow, OpenExternally};
     use super::{Navigation, classify_navigation};
 
-    /// The origin of the in-process server the test window was opened on.
-    fn server_origin(url: &str) -> url::Origin {
-        match url::Url::parse(url) {
-            Ok(parsed) => parsed.origin(),
-            Err(error) => panic!("the test server URL must parse: {error}"),
-        }
-    }
+    const SERVER: &str = "http://127.0.0.1:7910/";
 
-    #[test]
-    fn same_origin_urls_load_in_the_webview() {
-        let server = server_origin("http://127.0.0.1:7910/");
-        for url in [
-            "http://127.0.0.1:7910/",
-            "http://127.0.0.1:7910/ws",
+    // `None` server uses `SERVER`.
+    const CASES: &[(&str, Option<&str>, &str, Navigation)] = &[
+        ("same origin root", None, SERVER, Allow),
+        ("same origin path", None, "http://127.0.0.1:7910/ws", Allow),
+        (
+            "same origin query/hash",
+            None,
             "http://127.0.0.1:7910/settings?tab=keys#top",
-        ] {
-            assert_eq!(
-                classify_navigation(&server, url),
-                Navigation::Allow,
-                "{url}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_default_port_normalizes_into_the_origin() {
-        let server = server_origin("https://127.0.0.1/");
-        assert_eq!(
-            classify_navigation(&server, "https://127.0.0.1:443/"),
-            Navigation::Allow
-        );
-    }
-
-    #[test]
-    fn other_loopback_origins_open_in_the_system_browser() {
-        let server = server_origin("http://127.0.0.1:7910/");
-        for url in [
-            // Another loopback server is not the workshop, whatever the
-            // port, scheme, or loopback spelling.
+            Allow,
+        ),
+        (
+            "https default port",
+            Some("https://127.0.0.1/"),
+            "https://127.0.0.1:443/",
+            Allow,
+        ),
+        (
+            "http default port",
+            Some("http://127.0.0.1/"),
+            "http://127.0.0.1:80/",
+            Allow,
+        ),
+        (
+            "loopback port",
+            None,
             "http://127.0.0.1:4000/",
+            OpenExternally,
+        ),
+        (
+            "loopback scheme",
+            None,
             "https://127.0.0.1:7910/",
+            OpenExternally,
+        ),
+        (
+            "loopback localhost",
+            None,
             "http://localhost:7910/",
-            "http://[::1]:7910/",
-        ] {
-            assert_eq!(
-                classify_navigation(&server, url),
-                Navigation::OpenExternally,
-                "{url}"
-            );
-        }
-    }
-
-    #[test]
-    fn external_urls_open_in_the_system_browser() {
-        let server = server_origin("http://127.0.0.1:7910/");
-        for url in [
+            OpenExternally,
+        ),
+        ("loopback ipv6", None, "http://[::1]:7910/", OpenExternally),
+        (
+            "external https",
+            None,
             "https://example.com/",
+            OpenExternally,
+        ),
+        (
+            "external lan ip",
+            None,
             "http://192.168.1.10/",
+            OpenExternally,
+        ),
+        (
+            "external lookalike",
+            None,
             "https://localhost.evil.example/",
-        ] {
-            assert_eq!(
-                classify_navigation(&server, url),
-                Navigation::OpenExternally,
-                "{url}"
-            );
-        }
-    }
+            OpenExternally,
+        ),
+        ("about blank", None, "about:blank", Allow),
+        ("data uri", None, "data:text/html,<p>hi</p>", Allow),
+        ("javascript uri", None, "javascript:void(0)", Allow),
+        ("unparseable", None, "not a url", Allow),
+        ("relative path", None, "/relative/path", Allow),
+        ("empty target", None, "", Allow),
+    ];
 
     #[test]
-    fn non_http_and_unparseable_targets_are_left_to_the_webview() {
-        let server = server_origin("http://127.0.0.1:7910/");
-        for url in [
-            "about:blank",
-            "data:text/html,<p>hi</p>",
-            "not a url",
-            "/relative/path",
-        ] {
-            assert_eq!(
-                classify_navigation(&server, url),
-                Navigation::Allow,
-                "{url}"
-            );
+    fn navigation_classification_cases() {
+        for &(label, server_url, target, expected) in CASES {
+            let server = Url::parse(server_url.unwrap_or(SERVER))
+                .unwrap_or_else(|e| panic!("{label}: server URL parses: {e}"))
+                .origin();
+            assert_eq!(classify_navigation(&server, target), expected, "{label}");
         }
     }
 }

@@ -9,29 +9,32 @@ use super::*;
 /// The last second that RFC 3339 has a text for, `9999-12-31T23:59:59Z`.
 const LAST_SECOND_OF_9999: u64 = 253_402_300_799;
 
-#[test]
-fn a_count_of_seconds_formats_as_its_utc_date_and_time() {
-    let cases = [
-        (0, "1970-01-01T00:00:00Z"),
-        (951_782_400, "2000-02-29T00:00:00Z"),
-        (951_868_799, "2000-02-29T23:59:59Z"),
-        (1_000_000_000, "2001-09-09T01:46:40Z"),
-        (1_709_164_800, "2024-02-29T00:00:00Z"),
-        (LAST_SECOND_OF_9999, "9999-12-31T23:59:59Z"),
-    ];
-    for (seconds, text) in cases {
-        assert_eq!(rfc3339_of_seconds(seconds), text, "{seconds} seconds");
-    }
-}
+const FORMAT_CASES: &[(&str, u64, &str)] = &[
+    ("unix_epoch", 0, "1970-01-01T00:00:00Z"),
+    ("leap_2000_start", 951_782_400, "2000-02-29T00:00:00Z"),
+    ("leap_2000_end", 951_868_799, "2000-02-29T23:59:59Z"),
+    ("billion_seconds", 1_000_000_000, "2001-09-09T01:46:40Z"),
+    ("leap_2024_start", 1_709_164_800, "2024-02-29T00:00:00Z"),
+    ("century_2100_feb_28", 4_107_542_399, "2100-02-28T23:59:59Z"),
+    ("century_2100_mar_01", 4_107_542_400, "2100-03-01T00:00:00Z"),
+    (
+        "last_second_of_9999",
+        LAST_SECOND_OF_9999,
+        "9999-12-31T23:59:59Z",
+    ),
+    (
+        "first_second_of_10000",
+        LAST_SECOND_OF_9999 + 1,
+        "10000-01-01T00:00:00Z",
+    ),
+    ("u64_max", u64::MAX, "584554051223-11-09T07:00:15Z"),
+];
 
 #[test]
-fn a_century_year_that_400_does_not_divide_has_no_leap_day() {
-    assert_eq!(rfc3339_of_seconds(4_107_542_399), "2100-02-28T23:59:59Z");
-    assert_eq!(
-        rfc3339_of_seconds(4_107_542_400),
-        "2100-03-01T00:00:00Z",
-        "the second after February 28 of 2100 is in March"
-    );
+fn a_count_of_seconds_formats_as_its_utc_date_and_time() {
+    for &(label, seconds, text) in FORMAT_CASES {
+        assert_eq!(rfc3339_of_seconds(seconds), text, "{label} ({seconds}s)");
+    }
 }
 
 #[test]
@@ -57,20 +60,6 @@ fn a_time_before_the_epoch_reads_as_the_epoch() {
             "{earlier:?} before the epoch"
         );
     }
-}
-
-#[test]
-fn a_year_past_9999_prints_every_digit_it_has() {
-    assert_eq!(
-        rfc3339_of_seconds(LAST_SECOND_OF_9999 + 1),
-        "10000-01-01T00:00:00Z",
-        "the second after the last one RFC 3339 has a text for"
-    );
-    assert_eq!(
-        rfc3339_of_seconds(u64::MAX),
-        "584554051223-11-09T07:00:15Z",
-        "the largest count of seconds formats too"
-    );
 }
 
 #[test]

@@ -10,7 +10,7 @@ use workshop_server_api::discovery::{
 };
 
 use super::super::{fixture_gateway, live_file, probe_own_image};
-use crate::gateway::supervisor::{
+use crate::gateway::{
     RECOVERY_POLL_INTERVAL, SystemClock, WaitClock, wait_for_launched_file_cancellable_with,
 };
 

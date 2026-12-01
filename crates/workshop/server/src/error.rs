@@ -17,7 +17,6 @@
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-
 use runvil::{Error, ErrorCode};
 use workshop_gateway::GatewayError;
 use workshop_protocol::ErrorEnvelope;
@@ -138,10 +137,11 @@ impl IntoResponse for AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use std::io;
 
+    use serde_json::Value;
+
+    use super::*;
     use crate::app::test_helpers::body_bytes;
 
     /// A distinctive injected cause for leak-boundary assertions.
@@ -174,7 +174,7 @@ mod tests {
             .expect("the envelope sets content-type");
         assert_eq!(content_type, "application/json");
         let body = body_bytes(response).await;
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("the envelope is JSON");
+        let json: Value = serde_json::from_slice(&body).expect("the envelope is JSON");
         assert_eq!(
             json["error"]["message"], "cross-site request refused",
             "the pinned user-visible message is identical in every build"
@@ -225,7 +225,7 @@ mod tests {
         let response = AppError::Gateway(GatewayError::transport_for_test(Box::new(injected_io())))
             .into_response();
         let body = body_bytes(response).await;
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("the envelope is JSON");
+        let json: Value = serde_json::from_slice(&body).expect("the envelope is JSON");
         assert_eq!(
             json["error"]["message"],
             "gateway transport error: injected disk failure"

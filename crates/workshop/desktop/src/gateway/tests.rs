@@ -4,16 +4,15 @@ use std::io::{Read, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use workshop_server_api::discovery::{
-    GatewayDiscoveryFile, Resolution, SidecarError, ValidatedConnection,
+    CancellationToken, GatewayDiscoveryFile, Resolution, SidecarError, ValidatedConnection,
 };
 
-use super::boot as gateway_boot;
-use super::supervisor::{
-    GatewaySupervisor, RecoveryCandidate, RecoveryOwnership, SupervisedGatewayIdentity,
-    SupervisorShutdown,
+use super::{
+    GatewaySupervisor, RecoveryCandidate, SUPERVISOR_SHUTDOWN_BUDGET, SidecarIdentity,
+    SupervisedGatewayIdentity,
 };
 
 mod boot;
@@ -21,6 +20,32 @@ mod cancellation;
 mod identity;
 mod recovery;
 mod shutdown;
+
+/// The Gateway executable's file name, which test fixtures plant.
+#[cfg(windows)]
+const GATEWAY_EXE_NAME: &str = "runvil-gateway.exe";
+/// The Gateway executable's file name, which test fixtures plant.
+#[cfg(not(windows))]
+const GATEWAY_EXE_NAME: &str = "runvil-gateway";
+
+impl GatewaySupervisor {
+    /// Spawns one owned supervisor thread.
+    fn spawn(supervise: impl FnOnce(CancellationToken) + Send + 'static) -> anyhow::Result<Self> {
+        Self::spawn_inner(None, SUPERVISOR_SHUTDOWN_BUDGET, supervise)
+    }
+
+    fn spawn_with_budget(
+        shutdown_budget: Duration,
+        supervise: impl FnOnce(CancellationToken) + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_inner(None, shutdown_budget, supervise)
+    }
+
+    fn completion_waker_for_test(&self) -> impl Fn() + Send + 'static {
+        let completion = self.completion.clone();
+        move || completion.state.wake.notify_all()
+    }
+}
 
 /// A supervised identity whose boot token the test chooses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,21 +73,9 @@ fn test_identity(file: GatewayDiscoveryFile) -> TestIdentity {
 /// Claims ownership of a validated child through its own pid.
 fn owned_candidate(identity: ValidatedConnection) -> RecoveryCandidate {
     match RecoveryCandidate::authenticate(identity.pid(), identity) {
-        RecoveryOwnership::Owned(candidate) => candidate,
-        RecoveryOwnership::Unowned(_) => panic!("the validated child pid authenticates ownership"),
+        SidecarIdentity::Candidate(candidate) => candidate,
+        SidecarIdentity::Stable(_) => panic!("the validated child pid authenticates ownership"),
     }
-}
-
-fn assert_bounded_supervisor_shutdown(supervisor: GatewaySupervisor, finished: &AtomicBool) {
-    assert_eq!(
-        supervisor.shutdown(),
-        SupervisorShutdown::Joined,
-        "Workshop exit joins the canceled supervisor within its budget"
-    );
-    assert!(
-        finished.load(Ordering::SeqCst),
-        "shutdown returns only after the supervisor thread exits"
-    );
 }
 
 /// Resolves against the test process's own image.
@@ -159,20 +172,6 @@ fn accepts_bearer(request: &str, expected_key: &str) -> bool {
     })
 }
 
-/// Starts the shared named-process Gateway fixture in this test binary.
-fn validated_gateway(expected_key: &str) -> workshop_server_api::fixtures::ValidatedGateway {
-    workshop_server_api::fixtures::ValidatedGateway::spawn_in(
-        expected_key,
-        "gateway::tests::validated_gateway_fixture_process",
-    )
-}
-
-#[test]
-#[ignore = "runs only as a named child process"]
-fn validated_gateway_fixture_process() {
-    workshop_server_api::fixtures::run_validated_gateway_fixture_process();
-}
-
 /// Sends one plain GET to the Workshop fixture.
 fn get(url: &str, path: &str) -> String {
     let url = url::Url::parse(url).expect("the Workshop URL parses");
@@ -195,7 +194,7 @@ fn get(url: &str, path: &str) -> String {
 fn exe_dir(with_gateway: bool) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::TempDir::new().expect("tempdir");
     if with_gateway {
-        let exe = dir.path().join(gateway_boot::GATEWAY_EXE_NAME);
+        let exe = dir.path().join(GATEWAY_EXE_NAME);
         std::fs::write(&exe, b"").expect("plant the sibling exe");
         // The installed-Gateway lookup skips a file it cannot run.
         #[cfg(unix)]

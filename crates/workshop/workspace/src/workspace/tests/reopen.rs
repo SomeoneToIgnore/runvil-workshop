@@ -5,15 +5,7 @@
 //! keeps writing to).
 
 use super::*;
-
-use crate::workspace_file::WorkspaceFile;
-
-/// The `-wal` sidecar the database keeps beside `path`.
-fn wal_of(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push("-wal");
-    PathBuf::from(name)
-}
+use crate::test_support::{file_grants, wal_of};
 
 /// `path` spelled with a redundant `.` segment before its file name, so
 /// it names the same file through a different string.
@@ -21,21 +13,6 @@ fn dotted(path: &Path) -> PathBuf {
     let parent = path.parent().expect("the file has a parent");
     let name = path.file_name().expect("the file has a name");
     parent.join(".").join(name)
-}
-
-/// The grant paths the file at `path` holds, read straight from disk
-/// through a fresh handle, in file order.
-async fn grants_on_disk(path: &Path) -> Vec<PathBuf> {
-    let file = WorkspaceFile::open(path)
-        .await
-        .expect("the workspace file reopens from disk");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
-    contents
-        .grants
-        .into_iter()
-        .map(|grant| grant.path)
-        .collect()
 }
 
 #[tokio::test]
@@ -77,9 +54,7 @@ async fn reopening_the_current_file_keeps_the_wal_and_later_grants() {
     // database at the next yield). With the backing still open, the
     // sidecar must be on disk: the reopens above must not have unlinked
     // it from under the surviving actor.
-    let live = workspace
-        .backing_file_for_test()
-        .expect("the backing is installed");
+    let live = workspace.backing_file().expect("the backing is installed");
     drop(workspace);
     assert!(
         wal_of(&file_path).is_file(),
@@ -90,7 +65,7 @@ async fn reopening_the_current_file_keeps_the_wal_and_later_grants() {
     live.close().await;
     let mut expected = vec![root_one, root_two];
     expected.sort();
-    let mut on_disk = grants_on_disk(&file_path).await;
+    let mut on_disk = file_grants(&file_path).await;
     on_disk.sort();
     assert_eq!(
         on_disk, expected,
@@ -108,7 +83,7 @@ async fn reopening_the_current_file_starts_no_second_actor() {
         .await
         .expect("save as creates");
     let before = workspace
-        .backing_file_for_test()
+        .backing_file()
         .expect("save as installed a backing");
 
     workspace
@@ -117,7 +92,7 @@ async fn reopening_the_current_file_starts_no_second_actor() {
         .expect("reopening the current file succeeds");
 
     let after = workspace
-        .backing_file_for_test()
+        .backing_file()
         .expect("the backing is still installed");
     assert!(
         before.is_same_handle(&after),

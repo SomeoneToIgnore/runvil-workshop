@@ -1,11 +1,57 @@
-//! Asset route tests: content types, cache headers, hashed bundles, and chunk-path confinement.
+//! Asset and asset-route tests: content types, cache headers, hashed bundles,
+//! and traversal confinement.
 
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode, header};
 use tower::ServiceExt;
 
+use super::{CachePolicy, UiAssets, ui_asset};
 use crate::app::router;
 use crate::app::test_helpers::{body_bytes, state_for};
+
+/// Asserts an asset name answers 404 rather than file contents.
+fn assert_asset_misses(path: &str) {
+    let response = ui_asset(path, "text/plain; charset=utf-8", CachePolicy::Revalidate);
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "{path:?} must not escape the asset root"
+    );
+}
+
+// These pin traversal parity between the two build profiles: release
+// misses the embed map by construction, while a debug build reads
+// `$OUT_DIR/ui-dist/` from disk at request time and must refuse names
+// resolving outside it. That guarantee covers request-supplied names
+// only: rust-embed 8.12.0 deliberately still serves an out-of-root
+// symlink planted inside the asset root, a bypass outside the parity
+// pinned here. The absolute target names this crate's own manifest - a
+// file that exists on disk - so it can only fail on containment; the
+// relative targets may also fail on absence.
+
+#[test]
+fn relative_traversal_answers_not_found() {
+    assert_asset_misses("../../Cargo.toml");
+}
+
+#[test]
+fn backslash_traversal_answers_not_found() {
+    assert_asset_misses(r"..\..\Cargo.toml");
+}
+
+#[test]
+fn absolute_path_answers_not_found() {
+    assert_asset_misses(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+}
+
+#[test]
+fn the_cache_policies_render_their_header_values() {
+    assert_eq!(CachePolicy::Revalidate.header_value(), "no-cache");
+    assert_eq!(
+        CachePolicy::Immutable.header_value(),
+        "public, max-age=31536000, immutable"
+    );
+}
 
 /// Performs one GET against the router and returns the response.
 async fn get(uri: &str) -> Response<Body> {
@@ -31,7 +77,7 @@ fn cache_control(response: &Response<Body>) -> &header::HeaderValue {
 /// The build's asset manifest: the logical-to-hashed name map the UI
 /// build emits next to the bundle.
 fn asset_manifest() -> serde_json::Value {
-    let asset = crate::assets::UiAssets::get("manifest.json")
+    let asset = UiAssets::get("manifest.json")
         .unwrap_or_else(|| panic!("the UI build emits manifest.json"));
     serde_json::from_slice(&asset.data)
         .unwrap_or_else(|error| panic!("manifest.json is valid JSON: {error}"))
@@ -135,7 +181,7 @@ async fn program_icon_2x_is_served_as_png() {
 /// The code-split chunks have content-hashed names, so the test discovers
 /// one through the embedded asset listing rather than naming it.
 fn first_chunk_name(extension: &str) -> String {
-    crate::assets::UiAssets::iter()
+    UiAssets::iter()
         .map(std::borrow::Cow::into_owned)
         .find(|name| name.starts_with("chunks/") && name.ends_with(extension))
         .unwrap_or_else(|| panic!("the UI build emits a chunks/*{extension} chunk"))
@@ -195,7 +241,7 @@ async fn the_manifest_maps_logical_names_to_hashed_bundle_files() {
             "{logical} maps to a content-hashed bundle file, got {target:?}"
         );
         assert!(
-            crate::assets::UiAssets::get(target).is_some(),
+            UiAssets::get(target).is_some(),
             "the manifest target {target:?} exists in the bundle"
         );
     }
@@ -232,8 +278,8 @@ async fn the_logical_app_routes_serve_the_hashed_bytes() {
             "no-cache",
             "{uri} is a stable URL and must revalidate"
         );
-        let expected = crate::assets::UiAssets::get(&manifest_target(logical))
-            .expect("the manifest target exists");
+        let expected =
+            UiAssets::get(&manifest_target(logical)).expect("the manifest target exists");
         assert_eq!(
             &body_bytes(response).await[..],
             &expected.data[..],

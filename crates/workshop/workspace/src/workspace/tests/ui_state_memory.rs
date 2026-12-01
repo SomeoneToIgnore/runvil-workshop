@@ -4,59 +4,17 @@
 //! persist leaves the in-memory value standing, and save-as and
 //! duplicate start their new backing with the expected values.
 
-use std::collections::BTreeMap;
-
 use serde_json::json;
 use workshop_support::StateBucketValue;
 
 use super::*;
-
-use crate::workspace_file::{
-    UI_STATE_KEYS, WorkspaceContents, WorkspaceFile, empty_ui_state, open_database,
-};
+use crate::test_support::{empty_contents, kv_row_count, reopen_contents, sample_values};
+use crate::workspace_file::{UI_STATE_KEYS, WorkspaceFile, empty_ui_state};
 
 /// A validated put of `value` under `key`, as the route builds one.
 fn bucket(key: &str, value: &serde_json::Value) -> StateBucketValue {
     StateBucketValue::new(key, &UI_STATE_KEYS, value.to_string().as_bytes())
         .expect("the fixture is a valid put")
-}
-
-/// Opens the file at `path` directly, bypassing any `Workspace`, and
-/// returns the ui-state values it holds.
-async fn file_ui_state(path: &Path) -> BTreeMap<&'static str, Option<serde_json::Value>> {
-    let file = WorkspaceFile::open(path)
-        .await
-        .expect("the workspace file reopens on its own");
-    let contents = file.contents().await.expect("contents read");
-    file.close().await;
-    contents.ui_state
-}
-
-/// How many rows the kv table of the closed file at `path` holds.
-async fn kv_row_count(path: &Path) -> i64 {
-    let conn = open_database(path).await.expect("the closed file opens");
-    let mut rows = conn
-        .query("SELECT count(*) FROM kv", ())
-        .await
-        .expect("kv counts");
-    let row = rows
-        .next()
-        .await
-        .expect("the count row reads")
-        .expect("count yields one row");
-    row.get(0).expect("count is an integer")
-}
-
-/// One distinct value per allow-listed key.
-fn sample_values() -> [(&'static str, serde_json::Value); 3] {
-    [
-        ("layout", json!({ "version": 3, "zones": { "tree": 240 } })),
-        ("tree", json!({ "expanded": ["C:\\projects\\zebra"] })),
-        (
-            "closed_editors",
-            json!({ "paths": ["C:\\projects\\zebra\\a.md"] }),
-        ),
-    ]
 }
 
 #[tokio::test]
@@ -114,7 +72,7 @@ async fn put_with_a_file_open_persists_and_ui_state_reflects_it() {
     );
     workspace.close_backing_for_test().await;
 
-    let on_disk = file_ui_state(&path).await;
+    let on_disk = reopen_contents(&path).await.ui_state;
     for (key, value) in sample_values() {
         let expected = if key == "tree" { &replaced } else { &value };
         assert_eq!(
@@ -159,7 +117,12 @@ async fn overlapping_puts_to_one_key_leave_the_file_holding_what_memory_holds() 
     );
     workspace.close_backing_for_test().await;
     assert_eq!(
-        file_ui_state(&path).await.get("tree").cloned().flatten(),
+        reopen_contents(&path)
+            .await
+            .ui_state
+            .get("tree")
+            .cloned()
+            .flatten(),
         in_memory,
         "the file's row is the value memory last accepted"
     );
@@ -172,35 +135,21 @@ async fn open_reads_a_files_ui_state_into_memory_and_a_later_open_replaces_it() 
     let full_path = home.path().join("full.rvwork");
     let empty_path = home.path().join("empty.rvwork");
     // A file written through the storage layer alone.
-    let file = WorkspaceFile::create(
-        &full_path,
-        &WorkspaceContents {
-            name: "Full".to_string(),
-            grants: Vec::new(),
-            window_state: None,
-            ui_state: empty_ui_state(),
-        },
-    )
-    .await
-    .expect("the full file creates");
+    let file = WorkspaceFile::create(&full_path, &empty_contents("Full"))
+        .await
+        .expect("the full file creates");
     for (key, value) in sample_values() {
-        file.put_ui_state(&bucket(key, &value))
+        let put = bucket(key, &value);
+        file.put_ui_state(put.key(), put.text().to_owned())
             .await
             .expect("the storage layer writes");
     }
     file.close().await;
-    let empty = WorkspaceFile::create(
-        &empty_path,
-        &WorkspaceContents {
-            name: "Empty".to_string(),
-            grants: Vec::new(),
-            window_state: None,
-            ui_state: empty_ui_state(),
-        },
-    )
-    .await
-    .expect("the empty file creates");
-    empty.close().await;
+    WorkspaceFile::create(&empty_path, &empty_contents("Empty"))
+        .await
+        .expect("the empty file creates")
+        .close()
+        .await;
 
     let workspace = Workspace::new();
     workspace
@@ -250,7 +199,12 @@ async fn a_failed_persist_leaves_the_in_memory_value_standing() {
         "memory is the source of truth and stands"
     );
     assert_eq!(
-        file_ui_state(&path).await.get("layout").cloned().flatten(),
+        reopen_contents(&path)
+            .await
+            .ui_state
+            .get("layout")
+            .cloned()
+            .flatten(),
         None,
         "the closed file never saw the value"
     );
@@ -298,8 +252,9 @@ async fn save_as_starts_empty_and_duplicate_keeps_the_live_values() {
     );
     workspace.close_backing_for_test().await;
     assert_eq!(
-        file_ui_state(&copy_path)
+        reopen_contents(&copy_path)
             .await
+            .ui_state
             .get("layout")
             .cloned()
             .flatten(),

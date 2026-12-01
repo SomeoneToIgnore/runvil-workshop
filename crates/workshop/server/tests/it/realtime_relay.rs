@@ -6,7 +6,7 @@
 )]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
 use axum::extract::State;
@@ -30,28 +30,64 @@ struct UpstreamRequest {
     has_subprotocol: bool,
 }
 
+#[derive(Default)]
+struct ProbeData {
+    request: Option<UpstreamRequest>,
+    authorization: String,
+    pings: Vec<Vec<u8>>,
+    pongs: Vec<Vec<u8>>,
+    browser_close: Option<(u16, String)>,
+}
+
 #[derive(Clone, Default)]
 struct UpstreamProbe {
-    request: Arc<Mutex<Option<UpstreamRequest>>>,
-    pings: Arc<Mutex<Vec<Vec<u8>>>>,
-    pongs: Arc<Mutex<Vec<Vec<u8>>>>,
-    browser_close: Arc<Mutex<Option<(u16, String)>>>,
+    data: Arc<Mutex<ProbeData>>,
     control_seen: Arc<Notify>,
     close_seen: Arc<Notify>,
     disconnected: Arc<Notify>,
 }
 
-#[derive(Clone, Default)]
-struct FixtureUpstream {
-    frames: Arc<Vec<String>>,
-    gateway_bearer_seen: Arc<AtomicBool>,
-    browser_bearer_seen: Arc<AtomicBool>,
+impl UpstreamProbe {
+    fn lock(&self) -> MutexGuard<'_, ProbeData> {
+        self.data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn request(&self) -> UpstreamRequest {
+        self.lock()
+            .request
+            .clone()
+            .expect("upstream handshake recorded")
+    }
+
+    fn authorization(&self) -> String {
+        self.lock().authorization.clone()
+    }
+
+    fn pings(&self) -> Vec<Vec<u8>> {
+        self.lock().pings.clone()
+    }
+
+    fn pongs(&self) -> Vec<Vec<u8>> {
+        self.lock().pongs.clone()
+    }
+
+    fn browser_close(&self) -> Option<(u16, String)> {
+        self.lock().browser_close.clone()
+    }
+}
+
+#[derive(Clone)]
+struct UpstreamConfig {
+    expected_bearer: &'static str,
+    prelude: Arc<Vec<String>>,
+    echo_after_prelude: bool,
+    send_control_on_binary: bool,
+    probe: UpstreamProbe,
 }
 
 fn canonical_server_frames() -> Vec<String> {
-    // Workshop's own copy of the canonical sequences, under this crate's
-    // test fixtures. The Gateway keeps its own copy; `build-xtask`'s
-    // `realtime_wire_conformance` test reports drift between the two.
     let fixtures: serde_json::Value =
         serde_json::from_slice(include_bytes!("../fixtures/realtime/valid-sequences.json"))
             .expect("canonical Realtime sequences parse");
@@ -69,65 +105,39 @@ fn canonical_server_frames() -> Vec<String> {
             .expect("canonical sequence has events")
             .iter()
             .filter(|entry| entry["direction"] == "server")
-            .map(|entry| {
-                serde_json::to_string(&entry["message"]).expect("canonical event serializes")
-            })
+            .map(|entry| serde_json::to_string(&entry["message"]).expect("event serializes"))
             .collect::<Vec<_>>()
     })
     .collect()
 }
 
-impl UpstreamProbe {
-    fn request(&self) -> UpstreamRequest {
-        self.request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .expect("the upstream handshake was recorded")
-    }
-
-    fn pings(&self) -> Vec<Vec<u8>> {
-        self.pings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn pongs(&self) -> Vec<Vec<u8>> {
-        self.pongs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn browser_close(&self) -> Option<(u16, String)> {
-        self.browser_close
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-async fn fixture_upstream(
-    State(fixture): State<FixtureUpstream>,
+async fn mock_upstream(
+    State(config): State<UpstreamConfig>,
     headers: HeaderMap,
+    uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
     let authorization = headers
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    fixture
-        .gateway_bearer_seen
-        .store(authorization == "Bearer test-key", Ordering::Release);
-    fixture
-        .browser_bearer_seen
-        .store(authorization.contains("browser-secret"), Ordering::Release);
-    if authorization != "Bearer test-key" {
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let authorized = authorization == config.expected_bearer;
+    {
+        let mut data = config.probe.lock();
+        data.authorization = authorization;
+        data.request = Some(UpstreamRequest {
+            path: uri.path().to_owned(),
+            query: uri.query().unwrap_or_default().to_owned(),
+            has_origin: headers.contains_key(header::ORIGIN),
+            has_subprotocol: headers.contains_key("sec-websocket-protocol"),
+        });
+    }
+    if !authorized {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     ws.on_upgrade(move |mut socket| async move {
-        for frame in fixture.frames.iter() {
+        for frame in config.prelude.iter() {
             if socket
                 .send(Message::Text(frame.clone().into()))
                 .await
@@ -135,6 +145,9 @@ async fn fixture_upstream(
             {
                 return;
             }
+        }
+        if !config.echo_after_prelude {
+            return;
         }
         while let Some(Ok(message)) = socket.recv().await {
             match message {
@@ -147,107 +160,73 @@ async fn fixture_upstream(
                     if socket.send(Message::Binary(bytes)).await.is_err() {
                         return;
                     }
-                }
-                Message::Close(_) => return,
-                Message::Ping(_) | Message::Pong(_) => {}
-            }
-        }
-    })
-}
-
-async fn upstream(
-    State(probe): State<UpstreamProbe>,
-    headers: HeaderMap,
-    uri: Uri,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let has_origin = headers.contains_key(header::ORIGIN);
-    let has_subprotocol = headers.contains_key("sec-websocket-protocol");
-    *probe
-        .request
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(UpstreamRequest {
-        path: uri.path().to_owned(),
-        query: uri.query().unwrap_or_default().to_owned(),
-        has_origin,
-        has_subprotocol,
-    });
-    if authorization != "Bearer test-key" {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    ws.on_upgrade(move |mut socket| async move {
-        while let Some(Ok(message)) = socket.recv().await {
-            match message {
-                Message::Text(text) => {
-                    if socket.send(Message::Text(text)).await.is_err() {
-                        return;
-                    }
-                }
-                Message::Binary(bytes) => {
-                    if socket.send(Message::Binary(bytes)).await.is_err()
-                        || socket
+                    if config.send_control_on_binary
+                        && (socket
                             .send(Message::Ping(vec![9, 8, 7].into()))
                             .await
                             .is_err()
-                        || socket
-                            .send(Message::Pong(vec![6, 5, 4].into()))
-                            .await
-                            .is_err()
+                            || socket
+                                .send(Message::Pong(vec![6, 5, 4].into()))
+                                .await
+                                .is_err())
                     {
                         return;
                     }
                 }
                 Message::Pong(bytes) => {
-                    probe
-                        .pongs
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(bytes.to_vec());
-                    probe.control_seen.notify_one();
+                    {
+                        config.probe.lock().pongs.push(bytes.to_vec());
+                    }
+                    config.probe.control_seen.notify_one();
+                }
+                Message::Ping(bytes) => {
+                    {
+                        config.probe.lock().pings.push(bytes.to_vec());
+                    }
+                    config.probe.control_seen.notify_one();
                 }
                 Message::Close(frame) => {
                     if let Some(frame) = frame {
-                        *probe
-                            .browser_close
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        config.probe.lock().browser_close =
                             Some((frame.code, frame.reason.to_string()));
                     }
-                    probe.close_seen.notify_one();
+                    config.probe.close_seen.notify_one();
                     return;
-                }
-                Message::Ping(bytes) => {
-                    probe
-                        .pings
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(bytes.to_vec());
-                    probe.control_seen.notify_one();
                 }
             }
         }
-        probe.disconnected.notify_one();
+        config.probe.disconnected.notify_one();
     })
 }
 
-async fn spawn_probe() -> (String, UpstreamProbe) {
+async fn spawn_upstream(
+    expected_bearer: &'static str,
+    prelude: Vec<String>,
+    echo_after_prelude: bool,
+    send_control_on_binary: bool,
+) -> (String, UpstreamProbe) {
     let probe = UpstreamProbe::default();
+    let config = UpstreamConfig {
+        expected_bearer,
+        prelude: Arc::new(prelude),
+        echo_after_prelude,
+        send_control_on_binary,
+        probe: probe.clone(),
+    };
     let app = Router::new()
-        .route("/v1/realtime", get(upstream))
-        .with_state(probe.clone());
+        .route("/v1/realtime", get(mock_upstream))
+        .with_state(config);
     (spawn_gateway(app).await, probe)
 }
 
-async fn recv(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> ClientMessage {
+async fn spawn_probe() -> (String, UpstreamProbe) {
+    spawn_upstream("Bearer test-key", Vec::new(), true, true).await
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn recv(socket: &mut WsStream) -> ClientMessage {
     tokio::time::timeout(RECV_TIMEOUT, socket.next())
         .await
         .expect("a frame arrives before the deadline")
@@ -255,26 +234,13 @@ async fn recv(
         .expect("the relayed frame is valid")
 }
 
-/// Asserts that no frame precedes the echo of a fresh text marker. The
-/// relay forwards each direction in order and the probe upstream echoes
-/// in order, so a duplicate or forwarded frame already on its way
-/// arrives ahead of the echo, and the upstream has read every frame
-/// relayed before the marker.
-async fn assert_no_frame(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) {
+async fn assert_no_frame(socket: &mut WsStream) {
     let marker = "no-frame marker";
     socket
         .send(ClientMessage::Text(marker.into()))
         .await
         .expect("the marker sends");
-    assert_eq!(
-        recv(socket).await,
-        ClientMessage::Text(marker.into()),
-        "the terminated control frame produces no duplicate or forwarded frame"
-    );
+    assert_eq!(recv(socket).await, ClientMessage::Text(marker.into()));
 }
 
 async fn upstream_close(ws: WebSocketUpgrade) -> Response {
@@ -320,44 +286,21 @@ async fn send_large_frame_then_disconnect(
     })
 }
 
-async fn recovered_upstream(headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    let authorized = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        == Some("Bearer replacement-key");
-    if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    ws.on_upgrade(|mut socket| async move {
-        for event in [
-            r#"{"type":"session.created","session":{"id":"replacement"}}"#,
-            r#"{"type":"session.updated","session":{"include":["item.input_audio_transcription.hypothesis"]}}"#,
-        ] {
-            if socket.send(Message::Text(event.into())).await.is_err() {
-                return;
-            }
-        }
-    })
-}
-
 fn request_with(
     url: &str,
     origin: Option<&str>,
     subprotocol: Option<&str>,
 ) -> tokio_tungstenite::tungstenite::http::Request<()> {
-    let mut request = url
-        .into_client_request()
-        .expect("the WebSocket request builds");
+    let mut request = url.into_client_request().expect("WebSocket request builds");
     if let Some(origin) = origin {
-        request.headers_mut().insert(
-            header::ORIGIN,
-            origin.parse().expect("the test Origin is valid"),
-        );
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().expect("valid Origin"));
     }
     if let Some(subprotocol) = subprotocol {
         request.headers_mut().insert(
             "sec-websocket-protocol",
-            subprotocol.parse().expect("the test subprotocol is valid"),
+            subprotocol.parse().expect("valid subprotocol"),
         );
     }
     request
@@ -370,7 +313,7 @@ async fn rejected_status(request: tokio_tungstenite::tungstenite::http::Request<
     let SocketError::Http(response) = error else {
         panic!("the rejection is an HTTP response, got {error:?}");
     };
-    StatusCode::from_u16(response.status().as_u16()).expect("the status is standard")
+    StatusCode::from_u16(response.status().as_u16()).expect("standard status")
 }
 
 mod authentication;

@@ -383,6 +383,28 @@ impl JsonSocket {
         .expect("a matching frame arrives within the deadline")
     }
 
+    /// Receives frames until `keep` accepts one, returning every frame read
+    /// (the accepted frame last), failing after `deadline`.
+    pub(crate) async fn recv_frames_until(
+        &mut self,
+        deadline: Duration,
+        keep: impl Fn(&serde_json::Value) -> bool,
+    ) -> Vec<serde_json::Value> {
+        tokio::time::timeout(deadline, async {
+            let mut frames = Vec::new();
+            loop {
+                let frame = self.recv_json_within(deadline).await;
+                let found = keep(&frame);
+                frames.push(frame);
+                if found {
+                    break frames;
+                }
+            }
+        })
+        .await
+        .expect("a matching frame arrives within the deadline")
+    }
+
     /// Closes the socket with the normal close handshake.
     pub(crate) async fn close(mut self) {
         self.socket.close(None).await.expect("the socket closes");

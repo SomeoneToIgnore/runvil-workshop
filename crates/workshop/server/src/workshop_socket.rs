@@ -37,9 +37,6 @@
 //! ([`SocketState::registry`]), not named directly: an unregistered
 //! slot degrades the session to no status frames rather than failing it.
 
-#[path = "workshop_socket-menu.rs"]
-mod menu;
-
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,19 +46,20 @@ use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use tokio::sync::broadcast;
-use tokio::sync::broadcast::error::RecvError;
-
-use workshop_menu::{CatalogBus, MenuBus, MenuHandles};
-use workshop_protocol::{CatalogPush, StatusBarUpdate, WorkbenchSnapshot};
-use workshop_registry::{Registration, Registry, RouteRegistrarAdapter};
+use serde::Deserialize as _;
+use serde_json::Value;
+use workshop_gateway::{
+    GatewayClient, GatewaySnapshot, SwitchResponse, refresh_catalog, refresh_profiles,
+};
+use workshop_menu::{CatalogBus, MenuBus, MenuHandles, SwitchOutcome};
+use workshop_protocol::{Activity, SelectModelFrame, SwitchProfileFrame};
+use workshop_registry::{Push, Registration, Registry, RouteRegistrarAdapter, StatusChannel};
 use workshop_support::recv_or_pending;
 
-use crate::websocket::{SocketState, cross_site_refusal, send_error, send_frame};
-
-use self::menu::{select_model, start_switch};
+use crate::error::AppError;
+use crate::websocket::{SocketState, encode_frame, forward_broadcast, send_error, send_frame};
 
 /// How long a profile switch waits for a relaunched sidecar gateway to
 /// publish a replacement generation serving the selection before the
@@ -69,6 +67,14 @@ use self::menu::{select_model, start_switch};
 /// load publishes its listener first), so it covers process exit, the
 /// supervisor's relaunch, and the bind.
 const DEFAULT_RESTART_BOUND: Duration = Duration::from_secs(90);
+
+/// The status-bar text while a selection runs; the bar stays busy under
+/// it until the switch settles with its own terminal frame.
+const SWITCHING_LABEL: &str = "Switching profile...";
+
+/// How often the sequence re-reads the published gateway generation while
+/// waiting for the relaunched sidecar.
+const REPLACEMENT_POLL: Duration = Duration::from_millis(250);
 
 /// The `/ws` route state: the socket state every socket route shares
 /// (registry, origin policy, and the gateway and push accessors, reached
@@ -100,11 +106,6 @@ impl WorkshopSocketState {
         self
     }
 
-    /// The bound a profile switch waits for a relaunched sidecar.
-    fn restart_bound(&self) -> Duration {
-        self.restart_bound
-    }
-
     /// The catalog bus every `/ws` session forwards from, or `None`
     /// while the menu subsystem has not registered.
     fn catalog(&self) -> Option<CatalogBus> {
@@ -130,19 +131,18 @@ impl Deref for WorkshopSocketState {
     }
 }
 
-/// The `/ws` route. The upgrade answers immediately and then outlives
-/// any deadline, so none applies.
-fn routes(state: WorkshopSocketState) -> Router {
-    Router::new().route("/ws", get(upgrade)).with_state(state)
-}
-
 /// Registers the `/ws` route into the registry, merged into the server's
-/// API router. The returned guard keeps the registration alive; the
-/// composition root holds it for the process lifetime.
+/// API router. The upgrade answers immediately and then outlives any
+/// deadline, so none applies. The returned guard keeps the registration
+/// alive; the composition root holds it for the process lifetime.
 pub(crate) fn register(registry: &Registry, state: &WorkshopSocketState) -> Registration {
     registry.register_routes(Arc::new(RouteRegistrarAdapter::new({
         let state = state.clone();
-        move || routes(state.clone())
+        move || {
+            Router::new()
+                .route("/ws", get(upgrade))
+                .with_state(state.clone())
+        }
     })))
 }
 
@@ -171,7 +171,7 @@ async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Response {
     if !state.origin_allowed(&headers) {
-        return cross_site_refusal();
+        return AppError::CrossSite.into_response();
     }
     ws.on_upgrade(move |socket| run_connection(socket, state))
 }
@@ -188,12 +188,12 @@ async fn run_connection(mut socket: WebSocket, state: WorkshopSocketState) {
     // status and catalog frames are complete snapshots. Every bus comes
     // from the registry's state collection: unregistered is a graceful
     // no-op, so the branch below pends forever instead of failing.
-    let status = state
-        .registry()
-        .state::<dyn workshop_registry::StatusChannel>();
+    let status = state.registry().state::<dyn StatusChannel>();
+    let catalog = state.catalog();
+    let menu = state.menu();
     let mut status_rx = status.as_ref().map(|channel| channel.subscribe());
-    let mut catalog_rx = state.catalog().map(|catalog| catalog.subscribe());
-    let mut menu_rx = state.menu().map(|menu| menu.subscribe());
+    let mut catalog_rx = catalog.as_ref().map(CatalogBus::subscribe);
+    let mut menu_rx = menu.as_ref().map(MenuBus::subscribe);
     // The delivery contract resends the current status, catalog, and
     // workbench snapshots on reconnect; the buses retain the newest copy
     // for exactly this send, so the UI boots with zero HTTP state fetches.
@@ -210,12 +210,12 @@ async fn run_connection(mut socket: WebSocket, state: WorkshopSocketState) {
     {
         return;
     }
-    if let Some(catalog) = state.catalog().and_then(|catalog| catalog.latest())
+    if let Some(catalog) = catalog.as_ref().and_then(CatalogBus::latest)
         && !send_frame(&mut socket, &catalog.frame()).await
     {
         return;
     }
-    if let Some(snapshot) = state.menu().and_then(|menu| menu.latest())
+    if let Some(snapshot) = menu.as_ref().and_then(MenuBus::latest)
         && !send_frame(&mut socket, &snapshot.frame()).await
     {
         return;
@@ -236,117 +236,40 @@ async fn run_connection(mut socket: WebSocket, state: WorkshopSocketState) {
             // because every status and catalog frame is a complete
             // snapshot.
             received = recv_or_pending(&mut status_rx) => {
-                forward_status(connection, received, &mut status_rx, &mut socket).await
+                forward_broadcast(received, &mut status_rx, &mut socket, "status", |u| {
+                    encode_frame(&u.frame())
+                })
+                .await
             }
             received = recv_or_pending(&mut catalog_rx) => {
-                forward_catalog(connection, received, &mut catalog_rx, &mut socket).await
+                forward_broadcast(received, &mut catalog_rx, &mut socket, "catalog", |c| {
+                    encode_frame(&c.frame())
+                })
+                .await
             }
             received = recv_or_pending(&mut menu_rx) => {
-                forward_snapshot(connection, received, &mut menu_rx, &mut socket).await
+                forward_broadcast(received, &mut menu_rx, &mut socket, "menu", |s| {
+                    encode_frame(&s.frame())
+                })
+                .await
             }
-            inbound = socket.recv() => on_inbound(connection, &state, inbound, &mut socket).await,
+            inbound = socket.recv() => match inbound {
+                Some(Ok(Message::Text(text))) => {
+                    handle_frame(&state, &text, &mut socket).await;
+                    true
+                }
+                // Binary frames are ignored here; pings and pongs are answered by
+                // axum itself.
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => true,
+                Some(Ok(Message::Close(_))) | None => false,
+                Some(Err(error)) => {
+                    tracing::warn!(connection, %error, "workshop socket failed");
+                    false
+                }
+            },
         };
         if !open {
             break;
-        }
-    }
-}
-
-/// Forwards one status-bus delivery. A `false` return means the client
-/// is gone.
-async fn forward_status(
-    connection: u64,
-    received: Result<StatusBarUpdate, RecvError>,
-    status_rx: &mut Option<broadcast::Receiver<StatusBarUpdate>>,
-    socket: &mut WebSocket,
-) -> bool {
-    match received {
-        Ok(update) => send_frame(socket, &update.frame()).await,
-        Err(RecvError::Lagged(skipped)) => {
-            tracing::debug!(
-                connection,
-                skipped,
-                "status receiver lagged; skipped updates"
-            );
-            true
-        }
-        Err(RecvError::Closed) => {
-            *status_rx = None;
-            true
-        }
-    }
-}
-
-/// Forwards one catalog-bus delivery. A `false` return means the client
-/// is gone.
-async fn forward_catalog(
-    connection: u64,
-    received: Result<CatalogPush, RecvError>,
-    catalog_rx: &mut Option<broadcast::Receiver<CatalogPush>>,
-    socket: &mut WebSocket,
-) -> bool {
-    match received {
-        Ok(catalog) => send_frame(socket, &catalog.frame()).await,
-        Err(RecvError::Lagged(skipped)) => {
-            tracing::debug!(
-                connection,
-                skipped,
-                "catalog receiver lagged; skipped pushes"
-            );
-            true
-        }
-        Err(RecvError::Closed) => {
-            *catalog_rx = None;
-            true
-        }
-    }
-}
-
-/// Forwards one menu-bus delivery. A `false` return means the client is
-/// gone.
-async fn forward_snapshot(
-    connection: u64,
-    received: Result<WorkbenchSnapshot, RecvError>,
-    menu_rx: &mut Option<broadcast::Receiver<WorkbenchSnapshot>>,
-    socket: &mut WebSocket,
-) -> bool {
-    match received {
-        Ok(snapshot) => send_frame(socket, &snapshot.frame()).await,
-        Err(RecvError::Lagged(skipped)) => {
-            tracing::debug!(
-                connection,
-                skipped,
-                "menu receiver lagged; skipped snapshots"
-            );
-            true
-        }
-        Err(RecvError::Closed) => {
-            *menu_rx = None;
-            true
-        }
-    }
-}
-
-/// Handles one inbound socket read. A `false` return means the socket
-/// closed or failed.
-async fn on_inbound(
-    connection: u64,
-    state: &WorkshopSocketState,
-    inbound: Option<Result<Message, axum::Error>>,
-    socket: &mut WebSocket,
-) -> bool {
-    match inbound {
-        Some(Ok(Message::Text(text))) => {
-            handle_frame(state, &text, socket).await;
-            true
-        }
-        // Binary frames are ignored here; pings and pongs are answered by
-        // axum itself.
-        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => true,
-        Some(Ok(Message::Close(_))) | None => false,
-        Some(Err(error)) => {
-            tracing::warn!(connection, %error, "workshop socket failed");
-            false
         }
     }
 }
@@ -355,7 +278,7 @@ async fn on_inbound(
 /// drive the Model menu, and anything else is answered with an `error`
 /// frame. Refusals echo the frame's `id` when it included one.
 async fn handle_frame(state: &WorkshopSocketState, text: &str, socket: &mut WebSocket) {
-    let frame: serde_json::Value = match serde_json::from_str(text) {
+    let frame: Value = match serde_json::from_str(text) {
         Ok(frame) => frame,
         Err(error) => {
             send_error(socket, None, format!("invalid JSON frame: {error}")).await;
@@ -364,20 +287,212 @@ async fn handle_frame(state: &WorkshopSocketState, text: &str, socket: &mut WebS
     };
     // The event id, echoed on the refusal so the client can correlate it.
     // Absent and null both mean untagged.
-    let id = frame.get("id").cloned().filter(|id| !id.is_null());
-    let kind = frame.get("type").and_then(serde_json::Value::as_str);
-    if kind == Some("select_model") {
-        select_model(state, id.as_ref(), &frame, socket).await;
-        return;
+    let id = frame.get("id").filter(|id| !id.is_null());
+    match frame.get("type").and_then(Value::as_str) {
+        Some("select_model") => {
+            let Ok(request) = SelectModelFrame::deserialize(&frame) else {
+                send_error(socket, id, "select_model needs a \"model\" string").await;
+                return;
+            };
+            let Some(menu) = state.menu() else {
+                send_error(socket, id, "the model menu is unavailable").await;
+                return;
+            };
+            if let Err(refusal) = menu.set_selected(&request.model) {
+                send_error(socket, id, refusal.to_string()).await;
+            }
+        }
+        Some("switch_profile") => {
+            let Ok(request) = SwitchProfileFrame::deserialize(&frame) else {
+                send_error(
+                    socket,
+                    id,
+                    "switch_profile needs a \"name\" string, or null for no profile",
+                )
+                .await;
+                return;
+            };
+            let Some(menu) = state.menu() else {
+                send_error(socket, id, "the model menu is unavailable").await;
+                return;
+            };
+            let Some(snapshot) = state.gateway_snapshot() else {
+                send_error(socket, id, "the gateway is unavailable").await;
+                return;
+            };
+            if let Err(refusal) = menu.begin_switch(request.name.as_deref()) {
+                send_error(socket, id, refusal.to_string()).await;
+                return;
+            }
+            // Deliberately not client-scoped - a stated exception to the crate's
+            // drop-guard cancellation rule: a profile selection is global server
+            // state, not work held on behalf of one client, so it runs to
+            // completion (and settles the menu) even if the clicking client
+            // disconnects mid-switch.
+            let push = state.push();
+            let state = state.clone();
+            tokio::spawn(async move {
+                run_switch(&state, snapshot, &push, &menu, request.name.as_deref()).await;
+            });
+        }
+        _ => {
+            send_error(
+                socket,
+                id,
+                "unknown frame type; expected \"select_model\" or \"switch_profile\"",
+            )
+            .await;
+        }
     }
-    if kind == Some("switch_profile") {
-        start_switch(state, id.as_ref(), &frame, socket).await;
-        return;
+}
+
+/// Runs one profile selection to its end and settles the menu: the
+/// selection persisted and served (through a sidecar restart when the
+/// gateway asks for one) refetches the profile state and model catalog
+/// through the serving gateway and completes; a selection a LAN gateway
+/// must be restarted by hand to load settles deferred, the running
+/// profile unchanged; a failure restores the truthful pre-switch state
+/// and reports itself.
+///
+/// The status bar goes busy once, here at the start; every settled arm
+/// ends with a non-busy frame (idle, the deferred notice, or the
+/// failure), so no separate idle push is needed.
+async fn run_switch(
+    state: &WorkshopSocketState,
+    snapshot: Arc<GatewaySnapshot>,
+    push: &Push,
+    menu: &MenuBus,
+    name: Option<&str>,
+) {
+    let detail = match name {
+        Some(name) => format!("switching to {name:?}"),
+        None => "switching to no profile".to_owned(),
+    };
+    push.push_busy(SWITCHING_LABEL, detail, Activity::General);
+
+    // `Ok(Some(client))` = serving immediately or after sidecar restart;
+    // `Ok(None)` = persisted on a non-sidecar gateway, operator must restart;
+    // `Err((message, gateway_serves))` = failed, with whether the published
+    // gateway generation still serves and should be refetched.
+    let result: Result<Option<GatewayClient>, (String, bool)> = async {
+        let outcome = match snapshot.client().switch_profile(name).await {
+            Ok(SwitchResponse::Selected(outcome)) => outcome,
+            Ok(SwitchResponse::Buffered(refusal)) => {
+                let message = serde_json::from_slice::<Value>(&refusal.body)
+                    .ok()
+                    .and_then(|body| {
+                        body.get("error")?
+                            .get("message")?
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| {
+                        format!("gateway declined the switch with status {}", refusal.status)
+                    });
+                return Err((message, true));
+            }
+            // A variant this build does not know: the gateway may grow
+            // response shapes, and a lost selection never degrades the server.
+            Ok(_) => return Err(("unrecognized gateway answer".to_owned(), true)),
+            Err(error) => return Err((error.to_string(), true)),
+        };
+        if !outcome.restart_required {
+            return Ok(Some(snapshot.client().clone()));
+        }
+        if !snapshot.is_sidecar() {
+            return Ok(None);
+        }
+        let generation = snapshot.generation();
+        // The shutdown request is blocking I/O against the sidecar; the
+        // supervisor relaunches the sibling once the process exits.
+        let shutdown = Arc::clone(&snapshot);
+        match tokio::task::spawn_blocking(move || shutdown.request_shutdown()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                return Err((
+                    format!("the gateway did not accept its shutdown request: {error}"),
+                    false,
+                ));
+            }
+            Err(join) => {
+                return Err((
+                    format!("the gateway did not accept its shutdown request: {join}"),
+                    false,
+                ));
+            }
+        }
+        // The captured pre-restart client is never used past this point: the
+        // relaunched sidecar binds a fresh port and key, published as a new
+        // generation by the supervisor.
+        let converged = async {
+            loop {
+                if let Some(candidate) = state.gateway_snapshot()
+                    && candidate.generation() > generation
+                {
+                    let matches = match candidate.client().profile_status().await {
+                        Ok(response) if response.status.is_success() => {
+                            serde_json::from_slice::<Value>(&response.body)
+                                .ok()
+                                .and_then(|body| match body.get("profile")? {
+                                    Value::Null => Some(name.is_none()),
+                                    Value::String(served) => Some(name == Some(served.as_str())),
+                                    _ => None,
+                                })
+                                .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    if matches {
+                        return candidate;
+                    }
+                }
+                tokio::time::sleep(REPLACEMENT_POLL).await;
+            }
+        };
+        let replacement = tokio::time::timeout(state.restart_bound, converged)
+            .await
+            .map_err(|_| ("gateway did not return after restart".to_owned(), false))?;
+        Ok(Some(replacement.client().clone()))
     }
-    send_error(
-        socket,
-        id.as_ref(),
-        "unknown frame type; expected \"select_model\" or \"switch_profile\"",
-    )
     .await;
+
+    match result {
+        Ok(Some(client)) => {
+            // The settled snapshot reads a fresh catalog and profile list
+            // from the gateway that now serves the selection.
+            tokio::join!(
+                refresh_profiles(&client, push),
+                refresh_catalog(&client, push)
+            );
+            menu.finish_switch(SwitchOutcome::Completed);
+            push.push_idle();
+        }
+        Ok(None) => {
+            let notice = name.map_or_else(
+                || {
+                    "no profile selected; restart the gateway to unload the running profile"
+                        .to_owned()
+                },
+                |name| format!("profile {name:?} selected; restart the gateway to load it"),
+            );
+            menu.finish_switch(SwitchOutcome::Deferred);
+            push.push_status_update("Profile selected", notice, Activity::General);
+        }
+        Err((message, gateway_serves)) => {
+            // A gateway that refused or dropped the selection still
+            // serves, and its state may have changed, so the menu
+            // refetches before it settles. A sidecar that was shut down
+            // and never came back has nothing truthful to fetch: the
+            // heartbeat reports the outage and repopulates the menu when
+            // a generation does appear.
+            if gateway_serves && let Some(current) = state.gateway_snapshot() {
+                tokio::join!(
+                    refresh_profiles(current.client(), push),
+                    refresh_catalog(current.client(), push)
+                );
+            }
+            menu.finish_switch(SwitchOutcome::Failed);
+            push.push_failure("Profile switch failed", message, Activity::General);
+        }
+    }
 }

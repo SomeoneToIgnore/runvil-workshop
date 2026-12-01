@@ -1,6 +1,6 @@
 //! Crash-safe file writes shared by the workspace write endpoint and
-//! pointer module, the user-state store, and the menu's model-memory
-//! persistence: each write lands in a uniquely named
+//! active-workspace pointer, the user-state store, and the menu's
+//! model-memory persistence: each write lands in a uniquely named
 //! sibling temp file, is synced to disk, and is renamed over the target,
 //! so a crash at any moment leaves either the old contents or the new,
 //! never a truncation. The startup sweep removes temp files orphaned by
@@ -12,6 +12,7 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Suffix every atomic-write temp file ends with; the sweep recognizes
@@ -28,7 +29,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn temp_path(path: &Path) -> Option<PathBuf> {
     let mut name = path.file_name()?.to_os_string();
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    name.push(format!(".{}-{counter}{TEMP_SUFFIX}", std::process::id()));
+    name.push(format!(".{}-{counter}{TEMP_SUFFIX}", process::id()));
     Some(path.with_file_name(name))
 }
 
@@ -99,17 +100,18 @@ pub fn sweep_orphaned_temps(dir: &Path) {
         if !name.ends_with(TEMP_SUFFIX) {
             continue;
         }
-        match fs::remove_file(entry.path()) {
+        let path = entry.path();
+        match fs::remove_file(&path) {
             Ok(()) => {
                 tracing::info!(
-                    path = %entry.path().display(),
+                    path = %path.display(),
                     "removed a temp file orphaned by a crashed write"
                 );
             }
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    path = %entry.path().display(),
+                    path = %path.display(),
                     "orphaned temp file could not be removed; left in place"
                 );
             }

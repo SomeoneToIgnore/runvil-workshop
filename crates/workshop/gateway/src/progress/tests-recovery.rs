@@ -5,11 +5,11 @@ use super::*;
 #[tokio::test]
 async fn an_endpoint_replacement_moves_the_progress_subscription_immediately() {
     let original = Arc::new(MockProgress::new());
-    let original_url = spawn_gateway(Arc::clone(&original).router()).await;
+    let original_url = serve(Arc::clone(&original).router()).await;
     let replacement = Arc::new(MockProgress::new());
-    let replacement_url = spawn_gateway(Arc::clone(&replacement).router()).await;
+    let replacement_url = serve(Arc::clone(&replacement).router()).await;
     let gateway = binding(&original_url);
-    let recorder = recorder();
+    let recorder = StatusRecorder::new();
     let subscriber = spawn_with_timing(
         gateway.clone(),
         recorder.push.clone(),

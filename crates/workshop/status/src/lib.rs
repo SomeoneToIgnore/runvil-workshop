@@ -20,7 +20,4 @@
 
 pub mod status;
 
-mod handles;
-
-pub use handles::{StatusRegistrations, register};
-pub use status::StatusBus;
+pub use status::{StatusBus, StatusRegistrations, register};

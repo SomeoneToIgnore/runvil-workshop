@@ -62,139 +62,114 @@ fn an_unknown_model_is_refused_and_not_applied() {
     );
 }
 
-#[test]
-fn a_switch_publishes_its_begin_and_its_finish() {
-    let menu = menu_of(&["model-a"]);
-    menu.set_gateway_reachable(true);
-    menu.begin_switch(Some("coding"))
-        .expect("no switch is running");
-    let during = snapshot(&menu);
-    assert_eq!(during.switching.as_deref(), Some("coding"));
-    assert!(during.switch_in_flight, "a named switch is in flight");
-    assert!(!during.chat_ready, "a switch in flight blocks chat");
-    menu.finish_switch(SwitchOutcome::Completed);
-    let after = snapshot(&menu);
-    assert_eq!(after.active.as_deref(), Some("coding"));
-    assert_eq!(after.switching, None);
-    assert!(
-        !after.switch_in_flight,
-        "the finish clears the in-flight mark"
-    );
-    assert_eq!(
-        after.selected_model.as_deref(),
-        Some("model-a"),
-        "with no memory for the profile the first catalog model is selected"
-    );
-    assert!(after.chat_ready);
-}
+/// Profile-switch row: `(label, initial, target, outcome, active_after, selected_after)`.
+type SwitchRow = (
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    SwitchOutcome,
+    Option<&'static str>,
+    &'static str,
+);
+
+const SWITCH_CASES: &[SwitchRow] = {
+    const OK: SwitchOutcome = SwitchOutcome::Completed;
+    const FAIL: SwitchOutcome = SwitchOutcome::Failed;
+    const DEFER: SwitchOutcome = SwitchOutcome::Deferred;
+    const M: Option<&str> = Some("m");
+    const C: Option<&str> = Some("c");
+    &[
+        ("boot_named_ok", None, C, OK, C, "model-a"),
+        ("named_named_ok", M, C, OK, C, "model-a"),
+        ("named_none_ok", M, None, OK, None, "model-a"),
+        ("named_named_fail", M, C, FAIL, M, "model-b"),
+        ("named_named_defer", M, C, DEFER, M, "model-b"),
+        ("named_none_fail", M, None, FAIL, M, "model-b"),
+        ("named_none_defer", M, None, DEFER, M, "model-b"),
+    ]
+};
+
+/// `set_profiles` cases: `(label, seed_ready, profiles, active)`.
+const SET_PROFILES_CASES: &[(&str, bool, &[&str], Option<&str>)] = &[
+    ("populate", false, &["main", "coding"], Some("main")),
+    ("refresh_ready", true, &["main"], Some("main")),
+    ("clear_empty", true, &[], None),
+    ("no_active", false, &["main", "coding"], None),
+    ("gateway_order", false, &["coding", "main"], Some("coding")),
+];
 
 #[test]
-fn a_failed_switch_keeps_the_previous_profile() {
-    let menu = menu_of(&["model-a"]);
-    onto_profile(&menu, "main");
-    menu.begin_switch(Some("coding"))
-        .expect("no switch is running");
-    menu.finish_switch(SwitchOutcome::Failed);
-    let after = snapshot(&menu);
-    assert_eq!(after.active.as_deref(), Some("main"));
-    assert_eq!(after.switching, None);
-    assert!(after.chat_ready, "the previous profile still serves");
-}
-
-#[test]
-fn a_second_switch_while_one_runs_is_refused() {
-    let menu = menu_of(&["model-a"]);
-    menu.begin_switch(Some("coding"))
-        .expect("no switch is running");
-    let refusal = menu
-        .begin_switch(Some("writing"))
-        .expect_err("switches are single-flight");
-    assert_eq!(
-        refusal,
-        MenuRefusal::SwitchInProgress {
-            name: Some("coding".to_string())
+fn profile_switches_enforce_single_flight_and_apply_each_outcome() {
+    for &(label, initial, target, outcome, exp_active, exp_selected) in SWITCH_CASES {
+        let menu = menu_of(&["model-a", "model-b"]);
+        if let Some(profile) = initial {
+            onto_profile(&menu, profile);
+            menu.set_selected("model-b").expect("model-b in catalog");
+        } else {
+            menu.set_gateway_reachable(true);
         }
-    );
-    assert_eq!(
-        refusal.to_string(),
-        "a switch to \"coding\" is already in progress",
-        "the refusal names the running switch's target"
-    );
-    assert_eq!(
-        snapshot(&menu).switching.as_deref(),
-        Some("coding"),
-        "the refused switch is not applied"
-    );
-}
 
-#[test]
-fn a_switch_to_no_profile_blocks_chat_and_settles_with_no_active_profile() {
-    let menu = menu_of(&["model-a", "model-b"]);
-    onto_profile(&menu, "main");
-    menu.set_selected("model-b")
-        .expect("the id is in the catalog");
-    menu.begin_switch(None).expect("no switch is running");
-    let during = snapshot(&menu);
-    assert_eq!(
-        during.switching, None,
-        "the wire frame names no target while no profile is being selected"
-    );
-    assert!(
-        during.switch_in_flight,
-        "the frame still reports a switch to no profile as in flight"
-    );
-    assert!(!during.chat_ready, "a switch in flight blocks chat");
-    assert_eq!(
-        during.active.as_deref(),
-        Some("main"),
-        "the previous profile still serves while the switch runs"
-    );
-    let refusal = menu
-        .begin_switch(Some("coding"))
-        .expect_err("switches are single-flight even toward no profile");
-    assert_eq!(refusal, MenuRefusal::SwitchInProgress { name: None });
-    assert_eq!(
-        refusal.to_string(),
-        "a switch to no profile is already in progress"
-    );
-    menu.finish_switch(SwitchOutcome::Completed);
-    let after = snapshot(&menu);
-    assert_eq!(after.active, None, "no profile is active once it settles");
-    assert_eq!(after.switching, None);
-    assert!(
-        !after.switch_in_flight,
-        "the finish clears the in-flight mark"
-    );
-    assert_eq!(
-        after.selected_model.as_deref(),
-        Some("model-a"),
-        "with no profile there is no memory; the first catalog model serves"
-    );
-    assert!(after.chat_ready, "chat is usable with no profile selected");
-}
+        menu.begin_switch(target)
+            .unwrap_or_else(|err| panic!("{label}: begin: {err}"));
+        let during = snapshot(&menu);
+        assert_eq!(during.switching.as_deref(), target, "{label}: switching");
+        assert!(
+            during.switch_in_flight && !during.chat_ready,
+            "{label}: in-flight blocks chat"
+        );
+        assert_eq!(during.active.as_deref(), initial, "{label}: active during");
 
-#[test]
-fn a_deferred_switch_keeps_the_previous_profile_and_clears_the_switch() {
-    let menu = menu_of(&["model-a"]);
-    onto_profile(&menu, "main");
-    menu.begin_switch(Some("coding"))
-        .expect("no switch is running");
-    menu.finish_switch(SwitchOutcome::Deferred);
-    let after = snapshot(&menu);
-    assert_eq!(
-        after.active.as_deref(),
-        Some("main"),
-        "the selection persisted but the running profile is unchanged"
-    );
-    assert_eq!(after.switching, None);
-    assert!(after.chat_ready, "the previous profile still serves");
+        let refusal = menu
+            .begin_switch(Some("writing"))
+            .expect_err(&format!("{label}: concurrent"));
+        assert_eq!(
+            refusal,
+            MenuRefusal::SwitchInProgress {
+                name: target.map(str::to_owned)
+            },
+            "{label}: refusal"
+        );
+        let expected_msg = target.map_or_else(
+            || "a switch to no profile is already in progress".to_string(),
+            |name| format!("a switch to {name:?} is already in progress"),
+        );
+        assert_eq!(refusal.to_string(), expected_msg, "{label}: refusal msg");
+        assert_eq!(
+            snapshot(&menu).switching.as_deref(),
+            target,
+            "{label}: target untouched"
+        );
+
+        menu.finish_switch(outcome);
+        let after = snapshot(&menu);
+        assert_eq!(after.active.as_deref(), exp_active, "{label}: active after");
+        assert_eq!(after.switching, None, "{label}: switching cleared");
+        assert!(
+            !after.switch_in_flight && after.chat_ready,
+            "{label}: settled ready"
+        );
+        assert_eq!(
+            after.selected_model.as_deref(),
+            Some(exp_selected),
+            "{label}: selected"
+        );
+    }
 }
 
 #[test]
 fn finishing_with_no_switch_in_flight_is_tolerated() {
-    let menu = menu_of(&[]);
-    menu.finish_switch(SwitchOutcome::Completed);
-    assert!(menu.latest().is_none(), "a no-op finish publishes nothing");
+    for outcome in [
+        SwitchOutcome::Completed,
+        SwitchOutcome::Deferred,
+        SwitchOutcome::Failed,
+    ] {
+        let menu = menu_of(&[]);
+        menu.finish_switch(outcome);
+        assert!(
+            menu.latest().is_none(),
+            "{outcome:?}: no-op publishes nothing"
+        );
+    }
 }
 
 #[test]
@@ -314,40 +289,27 @@ fn chat_ready_is_false_before_the_heartbeat_reports_reachability() {
 }
 
 #[test]
-fn set_profiles_publishes_the_list_and_the_active_profile() {
-    let menu = menu_of(&["model-a"]);
-    menu.set_profiles(
-        vec!["main".to_string(), "coding".to_string()],
-        Some("main".to_string()),
-    );
-    let published = snapshot(&menu);
-    assert_eq!(published.profiles, ["main", "coding"]);
-    assert_eq!(published.active.as_deref(), Some("main"));
-}
-
-#[test]
-fn set_profiles_leaves_the_selection_and_readiness_alone() {
-    let menu = menu_of(&["model-a"]);
-    onto_profile(&menu, "main");
-    menu.set_profiles(vec!["main".to_string()], Some("main".to_string()));
-    let after = snapshot(&menu);
-    assert_eq!(
-        after.selected_model.as_deref(),
-        Some("model-a"),
-        "the profile list does not own selection validity"
-    );
-    assert!(after.chat_ready, "readiness survives a profile refresh");
-}
-
-#[test]
-fn an_empty_profile_list_replaces_a_populated_one() {
-    let menu = menu_of(&[]);
-    menu.set_profiles(vec!["main".to_string()], Some("main".to_string()));
-    menu.set_profiles(Vec::new(), None);
-    let after = snapshot(&menu);
-    assert!(
-        after.profiles.is_empty(),
-        "a failed or declined profile fetch publishes an empty list"
-    );
-    assert_eq!(after.active, None);
+fn set_profiles_updates_list_and_active_without_disturbing_selection() {
+    for &(label, seed_ready, profiles, active) in SET_PROFILES_CASES {
+        let menu = menu_of(&["model-a"]);
+        if seed_ready {
+            onto_profile(&menu, "main");
+            menu.set_profiles(vec!["main".to_string()], Some("main".to_string()));
+        }
+        menu.set_profiles(
+            profiles.iter().map(|p| (*p).to_string()).collect(),
+            active.map(str::to_string),
+        );
+        let after = snapshot(&menu);
+        assert_eq!(after.profiles, profiles, "{label}: profiles");
+        assert_eq!(after.active.as_deref(), active, "{label}: active");
+        if seed_ready {
+            assert_eq!(
+                after.selected_model.as_deref(),
+                Some("model-a"),
+                "{label}: selection survives"
+            );
+            assert!(after.chat_ready, "{label}: readiness survives");
+        }
+    }
 }

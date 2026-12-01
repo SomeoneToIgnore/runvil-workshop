@@ -1,128 +1,21 @@
 //! Payload fidelity: a stored payload reads back as the identical value.
-//!
-//! The log writes a record's payload as JSON text and parses it back on
-//! read; replay compares the parsed value against the one that produced it,
-//! so a float whose text does not parse exactly, or an object whose key
-//! order changes, would make a replayed run differ from the run that ran.
 
 use runvil::event::{Event, ReplyOrigin};
 use runvil::ids::{Provenance, RoundId, TaskId};
 use runvil::metrics::{CallMetrics, ClientTiming, LlamaTimings, Usage, VllmMetrics};
-use runvil::{Error, RunSeed, Timestamp};
 use serde_json::{Map, Value, json};
-use workshop_run_log::{Record, RecordFilter, RecordKind, RunLog, RunMeta};
+use workshop_run_log::{RecordKind, RunLog};
 
-/// A double whose shortest decimal text a plain parser reads back as the
-/// neighbour `3.9078`: the defect exact parsing removes.
+use crate::support::{AGENT, ALL, meta, record_with};
+
+/// A double whose shortest decimal text a plain parser reads back as `3.9078`.
 const AWKWARD: f64 = 3.907_800_000_000_000_4;
 
-/// Every record of a run, in loop order.
-const ALL: RecordFilter = RecordFilter {
-    kind: None,
-    last: None,
-};
-
-/// A run's opening row, as the Harness would write it.
-fn meta() -> RunMeta {
-    RunMeta {
-        seed: RunSeed::from_bytes([3; 32]),
-        flags: 0,
-        started_at: Timestamp::from_unix_millis(1_700_000_000_000),
-    }
-}
-
-/// The replay key every fidelity event carries.
-fn provenance() -> Result<Provenance, Error> {
-    Ok(Provenance::new("0".parse::<TaskId>()?, 0))
-}
-
-/// Appends `payload` as the one event of a fresh run and asserts the log
-/// returns the identical value and the identical text.
-async fn round_trips(payload: Value) -> Result<(), Box<dyn std::error::Error>> {
-    let mut log = RunLog::in_memory().await?;
-    let run = log.begin_run(meta(), "chat").await?;
-    log.append(
-        run,
-        Record {
-            task_id: "0".to_owned(),
-            task_seq: 0,
-            kind: RecordKind::Event,
-            effect_id: None,
-            payload: payload.clone(),
-        },
-    )
-    .await?;
-
-    let stored = log.records(run, ALL).await?;
-    assert_eq!(
-        stored.len(),
-        1,
-        "the run holds exactly the one event appended"
-    );
-    let returned = &stored[0].record.payload;
-    assert_eq!(returned, &payload, "the value survives the round trip");
-    assert_eq!(
-        serde_json::to_string(returned)?,
-        serde_json::to_string(&payload)?,
-        "the stored text is canonical for the value"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn awkward_floats_round_trip_through_the_log() {
-    // Each of these is a double whose shortest decimal text a plain
-    // parser does not reproduce; without exact parsing the value read
-    // back is a neighbour of the one written.
-    round_trips(json!({
-        "sum": 0.1 + 0.2,
-        "noise": AWKWARD,
-        "tiny": 1e-7,
-        "huge": 1e21,
-        "max": f64::MAX,
-        "negative_zero": -0.0,
-    }))
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn nested_objects_round_trip_with_canonical_key_order() {
-    // Insertion order is deliberately not sorted; a `Value` object is a
-    // `BTreeMap`, so the stored text orders keys by byte value whatever
-    // the insertion order, and that canonical order must survive the read.
-    let mut inner = Map::new();
-    inner.insert("zulu".to_owned(), json!(1));
-    inner.insert("alpha".to_owned(), json!({ "yankee": 2, "bravo": 3 }));
-    inner.insert("mike".to_owned(), json!([{ "delta": 4, "charlie": 5 }]));
-
-    let mut outer = Map::new();
-    outer.insert("second".to_owned(), Value::Object(inner));
-    outer.insert("first".to_owned(), json!(true));
-
-    let payload = Value::Object(outer);
-    assert_eq!(
-        serde_json::to_string(&payload).unwrap(),
-        r#"{"first":true,"second":{"alpha":{"bravo":3,"yankee":2},"mike":[{"charlie":5,"delta":4}],"zulu":1}}"#
-    );
-    round_trips(payload).await.unwrap();
-}
-
-#[tokio::test]
-async fn arrays_of_mixed_numbers_round_trip_through_the_log() {
-    round_trips(json!({
-        "mixed": [0, -1, 1.5, 0.1 + 0.2, AWKWARD, 1e21, i64::MIN, u64::MAX],
-        "nested": [[1.25, 2], [3.5]],
-    }))
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn a_real_assistant_reply_with_metrics_round_trips_through_the_log() {
+fn assistant_reply_payload() -> Value {
+    let provenance = Provenance::new("0".parse::<TaskId>().unwrap_or_else(|_| unreachable!()), 0);
     let event = Event::AssistantReply {
         section: "chat".to_owned(),
-        provenance: provenance().unwrap(),
+        provenance,
         turn: 2,
         round: RoundId::new(1),
         text: "hello".to_owned(),
@@ -151,12 +44,84 @@ async fn a_real_assistant_reply_with_metrics_round_trips_through_the_log() {
                 ))
                 .with_client(Some(
                     ClientTiming::new(0.1 + 0.2)
-                        .with_ttft_ms(Some(3.907_800_000_000_000_4))
+                        .with_ttft_ms(Some(AWKWARD))
                         .with_mean_itl_ms(Some(8.25)),
                 )),
         ),
     };
-    round_trips(serde_json::to_value(&event).unwrap())
-        .await
-        .unwrap();
+    serde_json::to_value(&event).unwrap_or_else(|_| unreachable!())
+}
+
+#[tokio::test]
+async fn payloads_round_trip_with_exact_values_and_canonical_text() {
+    // Deliberately unsorted insertion order: `Value` is a `BTreeMap`, so canonical
+    // key order must survive serialization and read-back.
+    let inner = Map::from_iter([
+        ("zulu".to_owned(), json!(1)),
+        ("alpha".to_owned(), json!({ "yankee": 2, "bravo": 3 })),
+        ("mike".to_owned(), json!([{ "delta": 4, "charlie": 5 }])),
+    ]);
+    let nested_object = Value::Object(Map::from_iter([
+        ("second".to_owned(), Value::Object(inner)),
+        ("first".to_owned(), json!(true)),
+    ]));
+
+    let cases: [(&str, Value, Option<&str>); 6] = [
+        (
+            "awkward_floats",
+            json!({ "sum": 0.1 + 0.2, "noise": AWKWARD, "tiny": 1e-7, "huge": 1e21, "max": f64::MAX, "negative_zero": -0.0 }),
+            None,
+        ),
+        (
+            "nested_objects_canonical_key_order",
+            nested_object,
+            Some(
+                r#"{"first":true,"second":{"alpha":{"bravo":3,"yankee":2},"mike":[{"charlie":5,"delta":4}],"zulu":1}}"#,
+            ),
+        ),
+        (
+            "arrays_of_mixed_numbers",
+            json!({ "mixed": [0, -1, 1.5, 0.1 + 0.2, AWKWARD, 1e21, i64::MIN, u64::MAX], "nested": [[1.25, 2], [3.5]] }),
+            None,
+        ),
+        (
+            "assistant_reply_with_metrics",
+            assistant_reply_payload(),
+            None,
+        ),
+        (
+            "empty_containers_and_scalars",
+            json!({ "obj": {}, "arr": [], "str": "", "null": null, "bools": [false, true], "nested": [{}, [], ""] }),
+            None,
+        ),
+        (
+            "unicode_and_escapes",
+            json!({ "cjk": "日本語テスト", "emoji": "🦀🚀", "escapes": "a\nb\tc\"d\\e\u{0000}", "clé": "café" }),
+            None,
+        ),
+    ];
+
+    let mut log = RunLog::in_memory().await.unwrap();
+    for (label, payload, expected_json) in cases {
+        let written_json = serde_json::to_string(&payload).unwrap();
+        if let Some(canonical) = expected_json {
+            assert_eq!(
+                written_json, canonical,
+                "{label}: pre-write canonical order"
+            );
+        }
+        let run = log.begin_run(meta(), AGENT).await.unwrap();
+        let rec = record_with("0", 0, RecordKind::Event, None, payload.clone());
+        log.append(run, rec).await.unwrap();
+
+        let stored = log.records(run, ALL).await.unwrap();
+        assert_eq!(stored.len(), 1, "{label}: one event stored");
+        let returned = &stored[0].record.payload;
+        assert_eq!(returned, &payload, "{label}: value survives round trip");
+        assert_eq!(
+            serde_json::to_string(returned).unwrap(),
+            written_json,
+            "{label}: canonical JSON text survives round trip"
+        );
+    }
 }

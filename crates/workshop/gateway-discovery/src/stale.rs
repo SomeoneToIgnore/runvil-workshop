@@ -103,22 +103,14 @@ pub fn resolve_for_test(run_dir: &Path, image_name: &str) -> Result<Resolution, 
 /// full liveness gauntlet from a test binary, which is never named
 /// `runvil-gateway`.
 pub(crate) fn resolve_named(run_dir: &Path, image_name: &str) -> Result<Resolution, SidecarError> {
-    let file = match GatewayDiscoveryFile::read(run_dir) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(Resolution::Absent),
-        Err(SidecarError::Parse { .. } | SidecarError::Invalid { .. }) => {
-            remove_stale(run_dir)?;
-            return Ok(Resolution::Stale(StaleReason::Invalid));
-        }
-        Err(error) => return Err(error),
-    };
-    match ValidatedConnection::validate_named(file, image_name) {
-        Ok(validated) => Ok(Resolution::Attach(validated.into_gateway_discovery_file())),
-        Err(reason) => {
-            remove_stale(run_dir)?;
-            Ok(Resolution::Stale(reason))
-        }
-    }
+    resolve_named_cancellable_with(
+        run_dir,
+        image_name,
+        &CancellationToken::new(),
+        |file, image_name, _| {
+            ValidatedConnection::validate_named(file, image_name).map_err(ValidationError::Stale)
+        },
+    )
 }
 
 pub(crate) fn resolve_named_cancellable(
@@ -169,36 +161,24 @@ fn resolve_named_cancellable_with_effects(
     if cancellation.is_canceled() {
         return Err(SidecarError::Canceled);
     }
-    let file = match GatewayDiscoveryFile::read(run_dir) {
-        Ok(Some(file)) => file,
+    let stale_reason = match GatewayDiscoveryFile::read(run_dir) {
+        Ok(Some(file)) => match validate(file, image_name, cancellation) {
+            Ok(validated) => {
+                return Ok(Resolution::Attach(validated.into_gateway_discovery_file()));
+            }
+            Err(ValidationError::Canceled) => return Err(SidecarError::Canceled),
+            Err(ValidationError::Stale(reason)) => reason,
+        },
         Ok(None) if cancellation.is_canceled() => return Err(SidecarError::Canceled),
         Ok(None) => return Ok(Resolution::Absent),
-        Err(SidecarError::Parse { .. } | SidecarError::Invalid { .. }) => {
-            before_remove();
-            remove_stale_if_active(run_dir, cancellation, &mut remove)?;
-            return Ok(Resolution::Stale(StaleReason::Invalid));
-        }
+        Err(SidecarError::Parse { .. } | SidecarError::Invalid { .. }) => StaleReason::Invalid,
         Err(error) => return Err(error),
     };
-    match validate(file, image_name, cancellation) {
-        Ok(validated) => Ok(Resolution::Attach(validated.into_gateway_discovery_file())),
-        Err(ValidationError::Canceled) => Err(SidecarError::Canceled),
-        Err(ValidationError::Stale(reason)) => {
-            before_remove();
-            remove_stale_if_active(run_dir, cancellation, &mut remove)?;
-            Ok(Resolution::Stale(reason))
-        }
-    }
-}
-
-fn remove_stale_if_active(
-    run_dir: &Path,
-    cancellation: &CancellationToken,
-    remove: &mut impl FnMut(&Path) -> Result<(), SidecarError>,
-) -> Result<(), SidecarError> {
+    before_remove();
     cancellation
         .run_if_active(|| remove(run_dir))
-        .unwrap_or(Err(SidecarError::Canceled))
+        .unwrap_or(Err(SidecarError::Canceled))?;
+    Ok(Resolution::Stale(stale_reason))
 }
 
 /// Whether the gateway discovery file in `run_dir` names a live gateway right
@@ -215,7 +195,7 @@ pub fn is_running(run_dir: &Path) -> bool {
 /// never named `runvil-gateway` - can run the full liveness gauntlet.
 fn is_running_named(run_dir: &Path, image_name: &str) -> bool {
     match GatewayDiscoveryFile::read(run_dir) {
-        Ok(Some(file)) => is_live(&file, image_name),
+        Ok(Some(file)) => is_live(file, image_name).is_some(),
         // A missing, unreadable, or invalid file reads as not-running.
         Ok(None) | Err(_) => false,
     }
@@ -224,18 +204,23 @@ fn is_running_named(run_dir: &Path, image_name: &str) -> bool {
 /// Whether the file's gateway is live right now, with no cleanup: the
 /// check a launch-race loser runs, since deleting is the lock holder's
 /// privilege.
-pub(crate) fn is_live(file: &GatewayDiscoveryFile, image_name: &str) -> bool {
-    ValidatedConnection::validate_named(file.clone(), image_name).is_ok()
+pub(crate) fn is_live(
+    file: GatewayDiscoveryFile,
+    image_name: &str,
+) -> Option<GatewayDiscoveryFile> {
+    ValidatedConnection::validate_named(file, image_name)
+        .ok()
+        .map(ValidatedConnection::into_gateway_discovery_file)
 }
 
 pub(crate) fn is_live_cancellable(
-    file: &GatewayDiscoveryFile,
+    file: GatewayDiscoveryFile,
     image_name: &str,
     cancellation: &CancellationToken,
-) -> Result<bool, SidecarError> {
-    match ValidatedConnection::validate_named_cancellable(file.clone(), image_name, cancellation) {
-        Ok(_) => Ok(true),
-        Err(ValidationError::Stale(_)) => Ok(false),
+) -> Result<Option<GatewayDiscoveryFile>, SidecarError> {
+    match ValidatedConnection::validate_named_cancellable(file, image_name, cancellation) {
+        Ok(validated) => Ok(Some(validated.into_gateway_discovery_file())),
+        Err(ValidationError::Stale(_)) => Ok(None),
         Err(ValidationError::Canceled) => Err(SidecarError::Canceled),
     }
 }

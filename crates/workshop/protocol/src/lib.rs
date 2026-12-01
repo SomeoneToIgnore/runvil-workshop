@@ -92,16 +92,10 @@
 //!   every new session, so the UI boots with zero HTTP state fetches -
 //!   is that resend promise, not a third delivery class.
 
-mod catalog;
-mod error;
-mod input;
-mod menu;
-mod status;
-mod workbench;
+mod frames;
 
-pub use catalog::{CatalogFrame, CatalogPush, is_chat_capable};
-pub use error::{ErrorEnvelope, ErrorFrame};
-pub use input::InputResponse;
-pub use menu::{SelectModelFrame, SwitchProfileFrame};
-pub use status::{Activity, Severity, StatusBarUpdate, StatusFrame};
-pub use workbench::{WorkbenchFrame, WorkbenchSnapshot};
+pub use frames::{
+    Activity, CatalogFrame, CatalogPush, ErrorEnvelope, ErrorFrame, InputResponse,
+    SelectModelFrame, Severity, StatusBarUpdate, StatusFrame, SwitchProfileFrame, WorkbenchFrame,
+    WorkbenchSnapshot, is_chat_capable,
+};
