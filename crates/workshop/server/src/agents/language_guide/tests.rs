@@ -19,8 +19,9 @@ use workshop_registry::Registry;
 use super::mount_at;
 #[cfg(windows)]
 use super::{C_DRIVE_MOUNT, C_DRIVE_SOURCE};
-use crate::agents::server_host;
-use crate::agents::tests::{BASHKIT_LIBRARY, plugin_dir, plugin_dir_of, run_prompt_over, serving};
+use crate::agents::tests::{
+    BASHKIT_LIBRARY, plugin_dir, plugin_dir_of, run_prompt_over, server_host, serving,
+};
 
 /// What a test returns: any error from setup or from the VFS fails it.
 type Outcome = Result<(), Box<dyn Error>>;

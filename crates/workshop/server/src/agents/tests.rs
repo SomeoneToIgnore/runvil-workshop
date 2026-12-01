@@ -29,7 +29,7 @@
 //! `gateway`.
 
 use std::env::consts::{DLL_EXTENSION, DLL_PREFIX, DLL_SUFFIX};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -46,8 +46,8 @@ use workshop_agents::{Conversations, DeltaKind, SessionState, load_agent};
 use workshop_registry::Registry;
 
 use super::{
-    PluginListing, SHIPPED_PACKS, agent_finder, holds, list_plugin_dir, live_pieces,
-    read_mcp_servers, resources, server_host, with_plugins,
+    PluginListing, PluginPacks, SHIPPED_PACKS, agent_finder, list_plugin_dir, live_pieces,
+    read_mcp_servers, resources, with_plugins,
 };
 
 #[path = "tests-gateway.rs"]
@@ -68,28 +68,54 @@ pub(super) fn serving(source: impl Into<String>) -> Arc<dyn PromptFinder> {
     Arc::new(move |_: &str| -> Result<String, Error> { Ok(source.clone()) })
 }
 
-/// The report of the Plugin directory of `host`, which is the last step
-/// its builder names.
-fn directory_report(host: &Host) -> &PluginReport {
-    host.plugin_reports()
-        .last()
-        .expect("the Host names a Plugin directory")
+fn directory_report(reports: &[PluginReport]) -> &PluginReport {
+    reports.last().expect("the server names a Plugin directory")
 }
 
-/// The name of each Plugin that the Plugin directory of `host` loaded.
-fn loaded(host: &Host) -> Vec<&str> {
-    directory_report(host)
+fn loaded(reports: &[PluginReport]) -> Vec<&str> {
+    directory_report(reports)
         .plugins()
         .iter()
         .map(|plugin| plugin.name())
         .collect()
 }
 
-/// Asserts that the Plugin directory of `host` reported no failure.
 #[track_caller]
-fn assert_no_failures(host: &Host) {
-    let failures = directory_report(host).failures();
+pub(super) fn assert_no_failures(reports: &[PluginReport]) {
+    let failures = directory_report(reports).failures();
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+pub(super) fn served(
+    prompts: Arc<dyn PromptFinder>,
+    registry: &Registry,
+    mcp: Option<&Path>,
+    plugins: Option<&Path>,
+) -> (Arc<Host>, Vec<PluginReport>) {
+    let (packs, reports) = with_plugins(&resources(registry), read_mcp_servers(mcp), plugins);
+    (host_of(packs, prompts), reports)
+}
+
+pub(super) fn server_host(
+    prompts: Arc<dyn PromptFinder>,
+    registry: &Registry,
+    mcp: Option<&Path>,
+    plugins: Option<&Path>,
+) -> Arc<Host> {
+    served(prompts, registry, mcp, plugins).0
+}
+
+fn host_of(packs: PluginPacks, prompts: Arc<dyn PromptFinder>) -> Arc<Host> {
+    Host::builder(prompts)
+        .with_rust_plugin(move |registry| {
+            *registry = packs.registry()?;
+            Ok(())
+        })
+        .build()
+}
+
+fn holds(host: &Host, pack: &str) -> bool {
+    host.packs().any(|info| info.fqn == pack)
 }
 
 /// Runs the prompt that `host` finds under every name as one
@@ -175,14 +201,14 @@ async fn every_run_holds_the_packs_the_three_plugins_add_and_the_builtins() {
 #[tokio::test]
 async fn a_prompt_declaring_web_prepares_on_the_servers_built_packs() {
     let (dir, _library) = plugin_dir_of("declares-web", WEB_LIBRARY);
-    let host = server_host(
+    let (host, reports) = served(
         serving(requiring("web")),
         &Registry::new(),
         None,
         Some(dir.path()),
     );
-    assert_no_failures(&host);
-    assert_eq!(loaded(&host), ["web"]);
+    assert_no_failures(&reports);
+    assert_eq!(loaded(&reports), ["web"]);
     assert_eq!(
         run_prompt(host).await,
         Ok(Ok("browsed".to_owned())),
@@ -314,12 +340,8 @@ fn a_host_built_outside_a_runtime_installs_no_mcp_pack() {
 async fn the_servers_value_is_the_mcp_packs_server_list() {
     // A value that is neither null nor an object is the one server list
     // the install refuses, so only that value reaching it fails the run.
-    let host = with_plugins(
-        serving(requiring("mcp")),
-        resources(&Registry::new()),
-        json!([]),
-        None,
-    );
+    let (packs, _reports) = with_plugins(&resources(&Registry::new()), json!([]), None);
+    let host = host_of(packs, serving(requiring("mcp")));
 
     let result = run_prompt(host).await;
     let Err(message) = result else {
@@ -391,8 +413,8 @@ pub(super) fn plugin_dir(test: &str) -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn a_plugin_directory_loads_the_std_plugin_from_its_library() {
     let (dir, library) = plugin_dir("loads-std");
-    let host = server_host(serving(""), &Registry::new(), None, Some(dir.path()));
-    let report = directory_report(&host);
+    let (_host, reports) = served(serving(""), &Registry::new(), None, Some(dir.path()));
+    let report = directory_report(&reports);
 
     assert!(report.failures().is_empty(), "{:?}", report.failures());
     let [plugin] = report.plugins() else {
@@ -411,8 +433,8 @@ fn a_file_that_is_no_library_is_reported_and_the_std_plugin_still_loads() {
     let (dir, _library) = plugin_dir("reports-a-bad-file");
     let bad = dir.path().join(format!("a-text-file.{DLL_EXTENSION}"));
     std::fs::write(&bad, "not a library").expect("write fixture");
-    let host = server_host(serving(""), &Registry::new(), None, Some(dir.path()));
-    let report = directory_report(&host);
+    let (_host, reports) = served(serving(""), &Registry::new(), None, Some(dir.path()));
+    let report = directory_report(&reports);
 
     assert_eq!(report.plugins().len(), 1, "{:?}", report.plugins());
     let [failure] = report.failures() else {
@@ -460,16 +482,15 @@ fn a_plugin_directory_that_does_not_exist_loads_nothing() {
     let (dir, _library) = plugin_dir("missing-directory");
     // A synchronous test builds the Host outside a runtime, so the Plugin
     // directory would be its one step.
-    let host = server_host(
+    let (_host, reports) = served(
         serving(""),
         &Registry::new(),
         None,
         Some(&dir.path().join("absent")),
     );
     assert!(
-        host.plugin_reports().is_empty(),
-        "a missing directory is a state, not a failure: {:?}",
-        host.plugin_reports()
+        reports.is_empty(),
+        "a missing directory is a state, not a failure: {reports:?}"
     );
 }
 
@@ -483,10 +504,10 @@ fn a_plugin_directory_that_cannot_be_read_is_a_failure_and_the_host_is_built() {
     std::fs::write(&file, "not a directory").expect("write fixture");
     // A synchronous test builds the Host outside a runtime, so the Plugin
     // directory is its one step.
-    let host = server_host(serving(""), &Registry::new(), None, Some(&file));
+    let (host, reports) = served(serving(""), &Registry::new(), None, Some(&file));
 
-    let [report] = host.plugin_reports() else {
-        panic!("the directory is the one step: {:?}", host.plugin_reports());
+    let [report] = reports.as_slice() else {
+        panic!("the directory is the one step: {reports:?}");
     };
     assert!(report.plugins().is_empty(), "{:?}", report.plugins());
     let [failure] = report.failures() else {
@@ -511,14 +532,14 @@ fn a_plugin_directory_that_cannot_be_read_is_a_failure_and_the_host_is_built() {
 #[tokio::test]
 async fn the_servers_host_loads_its_plugin_directory_beside_the_linked_plugin() {
     let (dir, _library) = plugin_dir("server-host");
-    let host = server_host(
+    let (host, reports) = served(
         serving(requiring("std")),
         &Registry::new(),
         None,
         Some(dir.path()),
     );
 
-    assert_eq!(loaded(&host), ["std"]);
+    assert_eq!(loaded(&reports), ["std"]);
     assert_eq!(
         run_prompt(host).await,
         Ok(Ok("browsed".to_owned())),
@@ -559,13 +580,13 @@ const READS_AND_CHANGES: &str = "---\nname: changes\ndescription: reads and chan
 #[tokio::test]
 async fn a_prompt_reads_and_changes_files_of_its_run_through_the_std_library_plugin() {
     let (dir, _library) = plugin_dir("reads-and-changes");
-    let host = server_host(
+    let (host, reports) = served(
         serving(READS_AND_CHANGES),
         &Registry::new(),
         None,
         Some(dir.path()),
     );
-    assert_no_failures(&host);
+    assert_no_failures(&reports);
 
     let vfs = VfsRef::default();
     let seed = vfs
@@ -620,14 +641,8 @@ async fn a_prompt_reads_and_changes_files_of_its_run_through_the_std_library_plu
 #[tokio::test]
 async fn without_a_plugin_directory_a_prompt_requiring_a_shipped_pack_is_refused() {
     for pack in ["std", "bash", "web"] {
-        let host = server_host(serving(requiring(pack)), &Registry::new(), None, None);
-        let [mcp] = host.plugin_reports() else {
-            panic!(
-                "the linked Plugin is the one step, so no directory is read: {:?}",
-                host.plugin_reports()
-            );
-        };
-        assert!(mcp.plugins().is_empty(), "{:?}", mcp.plugins());
+        let (host, reports) = served(serving(requiring(pack)), &Registry::new(), None, None);
+        assert!(reports.is_empty(), "no directory is read: {reports:?}");
 
         let result = run_prompt(host).await;
         let Err(message) = result else {
@@ -654,14 +669,14 @@ const RUNS_A_COMMAND: &str = "---\nname: shells\ndescription: runs a command\nru
 #[tokio::test]
 async fn a_prompt_runs_a_command_over_its_runs_files_through_the_bashkit_library_plugin() {
     let (dir, _library) = plugin_dir_of("runs-a-command", BASHKIT_LIBRARY);
-    let host = server_host(
+    let (host, reports) = served(
         serving(RUNS_A_COMMAND),
         &Registry::new(),
         None,
         Some(dir.path()),
     );
-    assert_no_failures(&host);
-    assert_eq!(loaded(&host), ["bashkit"]);
+    assert_no_failures(&reports);
+    assert_eq!(loaded(&reports), ["bashkit"]);
 
     let vfs = VfsRef::default();
     vfs.acquire(Origin::new("seed"))

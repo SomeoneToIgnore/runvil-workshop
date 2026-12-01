@@ -2,7 +2,7 @@
 //! conversation's failure report, an agent that fails to parse is a
 //! run-failed report with no run recorded, a message sent before the run
 //! is handed its Harness reaches no run, a stop leaves the agent waiting
-//! on its inbox, a close cancels the run, and the conversation ends with
+//! on its inbox, a close drops the run without ending it, and the conversation ends with
 //! its run.
 
 // clippy.toml's allow-expect-in-tests covers #[test] functions only, not
@@ -169,7 +169,7 @@ async fn a_completed_report_reports_nothing_and_ends_the_conversation() {
 }
 
 #[tokio::test]
-async fn a_close_while_the_agent_waits_on_its_inbox_cancels_the_run_and_reports_the_cancel() {
+async fn a_close_while_the_agent_waits_on_its_inbox_drops_the_run_and_records_no_end() {
     let table = Conversations::new();
     let conversation = table.open("receive");
     let recorder = Arc::new(MemoryRecorder::new());
@@ -189,27 +189,19 @@ async fn a_close_while_the_agent_waits_on_its_inbox_cancels_the_run_and_reports_
     );
     ended(run).await;
 
-    let reports = reports(&mut errors);
-    assert_eq!(
-        reports.iter().map(|report| report.kind).collect::<Vec<_>>(),
-        [FailureKind::Canceled],
-        "a canceled report is the cancel's one report"
-    );
+    assert!(reports(&mut errors).is_empty(), "a close is never an error");
     assert_eq!(conversation.state(), SessionState::Closed);
     assert!(
         !conversation.send_input("after the close".to_owned()),
         "an ended run refuses the message"
     );
     let run = conversation.run_id().expect("the recorder began the run");
-    assert!(matches!(
-        recorder.result(run),
-        Some(Err(error)) if error.is_canceled()
-    ));
+    assert_eq!(recorder.result(run), None, "the run stays open");
     assert!(!table.close(conversation.id()), "a second close is a no-op");
 }
 
 #[tokio::test]
-async fn a_close_before_the_run_starts_ends_its_recorded_run_canceled() {
+async fn a_close_before_the_run_starts_begins_no_run() {
     let table = Conversations::new();
     let conversation = table.open("early");
     let recorder = Arc::new(MemoryRecorder::new());
@@ -218,22 +210,9 @@ async fn a_close_before_the_run_starts_ends_its_recorded_run_canceled() {
     conversation.close();
     ended(start(&conversation, &recorder, prompt("return 'never'"))).await;
 
-    let run = conversation.run_id().expect("the recorder began the run");
-    assert!(matches!(
-        recorder.result(run),
-        Some(Err(error)) if error.is_canceled()
-    ));
-    assert!(
-        recorder.records(run).is_empty(),
-        "the run ended before it started"
-    );
-    assert_eq!(
-        reports(&mut errors)
-            .iter()
-            .map(|report| report.kind)
-            .collect::<Vec<_>>(),
-        [FailureKind::Canceled]
-    );
+    assert_eq!(conversation.run_id(), None, "no run began");
+    assert_eq!(recorder.meta(RunId::from_raw(1)), None);
+    assert!(reports(&mut errors).is_empty(), "a close is never an error");
     assert_eq!(conversation.state(), SessionState::Closed);
 }
 

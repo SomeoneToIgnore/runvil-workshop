@@ -4710,6 +4710,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "run-journal"
+version = "0.1.0"
+source = "git+https://github.com/SomeoneToIgnore/run-journal?branch=master#a5b3963a2119195f7205bd8db316f35e8c512a86"
+dependencies = [
+ "runvil",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "tokio",
+ "turso",
+]
+
+[[package]]
 name = "runvil"
 version = "0.3.0"
 source = "git+https://github.com/SomeoneToIgnore/runvil-harness?branch=kb%2Frun-seed#c6afe21e406550742649618d629b497e87ce7913"
@@ -8072,6 +8085,7 @@ dependencies = [
  "harness-gateway-client",
  "plugin-mcp",
  "reqwest",
+ "run-journal",
  "runvil",
  "rust-embed",
  "serde",
@@ -8092,7 +8106,6 @@ dependencies = [
  "workshop-plugin-web",
  "workshop-protocol",
  "workshop-registry",
- "workshop-run-log",
  "workshop-server",
  "workshop-status",
  "workshop-support",

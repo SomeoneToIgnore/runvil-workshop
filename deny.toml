@@ -80,6 +80,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
+    "https://github.com/SomeoneToIgnore/run-journal",
     "https://github.com/SomeoneToIgnore/runvil-harness",
     "https://github.com/cppalliance/gateway-client",
     "https://github.com/cppalliance/runvil-harness",

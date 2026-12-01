@@ -3,7 +3,30 @@
 //! before the run starts is refused, and a launch with no usable gateway
 //! is refused.
 
+use workshop_server::ResumeRefusal;
+
 use super::*;
+
+#[tokio::test]
+async fn a_resume_of_an_id_with_no_unfinished_journal_is_refused_and_opens_no_file() {
+    let (_base, dir, state) = spawn_agent_server().await;
+    let unminted = "0".repeat(32);
+    for id in [
+        "../escaped",
+        "ABCDEF0123456789ABCDEF0123456789",
+        unminted.as_str(),
+    ] {
+        assert_eq!(
+            state.agents().resume(id).await,
+            Err(ResumeRefusal::Unknown),
+            "{id:?}"
+        );
+    }
+    assert!(
+        !dir.path().join("harness").exists(),
+        "a refused resume opens no journal"
+    );
+}
 
 #[tokio::test]
 async fn a_launch_with_no_usable_gateway_is_refused_with_the_refusal_text() {

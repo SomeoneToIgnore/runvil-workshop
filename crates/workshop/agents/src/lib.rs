@@ -12,8 +12,8 @@
 //! drives the run. An agent that fails to parse is reported as a failed
 //! run and records none. [`Conversation::send_input`] sends the
 //! operator's message to the run's main chain. A stop drops the round in
-//! flight and keeps the run going; a close cancels the run, and the
-//! conversation ends when the run does.
+//! flight and keeps the run going; a close drops the run without ending
+//! it, and the conversation ends when the run is dropped.
 //!
 //! ## Invariants
 //!

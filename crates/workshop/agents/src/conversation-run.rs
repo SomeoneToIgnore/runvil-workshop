@@ -11,10 +11,10 @@ use runvil::{Error, Harness, Host, Prompt, RunReport, RunSetup};
 
 use super::{Conversation, lock};
 use crate::protocol::{Delta, DeltaKind};
-use crate::state::{FailureKind, SessionState};
+use crate::state::FailureKind;
 use crate::tee::ConversationRecorder;
 
-/// The report of a run a close or an uncaught stop cut short.
+/// The report of a run an uncaught stop cut short.
 const CANCELED: &str = "the agent run was canceled";
 
 impl Conversation {
@@ -33,11 +33,33 @@ impl Conversation {
     /// its located message; no run is recorded.
     ///
     /// The run's Harness control is held while the run goes on, so the
-    /// operator's messages, a stop, and a close reach the run. The
+    /// operator's messages and a stop reach the run. The
     /// conversation ends with its run, or with the parse failure.
     pub async fn run(&self, host: Arc<Host>, name: &str, setup: RunSetup) {
-        let prompt = match parse(&host, name).await {
-            Ok(prompt) => prompt,
+        self.run_harness(async {
+            parse(&host, name)
+                .await
+                .map(|prompt| Harness::new(Arc::clone(&host), prompt, setup))
+        })
+        .await;
+    }
+
+    /// Makes the Harness `harness` resolves to and runs it, or reports
+    /// the message of a Harness that could not be made as a run failure.
+    /// A close drops both the making and the run, and the conversation
+    /// ends with no report.
+    pub async fn run_harness(&self, harness: impl Future<Output = Result<Harness, String>>) {
+        tokio::select! {
+            biased;
+            () = self.closing() => {}
+            () = self.make_and_run(harness) => {}
+        }
+        self.end();
+    }
+
+    async fn make_and_run(&self, harness: impl Future<Output = Result<Harness, String>>) {
+        let harness = match harness.await {
+            Ok(harness) => harness,
             Err(message) => {
                 tracing::warn!(
                     conversation = %self.core.id,
@@ -46,21 +68,12 @@ impl Conversation {
                     "agent failed to parse"
                 );
                 self.report(FailureKind::RunFailed, message);
-                self.end();
                 return;
             }
         };
-        let harness = Harness::new(host, prompt, setup);
-        {
-            let mut control = lock(&self.core.control);
-            let held = control.insert(harness.control());
-            if self.state() != SessionState::Alive {
-                held.cancel();
-            }
-        }
+        *lock(&self.core.control) = Some(harness.control());
         let result = harness.run().await;
         self.take_report(result);
-        self.end();
     }
 
     /// Notes the report's run, logs how many of the operator's messages

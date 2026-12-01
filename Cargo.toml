@@ -28,6 +28,7 @@ repository = "https://github.com/cppalliance/runvil-workshop"
 runvil = { version = "0.3.0", git = "https://github.com/SomeoneToIgnore/runvil-harness", branch = "kb/run-seed" }
 harness-gateway-client = { version = "0.3.0", git = "https://github.com/SomeoneToIgnore/runvil-harness", branch = "kb/run-seed" }
 plugin-mcp = { version = "0.3.0", git = "https://github.com/SomeoneToIgnore/runvil-harness", branch = "kb/run-seed" }
+run-journal = { version = "0.1.0", git = "https://github.com/SomeoneToIgnore/run-journal", branch = "master" }
 # The safe layer over the C Plugin contract, version 0.7, from its own
 # repository, pinned by commit. Only the library Plugin crates under
 # `crates/workshop/` name it, for `export_plugin!`. The commit is the one

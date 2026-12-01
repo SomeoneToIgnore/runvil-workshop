@@ -27,7 +27,8 @@ use axum::routing::{get, post};
 use futures_util::StreamExt as _;
 use serde_json::json;
 
-use workshop_run_log::{RunId, RunLog};
+use run_journal::Journal;
+use runvil::harness::{Record, RunId};
 use workshop_server::fixtures::{gateway_updater, replace_gateway};
 use workshop_server::{AgentsConfig, AppState, Config};
 
@@ -86,7 +87,7 @@ struct GateServer {
     state: AppState,
     /// The mock's captured request bodies.
     captured: CapturedRequests,
-    /// The state directory the run log sits under, kept alive.
+    /// The state directory the journals sit under, kept alive.
     dir: tempfile::TempDir,
 }
 
@@ -168,23 +169,19 @@ async fn spawn_over_gateway(
     }
 }
 
-/// The run log of `server`, opened once `run` is recorded whole: its row
-/// holds how it ended.
-async fn closed_run_log(server: &GateServer, run: RunId) -> RunLog {
-    let log_file = server.dir.path().join("harness").join("runs.db");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(log) = RunLog::open(&log_file).await
-                && let Ok(row) = log.run(run).await
-                && row.result.is_some()
-            {
-                return log;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the run is recorded and closed within the deadline")
+async fn conversation_records(server: &GateServer, session: &str, run: RunId) -> Vec<Record> {
+    let path = server
+        .dir
+        .path()
+        .join("harness")
+        .join("conversations")
+        .join(format!("{session}.db"));
+    Journal::open(&path)
+        .await
+        .expect("the conversation's journal opens")
+        .records(run)
+        .await
+        .expect("the records read back")
 }
 
 /// Connects to `/agents/ws`, asserting the connect-time list is exactly

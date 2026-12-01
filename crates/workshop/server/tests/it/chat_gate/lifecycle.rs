@@ -1,30 +1,23 @@
 //! Run lifecycle gates: the dropdown's pick serving each next round, and
 //! delayed startup convergence on the server broker's catalog wait.
 
-use workshop_run_log::{RecordFilter, RecordKind};
+use runvil::harness::RecordKind;
 
 use super::*;
 
-/// The model each answered round of `run` names in the run log, in
-/// round order, read once the run is recorded whole.
-async fn answered_models(server: &GateServer, run: RunId) -> Vec<String> {
-    let log = closed_run_log(server, run).await;
-    let answers = RecordFilter {
-        kind: Some(RecordKind::Answer),
-        last: None,
-    };
-    log.records(run, answers)
+async fn answered_models(server: &GateServer, session: &str, run: RunId) -> Vec<String> {
+    conversation_records(server, session, run)
         .await
-        .expect("the answers read back")
         .iter()
-        .filter_map(|stored| stored.record.payload.pointer("/Chat/Ok/model"))
+        .filter(|record| record.kind == RecordKind::Answer)
+        .filter_map(|record| record.payload.pointer("/Chat/Ok/model"))
         .map(|model| model.as_str().expect("a round's model is text").to_owned())
         .collect()
 }
 
 /// GATE 3 - model switch. The dropdown's pick is read at each round, so
 /// a model picked between turns serves the live run's next round, and
-/// that round's reply event and its answer in the run log name it.
+/// that round's reply event and its answer in the journal name it.
 #[tokio::test]
 async fn gate_a_model_picked_between_turns_serves_the_next_round() {
     let server = spawn_chat_server(&["model-a", "model-b"]).await;
@@ -70,7 +63,7 @@ async fn gate_a_model_picked_between_turns_serves_the_next_round() {
         .expect("the conversation's run has begun");
     assert!(server.state.agents().close(&session), "the session closes");
     assert_eq!(
-        answered_models(&server, run).await,
+        answered_models(&server, &session, run).await,
         ["model-a", "model-b"],
         "each round's answer record names the model that served it"
     );

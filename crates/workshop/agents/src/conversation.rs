@@ -132,8 +132,8 @@ impl Conversation {
     }
 
     /// Where the run stands: [`SessionState::Alive`] until a close,
-    /// [`SessionState::Closing`] while a close drains the run, and
-    /// [`SessionState::Closed`] once the run has ended.
+    /// [`SessionState::Closing`] while a close drops the run, and
+    /// [`SessionState::Closed`] once the run has ended or been dropped.
     #[must_use]
     pub fn state(&self) -> SessionState {
         *self.core.state.borrow()
@@ -202,18 +202,13 @@ impl Conversation {
         }
     }
 
-    /// Cancels the run for good: the state is `Closing` at once, every
-    /// effect in flight is answered `Dropped`, and the state is `Closed`
-    /// once the run has ended. A close before the run is handed its
-    /// Harness ends that run before it begins. Idempotent.
+    /// Drops the run in this process and records no end of it: the state
+    /// is `Closing` at once and `Closed` once the run is dropped.
+    /// Idempotent.
     pub fn close(&self) {
-        let control = lock(&self.core.control);
         self.core
             .state
             .send_modify(|state| *state = state.canceled());
-        if let Some(control) = control.as_ref() {
-            control.cancel();
-        }
     }
 
     /// Resolves once a close has been requested.

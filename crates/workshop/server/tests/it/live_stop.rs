@@ -42,8 +42,9 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use run_journal::Journal;
+use runvil::harness::RunId;
 use serde_json::{Value, json};
-use workshop_run_log::{RunId, RunLog};
 
 use crate::live::{STEP, gateway, launched, live_server};
 
@@ -206,15 +207,16 @@ async fn a_gateway_killed_mid_run_ends_the_run_with_one_error_and_workshop_keeps
         "the client learns the round failed: {failed}"
     );
 
-    // The first run in a fresh log is run 1. Its end is the last write.
-    let log_file = dir.path().join("harness").join("runs.db");
-    let row = tokio::time::timeout(STEP, async {
+    let journals = dir.path().join("harness").join("conversations");
+    let records = tokio::time::timeout(STEP, async {
         loop {
-            if let Ok(log) = RunLog::open(&log_file).await
-                && let Ok(row) = log.run(RunId::from_raw(1)).await
-                && row.result.is_some()
+            if let Ok(mut entries) = std::fs::read_dir(&journals)
+                && let Some(Ok(entry)) = entries.next()
+                && let Ok(journal) = Journal::open(&entry.path()).await
+                && let Ok(None) = journal.unfinished().await
+                && let Ok(records) = journal.records(RunId::from_raw(1)).await
             {
-                return row;
+                return records;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -222,9 +224,10 @@ async fn a_gateway_killed_mid_run_ends_the_run_with_one_error_and_workshop_keeps
     .await
     .expect("the cut-off run is recorded as ended within the deadline");
     assert!(
-        matches!(row.result, Some(Err(_))),
-        "the run ends with one error: {:?}",
-        row.result
+        records
+            .iter()
+            .any(|record| record.payload["kind"] == "run_failed"),
+        "the run ends with one error: {records:?}"
     );
     socket.close().await;
 

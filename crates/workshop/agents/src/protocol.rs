@@ -35,6 +35,17 @@ impl ConversationId {
         ))
     }
 
+    /// The id `text` names, when it has the form [`fresh`](Self::fresh)
+    /// mints.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        (text.len() == 32
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| Self(text.to_owned()))
+    }
+
     /// The id as text.
     #[must_use]
     pub fn as_str(&self) -> &str {

@@ -56,6 +56,20 @@ impl Conversations {
         conversation
     }
 
+    /// Opens a conversation running the agent `agent` under `id`, as
+    /// [`open`](Self::open) does, unless a conversation with this id
+    /// runs.
+    #[must_use]
+    pub fn reopen(&self, id: ConversationId, agent: impl Into<String>) -> Option<Conversation> {
+        let mut table = lock(&self.table);
+        if table.contains_key(&id) {
+            return None;
+        }
+        let conversation = Conversation::new(id, agent.into(), Arc::downgrade(&self.table));
+        table.insert(conversation.id().clone(), conversation.clone());
+        Some(conversation)
+    }
+
     /// The running conversation with this id, when one exists.
     #[must_use]
     pub fn get(&self, id: &ConversationId) -> Option<Conversation> {
@@ -63,9 +77,9 @@ impl Conversations {
     }
 
     /// Ends the conversation with this id: it leaves the table at once,
-    /// and its run is canceled. Returns whether a conversation was
+    /// and its run is dropped unended. Returns whether a conversation was
     /// ended. A handle still held sees the state reach `Closed` once the
-    /// run's outstanding effects are answered `Dropped`.
+    /// run is dropped.
     #[must_use]
     pub fn close(&self, id: &ConversationId) -> bool {
         let Some(conversation) = lock(&self.table).remove(id) else {

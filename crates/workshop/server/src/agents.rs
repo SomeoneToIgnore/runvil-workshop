@@ -5,9 +5,10 @@
 //! conversations. The `/ws` workshop socket sits outside this subsystem;
 //! the two share only [`crate::websocket`].
 //!
-//! The server builds one [`Host`] at startup, through its builder: a
+//! The server loads its Plugins once at startup, in the order they
+//! install, and each run is built its own Host over them, with a
 //! finder that reads each agent from the agents folder through
-//! `load_agent`, and its Plugins in the order they install. The linked
+//! `load_agent`. The linked
 //! mcp Plugin is first, over the servers of the configured `mcp.json`.
 //! The library Plugins in the configured Plugin directory follow, the
 //! std Plugin with the file-tool Pack, the bashkit Plugin with the shell
@@ -18,8 +19,8 @@
 //! registry holds as the call starts, which is where the web Pack sends a
 //! search. Each launch opens a conversation in `workshop-agents` and builds
 //! that conversation's one run its own [`RunSetup`]: the conversation's
-//! recorder tee on a handle of the run log's [`TursoRecorder`] that names
-//! the launched agent, the server's inference broker ([`broker`]), the
+//! recorder tee on the recorder of the conversation's own journal, which
+//! names the launched agent, the server's inference broker ([`broker`]), the
 //! stock tokio timer of the Gateway client, a user, the conversation's
 //! operator, so the run holds
 //! `runvil/user`; the operator's messages reach the run's main chain
@@ -68,10 +69,12 @@ use std::sync::Arc;
 use harness_gateway_client::{
     GatewayEndpoint, SecretString, TokioTimer, provide_gateway_resources,
 };
+use run_journal::{Journal, JournalError, Launch, Session};
 use runvil::effect::Round;
-use runvil::harness::{HostResources, RunId, insert_plugin_dir};
-use runvil::plugin::PackRegistry;
-use runvil::{Error, ErrorCode, ErrorFact, Host, PromptFinder, RunSetup};
+use runvil::harness::{HostResources, PluginReport, RunId, insert_plugin_dir};
+use runvil::packs::PackId;
+use runvil::plugin::{PackFactory, PackInfo, PackRegistry};
+use runvil::{Error, ErrorCode, ErrorFact, Harness, PromptFinder, RunSetup};
 use serde_json::Value;
 use workshop_agents::{
     Conversation, ConversationId, Conversations, DeltaKind, LaunchError, discover_agents,
@@ -79,32 +82,25 @@ use workshop_agents::{
 };
 use workshop_gateway::GatewayHandles;
 use workshop_registry::Registry;
-use workshop_run_log::TursoRecorder;
 use workshop_support::{Config, ReconnectBackoff};
 
-use bindings::with_host_state;
+use bindings::selected_model;
 use broker::WorkshopBroker;
 use gateway::{UsableGateway, usable_gateway};
 use socket::Receivers;
 pub(crate) use state::{SessionsState, register};
 
-/// The directory under the server's state directory the run log sits in:
-/// the `runs.db` every conversation's run is recorded in.
 const HARNESS_STATE_DIR: &str = "harness";
 
-/// The server's Host, which finds its agents through `prompts`.
+const CONVERSATIONS_DIR: &str = "conversations";
+
 /// `registry` holds the Gateway that each tool call of a library Plugin
 /// is lent ([`resources`]). `mcp` is the `[agents] mcp` setting: the mcp
 /// Pack is installed over the servers of the file it names. `plugins` is
 /// the `[agents] plugins` setting: the directory whose library Plugins
 /// are loaded.
-fn server_host(
-    prompts: Arc<dyn PromptFinder>,
-    registry: &Registry,
-    mcp: Option<&Path>,
-    plugins: Option<&Path>,
-) -> Arc<Host> {
-    with_plugins(prompts, resources(registry), read_mcp_servers(mcp), plugins)
+fn server_packs(registry: &Registry, mcp: Option<&Path>, plugins: Option<&Path>) -> PluginPacks {
+    with_plugins(&resources(registry), read_mcp_servers(mcp), plugins).0
 }
 
 /// The `mcpServers` object of the `mcp.json`-format file at `setting`,
@@ -162,49 +158,37 @@ fn read_mcp_servers(setting: Option<&Path>) -> Value {
     }
 }
 
-/// The server's Host over its Plugins, which finds its agents through
-/// `prompts`.
-///
 /// The linked mcp Plugin installs first, over the `servers` object, with
-/// the handle of the runtime this is called on. It is installed only on a
-/// runtime: called outside one, as a synchronous test calls it, the Host
-/// is built without the mcp Pack and refuses a prompt that requires
-/// `mcp`. Then every library Plugin in the directory `plugins` loads,
-/// when the server is given one, and every tool call of its Packs is lent
-/// `resources`. A directory that does not exist is a state, not a
-/// failure: a build that has not placed its Plugins has none, so the Host
-/// is built without that directory. The std Plugin, whose Pack holds the
-/// file tools, the
-/// bashkit Plugin, whose Pack holds the shell, and the web Plugin, whose
-/// Pack holds the web tools, are three of those libraries, so a Host
-/// whose Plugin directory lacks one has no `std`, no `bash`, or no `web`
-/// Pack and refuses a prompt that requires it. A `tracing` warning says
-/// so at startup. Every Host also has the built-ins `subagents` and
-/// `user`, and each run makes its own instances of the Packs it holds.
-///
-/// The Host keeps one report for each Plugin step: the mcp Plugin's,
-/// when it is installed, and then the Plugin directory's, which lists
-/// each library Plugin that loaded and each failure. The Harness logs
-/// each of them through `tracing` as it builds the Host.
+/// the handle of the runtime this is called on. Then every library Plugin
+/// in the directory `plugins` loads, when the server is given one, and
+/// every tool call of its Packs is lent `resources`.
 fn with_plugins(
-    prompts: Arc<dyn PromptFinder>,
-    resources: HostResources,
+    resources: &HostResources,
     servers: Value,
     plugins: Option<&Path>,
-) -> Arc<Host> {
-    let mut builder = Host::builder(prompts).with_resources(resources);
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        builder =
-            builder.with_rust_plugin(move |packs| plugin_mcp::install(packs, servers, runtime));
+) -> (PluginPacks, Vec<PluginReport>) {
+    let mut registry = PackRegistry::new();
+    if let Ok(runtime) = tokio::runtime::Handle::try_current()
+        && let Err(error) = plugin_mcp::install(&mut registry, servers, runtime)
+    {
+        tracing::warn!(%error, "Plugin failed");
     }
+    let mut reports = Vec::new();
     // A directory that is known to be missing is a state: a build that has
     // not placed its Plugins has none.
     if let Some(directory) = plugins.filter(|directory| directory.try_exists().unwrap_or(true)) {
-        builder = builder.with_plugin_dir(directory);
+        let report = insert_plugin_dir(&mut registry, directory, resources);
+        log_report(&report);
+        reports.push(report);
     }
-    let host = builder.build();
+    let packs = PluginPacks {
+        entries: registry
+            .into_entries()
+            .map(|(info, _, factory)| (info, factory))
+            .collect(),
+    };
     for pack in SHIPPED_PACKS {
-        if !holds(&host, pack) {
+        if !packs.holds(pack) {
             tracing::warn!(
                 directory = ?plugins,
                 pack,
@@ -212,18 +196,54 @@ fn with_plugins(
             );
         }
     }
-    host
+    (packs, reports)
+}
+
+fn log_report(report: &PluginReport) {
+    for plugin in report.plugins() {
+        tracing::info!(
+            name = plugin.name(),
+            version = plugin.version(),
+            source = ?plugin.source(),
+            "Plugin loaded"
+        );
+    }
+    for error in report.failures() {
+        let path = error.facts.get(&ErrorFact::Path).and_then(Value::as_str);
+        tracing::warn!(path, %error, "Plugin failed");
+    }
+}
+
+type PackEntry = (PackInfo, Result<Arc<dyn PackFactory>, Error>);
+
+struct PluginPacks {
+    entries: Vec<PackEntry>,
+}
+
+impl PluginPacks {
+    fn registry(&self) -> Result<PackRegistry, Error> {
+        let mut registry = PackRegistry::new();
+        for (info, factory) in &self.entries {
+            match factory {
+                Ok(factory) => {
+                    let factory = Arc::clone(factory);
+                    registry.insert(*info, move |id: &PackId| factory.new_pack(id))?;
+                }
+                Err(reason) => registry.insert_unavailable(*info, reason.clone())?,
+            }
+        }
+        Ok(registry)
+    }
+
+    fn holds(&self, pack: &str) -> bool {
+        self.entries.iter().any(|(info, _)| info.fqn == pack)
+    }
 }
 
 /// The Packs that only a library Plugin Workshop ships inserts: the file
 /// tools, from the std Plugin, the shell, from the bashkit Plugin, and the
 /// web tools, from the web Plugin.
 const SHIPPED_PACKS: [&str; 3] = ["runvil/std", "runvil/bash", "runvil/web"];
-
-/// Whether `host` has the Pack named `pack`, a vendor and a Pack id.
-fn holds(host: &Host, pack: &str) -> bool {
-    host.packs().any(|info| info.fqn == pack)
-}
 
 /// What the library Plugins in one directory do when they are loaded.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -335,7 +355,7 @@ fn agent_error(refusal: &LaunchError) -> Error {
 /// run's setup and the status reporter.
 ///
 /// Typed and construction-phased: the registry, the server's backoff, the
-/// run log, and the Host every run shares are captured when
+/// journal directory, and the Plugins every run's Host is built over are captured when
 /// the composition root builds it, and the other subsystems are read
 /// through the registry at the point of use, so this handle never holds
 /// another subsystem's handle.
@@ -353,17 +373,10 @@ struct Inner {
     backoff: ReconnectBackoff,
     /// The folder the launchable agents are discovered in.
     agents_path: PathBuf,
-    /// The run log every run is recorded in, through a handle naming its
-    /// agent behind each run's tee.
-    recorder: Arc<TursoRecorder>,
+    journals: PathBuf,
     /// The inference broker every run's setup holds.
     broker: WorkshopBroker,
-    /// What every run shares: the installed Packs each run makes its
-    /// instances of, the built-ins among them, and the finder that reads
-    /// each agent from the agents folder. It also keeps each library
-    /// Plugin it loaded, so one that inserted no Pack still stays loaded
-    /// for as long as the launcher lives.
-    host: Arc<Host>,
+    packs: PluginPacks,
     /// The running conversations.
     conversations: Conversations,
 }
@@ -385,25 +398,26 @@ impl AgentSessions {
     /// servers, on the server's runtime. It opens each dynamic library in
     /// the `[agents] plugins` directory, when the setting names one, and
     /// loads its Plugin, which runs that library's code. Nothing else is
-    /// spawned and nothing else touches the filesystem here: the run log
-    /// opens under the state directory when the first run starts.
+    /// spawned and nothing else touches the filesystem here: a
+    /// conversation's journal opens under the state directory when its run
+    /// starts.
     #[must_use]
     pub fn new(config: &Config, registry: Registry, backoff: ReconnectBackoff) -> Self {
-        let agents_path = config.agents.path.clone();
-        let host = server_host(
-            agent_finder(agents_path.clone()),
+        let packs = server_packs(
             &registry,
             config.agents.mcp.as_deref(),
             config.agents.plugins.as_deref(),
         );
         Self {
             inner: Arc::new(Inner {
-                agents_path,
-                recorder: Arc::new(TursoRecorder::new(
-                    config.server.state_dir.join(HARNESS_STATE_DIR),
-                )),
+                agents_path: config.agents.path.clone(),
+                journals: config
+                    .server
+                    .state_dir
+                    .join(HARNESS_STATE_DIR)
+                    .join(CONVERSATIONS_DIR),
                 broker: WorkshopBroker::new(registry.clone()),
-                host,
+                packs,
                 conversations: Conversations::new(),
                 registry,
                 backoff,
@@ -457,39 +471,117 @@ impl AgentSessions {
             self.inner.registry.push(),
             self.inner.backoff.clone(),
         );
-        tokio::spawn(self.clone().drive(conversation.clone()));
+        tokio::spawn(self.clone().drive(conversation.clone(), None));
         Ok((conversation, receivers))
+    }
+
+    /// Resumes the conversation with this id from the unfinished run of
+    /// its journal, and leaves a conversation that runs as it is. Each
+    /// replayed record reaches the conversation as a live one does, so a
+    /// socket that attaches sees the transcript from the top.
+    ///
+    /// # Errors
+    /// Returns [`ResumeRefusal::GatewayUnusable`] as a launch does,
+    /// [`ResumeRefusal::Unknown`] when no journal holds an unfinished run
+    /// under this id, and [`ResumeRefusal::Journal`] when the journal
+    /// cannot be read or refuses the resume.
+    pub async fn resume(&self, id: &str) -> Result<(), ResumeRefusal> {
+        if usable_gateway(&self.inner.registry).is_none() {
+            return Err(ResumeRefusal::GatewayUnusable);
+        }
+        let id = ConversationId::parse(id).ok_or(ResumeRefusal::Unknown)?;
+        if self.inner.conversations.get(&id).is_some() {
+            return Ok(());
+        }
+        let path = self.journal_path(&id);
+        let probe = path.clone();
+        let exists = tokio::task::spawn_blocking(move || probe.try_exists())
+            .await
+            .map_err(|join| ResumeRefusal::Journal(join.to_string()))?
+            .map_err(|error| ResumeRefusal::Journal(error.to_string()))?;
+        if !exists {
+            return Err(ResumeRefusal::Unknown);
+        }
+        let journal = Journal::open(&path).await?;
+        let (run, launch) = journal.unfinished().await?.ok_or(ResumeRefusal::Unknown)?;
+        let session = journal.resume(run).await?;
+        let Some(conversation) = self.inner.conversations.reopen(id, launch.prompt) else {
+            return Ok(());
+        };
+        status::spawn_reporter(
+            &conversation,
+            self.inner.registry.push(),
+            self.inner.backoff.clone(),
+        );
+        tokio::spawn(self.clone().drive(conversation, Some(session)));
+        Ok(())
     }
 
     /// Runs `conversation`'s one run of its agent. The setup's selected
     /// model is read once the menu's catalog holds a chat-capable model,
     /// so a pick made while the catalog was empty is the one the run
     /// binds; a close during that wait ends the run before it begins.
-    async fn drive(self, conversation: Conversation) {
-        tokio::select! {
-            () = conversation.closing() => {}
-            () = self.inner.broker.chat_model_ready() => {}
-        }
-        let setup = with_host_state(&self.inner.registry, self.setup_for(&conversation));
+    async fn drive(self, conversation: Conversation, resumed: Option<Session>) {
         conversation
-            .run(Arc::clone(&self.inner.host), conversation.agent(), setup)
+            .run_harness(async {
+                self.inner.broker.chat_model_ready().await;
+                self.harness_for(&conversation, resumed).await
+            })
             .await;
     }
 
-    /// The setup of `conversation`'s run before the Host state is read:
-    /// its recorder tee over a run-log handle naming its agent, the
-    /// server's inference broker, the stock tokio timer, its filesystem, a
-    /// user, since every conversation has an operator, and the streaming
-    /// callback that publishes each live piece into the conversation.
-    fn setup_for(&self, conversation: &Conversation) -> RunSetup {
-        let recorder = conversation.recorder(self.inner.recorder.for_agent(conversation.agent()));
+    async fn harness_for(
+        &self,
+        conversation: &Conversation,
+        resumed: Option<Session>,
+    ) -> Result<Harness, String> {
+        let session = match resumed {
+            Some(session) => session,
+            None => self.journal_of(conversation.id()).await?.start(Launch {
+                prompt: conversation.agent().to_owned(),
+                args: "{}".to_owned(),
+                model: selected_model(&self.inner.registry),
+            }),
+        };
         // The broker is a handle, and the setup owns one. The callback is
         // `'static`, and the caller still needs the conversation to run
         // the run, so the callback takes a handle to it.
-        RunSetup::new(recorder, self.inner.broker.clone(), TokioTimer)
-            .vfs(language_guide::run_vfs())
-            .has_user(true)
-            .streaming(live_pieces(conversation.clone()))
+        let setup = session
+            .setup(Arc::new(self.inner.broker.clone()), Arc::new(TokioTimer))
+            .map_err(|error| error.located_message())?;
+        let setup = RunSetup {
+            recorder: conversation.recorder(Arc::clone(&setup.recorder)),
+            ..setup
+        }
+        .vfs(language_guide::run_vfs())
+        .has_user(true)
+        .streaming(live_pieces(conversation.clone()));
+        let packs = self
+            .inner
+            .packs
+            .registry()
+            .map_err(|error| error.located_message())?;
+        let prompts = agent_finder(self.inner.agents_path.clone());
+        tokio::task::spawn_blocking(move || session.harness(packs, prompts, setup))
+            .await
+            .map_err(|join| format!("the agent could not be parsed: {join}"))?
+            .map_err(|error| error.located_message())
+    }
+
+    async fn journal_of(&self, id: &ConversationId) -> Result<Journal, String> {
+        let directory = self.inner.journals.clone();
+        let path = self.journal_path(id);
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&directory))
+            .await
+            .map_err(|join| join.to_string())?
+            .map_err(|error| error.to_string())?;
+        Journal::open(&path)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    fn journal_path(&self, id: &ConversationId) -> PathBuf {
+        self.inner.journals.join(format!("{id}.db"))
     }
 
     /// The running conversation with this id, when one exists: how a
@@ -498,7 +590,7 @@ impl AgentSessions {
         self.inner.conversations.get(&ConversationId::new(id))
     }
 
-    /// Ends the conversation with this id: its run is canceled, and the
+    /// Ends the conversation with this id: its run is dropped unended, and the
     /// conversation leaves the table at once. Returns whether a
     /// conversation was ended.
     #[must_use]
@@ -506,8 +598,8 @@ impl AgentSessions {
         self.inner.conversations.close(&ConversationId::new(id))
     }
 
-    /// The one run of the running conversation with this id, as the run
-    /// log issued it; `None` when no such conversation is running or its
+    /// The one run of the running conversation with this id, as its
+    /// journal issued it; `None` when no such conversation is running or its
     /// run has not begun.
     #[must_use]
     pub fn run_id(&self, id: &str) -> Option<RunId> {
@@ -544,6 +636,28 @@ enum LaunchRefusal {
     /// The agent was refused.
     #[error(transparent)]
     Refused(#[from] LaunchError),
+}
+
+/// A refused resume of a conversation.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResumeRefusal {
+    /// No gateway is registered, or the registered gateway's URL or key
+    /// cannot build, so no agent could complete a model round.
+    #[error("agent sessions need a usable gateway binding; check the gateway base URL and key")]
+    GatewayUnusable,
+    /// No journal holds an unfinished run of a conversation with this id.
+    #[error("no unfinished conversation has this id")]
+    Unknown,
+    /// The conversation's journal could not be read, or it refused the
+    /// resume.
+    #[error("the conversation's journal could not be resumed: {0}")]
+    Journal(String),
+}
+
+impl From<JournalError> for ResumeRefusal {
+    fn from(error: JournalError) -> Self {
+        ResumeRefusal::Journal(error.to_string())
+    }
 }
 
 #[cfg(test)]

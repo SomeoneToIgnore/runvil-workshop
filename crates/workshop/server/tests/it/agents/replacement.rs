@@ -73,7 +73,7 @@ async fn a_replacement_published_while_chat_waits_leaves_the_wait_and_answers_on
     }
     assert_eq!(
         state.agents().run_id(&session),
-        Some(workshop_run_log::RunId::from_raw(1)),
+        Some(runvil::harness::RunId::from_raw(1)),
         "the replacement keeps the conversation's one run, the first the log began"
     );
     socket.close().await;
