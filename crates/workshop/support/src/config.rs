@@ -155,8 +155,8 @@ impl fmt::Debug for GatewayConfig {
 pub struct ServerConfig {
     /// Address the workshop server binds to.
     pub bind: String,
-    /// Directory holding the server's persistent state: the run log of
-    /// every agent session sits at `state_dir/harness/runs.db`, and the
+    /// Directory holding the server's persistent state: the journal of
+    /// each agent conversation sits under `state_dir/harness/conversations`, and the
     /// per-profile model memory and boot orphan sweep anchor here.
     /// Defaults to the config file's own directory (`Config::parse`
     /// anchors the empty default there).

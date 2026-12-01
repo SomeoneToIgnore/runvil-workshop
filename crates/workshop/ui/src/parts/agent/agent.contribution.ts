@@ -57,6 +57,7 @@ import {
   openModeMenu,
   openModelMenu,
   renameChat,
+  resumeChat,
   stopTurn,
   toggleVoiceInput,
 } from "./agent-commands";
@@ -133,6 +134,22 @@ addAction({
 // Ctrl+N is New Text File everywhere else, and stays that way while the
 // editor's own text holds focus.
 addChord("workbench.action.chat.newTab", "ctrlcmd+n", `${AGENT_ACTIVE} && !editorTextFocus`);
+
+addAction({
+  id: "workbench.action.chat.resume",
+  title: "Resume Conversation...",
+  f1: true,
+  menu: [{ id: AGENT_PANE_MENU, group: "0_conversation", order: 1 }],
+  run: () => resumeChat("pick"),
+});
+
+addAction({
+  id: "workbench.action.chat.continueLast",
+  title: "Continue Last Conversation",
+  f1: true,
+  menu: [{ id: AGENT_PANE_MENU, group: "0_conversation", order: 2 }],
+  run: () => resumeChat("last"),
+});
 
 addAction({
   id: "composer.cancelComposerStep",

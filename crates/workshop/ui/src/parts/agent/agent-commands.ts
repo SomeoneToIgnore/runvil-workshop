@@ -132,6 +132,11 @@ export function newChat(): void {
   focusChat(reused);
 }
 
+export function resumeChat(resume: "pick" | "last"): void {
+  revealChatPane();
+  focusChat(openInZone(AGENT_TYPE, { instance: window.crypto.randomUUID(), resume }));
+}
+
 /** Stop (Ctrl+Shift+Backspace): cancels the active chat's running turn. */
 export function stopTurn(): void {
   const active = activeAgentPanel();

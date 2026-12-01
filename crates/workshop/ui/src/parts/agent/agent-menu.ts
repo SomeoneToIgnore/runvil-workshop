@@ -28,6 +28,7 @@ export interface AgentMenuDelegate {
   /** Asks the server to launch the agent; false when the socket is down. */
   launch(agent: string): boolean;
   readonly resumable: readonly ResumableConversation[];
+  readonly onDidChangeResumable: Event<readonly ResumableConversation[]>;
   resume(session: string): boolean;
 }
 
@@ -65,6 +66,7 @@ export class AgentMenu extends Disposable {
     this.element.append(this.list, this.unfinished, this.empty, this.errorLine);
 
     this._register(this.delegate.onDidChangeAgents(() => this.render()));
+    this._register(this.delegate.onDidChangeResumable(() => this.render()));
     this._register(
       this.delegate.onError((message) => {
         // A refused launch answers with an error frame; the menu frees
