@@ -39,6 +39,8 @@ import {
   type AttachFrame,
   type InputResponseFrame,
   type LaunchFrame,
+  type ResumableConversation,
+  type ResumeFrame,
   narrowFrame,
 } from "./protocol";
 import { ReconnectBackoff } from "@workshop/platform/reconnect-backoff";
@@ -66,6 +68,9 @@ export class AgentSocket extends Disposable {
   private readonly _onAgents = this._register(new Emitter<string[]>());
   /** Fires for every pushed agent list - a complete snapshot per connect. */
   readonly onAgents: Event<string[]> = this._onAgents.event;
+
+  private readonly _onResumable = this._register(new Emitter<ResumableConversation[]>());
+  readonly onResumable: Event<ResumableConversation[]> = this._onResumable.event;
 
   private readonly _onSession = this._register(new Emitter<AgentSessionFrame>());
   /**
@@ -159,6 +164,10 @@ export class AgentSocket extends Disposable {
     return this.sendFrame({ type: "attach", session } satisfies AttachFrame);
   }
 
+  resume(session: string): boolean {
+    return this.sendFrame({ type: "resume", session } satisfies ResumeFrame);
+  }
+
   /**
    * Sends the operator's message; false when the socket is not open. The
    * text goes byte-exact, at any time: it answers the waiting agent or
@@ -210,6 +219,7 @@ export class AgentSocket extends Disposable {
     switch (frame?.type) {
       case "agents":
         this._onAgents.fire(frame.agents);
+        this._onResumable.fire(frame.resumable);
         return;
       case "agent_session":
         // A different session's log starts over at index zero, so the cursor

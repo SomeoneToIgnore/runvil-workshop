@@ -102,10 +102,11 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
     // snapshot, so a directory edited between connects is picked up by
     // the next window with no push machinery. An unregistered sessions
     // handle degrades the discovery to the empty list.
-    let discovered = state
-        .agents()
-        .map_or_else(Vec::new, |agents| agents.discover());
-    if !send_frame(&mut socket, &AgentsFrame::new(discovered)).await {
+    let (discovered, resumable) = match state.agents() {
+        Some(agents) => (agents.discover(), agents.resumable().await),
+        None => (Vec::new(), Vec::new()),
+    };
+    if !send_frame(&mut socket, &AgentsFrame::new(discovered, resumable)).await {
         return;
     }
     let mut attached: Option<Attached> = None;
@@ -205,10 +206,15 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                             send_error(&mut socket, None, refusal.to_string()).await;
                             break 'frame true;
                         }
-                        Ok(SessionRequest::Launch { .. } | SessionRequest::Attach { .. })
+                        Ok(
+                            SessionRequest::Launch { .. }
+                            | SessionRequest::Attach { .. }
+                            | SessionRequest::Resume { .. },
+                        )
                         | Err(
                             RequestRefusal::LaunchWithoutAgent
-                            | RequestRefusal::AttachWithoutSession,
+                            | RequestRefusal::AttachWithoutSession
+                            | RequestRefusal::ResumeWithoutSession,
                         ) => {}
                     }
 
@@ -243,6 +249,15 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                             };
                             let receivers = Receivers::subscribe(&conversation);
                             (conversation, receivers)
+                        }
+                        Ok(SessionRequest::Resume { session: id }) => {
+                            match agents.reopen(&id).await {
+                                Ok(reopened) => reopened,
+                                Err(refusal) => {
+                                    send_error(&mut socket, None, refusal.to_string()).await;
+                                    break 'frame true;
+                                }
+                            }
                         }
                         Err(refusal) => {
                             send_error(&mut socket, None, refusal.to_string()).await;

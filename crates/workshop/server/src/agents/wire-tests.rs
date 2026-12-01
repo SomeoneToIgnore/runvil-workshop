@@ -303,6 +303,13 @@ fn each_request_frame_parses_into_its_variant() {
             },
         ),
         (
+            "resume",
+            json!({"type": "resume", "session": "c3d4"}),
+            SessionRequest::Resume {
+                session: "c3d4".to_owned(),
+            },
+        ),
+        (
             "cancel_bare",
             json!({"type": "cancel"}),
             SessionRequest::Cancel,
@@ -324,7 +331,7 @@ fn each_request_frame_parses_into_its_variant() {
 
 #[test]
 fn malformed_request_frames_are_refused_with_the_socket_messages() {
-    const UNKNOWN: &str = "unknown frame type; expected \"launch\", \"attach\", \
+    const UNKNOWN: &str = "unknown frame type; expected \"launch\", \"attach\", \"resume\", \
                            \"input_response\", or \"cancel\"";
     const CASES: &[(&str, &str, &str)] = &[
         (
@@ -346,6 +353,11 @@ fn malformed_request_frames_are_refused_with_the_socket_messages() {
             "attach-null-session",
             r#"{"type":"attach","session":null}"#,
             "attach frame without a session id",
+        ),
+        (
+            "resume-missing-session",
+            r#"{"type":"resume"}"#,
+            "resume frame without a session id",
         ),
         ("unknown-type", r#"{"type":"mystery"}"#, UNKNOWN),
         ("missing-type", r#"{"agent":"chat"}"#, UNKNOWN),
@@ -388,6 +400,7 @@ fn the_shared_fixture_pins_exactly_the_agreed_case_list() {
             "cancel",
             "input_response",
             "launch",
+            "resume",
         ],
         "both suites pin exactly the same case list, so a case added on one side fails the other"
     );
@@ -397,10 +410,14 @@ fn the_shared_fixture_pins_exactly_the_agreed_case_list() {
 fn server_to_client_agent_frames_match_the_shared_fixture() {
     let fixture = agent_fixture();
     assert_eq!(
-        wire(&AgentsFrame::new(vec![
-            "chat".to_owned(),
-            "research".to_owned()
-        ])),
+        wire(&AgentsFrame::new(
+            vec!["chat".to_owned(), "research".to_owned()],
+            vec![ResumableConversation::new(
+                "c3d4".to_owned(),
+                "research".to_owned(),
+                "What do the notes say?".to_owned(),
+            )],
+        )),
         fixture["agents"]
     );
     assert_eq!(
@@ -458,6 +475,12 @@ fn client_to_server_agent_frames_match_the_shared_fixture() {
         SessionRequest::parse(&fixture["attach"]),
         Ok(SessionRequest::Attach {
             session: "a1b2".to_owned()
+        })
+    );
+    assert_eq!(
+        SessionRequest::parse(&fixture["resume"]),
+        Ok(SessionRequest::Resume {
+            session: "c3d4".to_owned()
         })
     );
     assert_eq!(

@@ -3,22 +3,26 @@
 //! before the run starts is refused, and a launch with no usable gateway
 //! is refused.
 
-use workshop_server::ResumeRefusal;
-
 use super::*;
 
 #[tokio::test]
 async fn a_resume_of_an_id_with_no_unfinished_journal_is_refused_and_opens_no_file() {
-    let (_base, dir, state) = spawn_agent_server().await;
+    let (base, dir, _state) = spawn_agent_server().await;
+    let mut socket = connect(&base).await;
     let unminted = "0".repeat(32);
     for id in [
         "../escaped",
         "ABCDEF0123456789ABCDEF0123456789",
         unminted.as_str(),
     ] {
+        socket
+            .send_json(&json!({ "type": "resume", "session": id }))
+            .await;
+        let refusal = socket
+            .recv_until(Duration::from_secs(10), |frame| frame["type"] == "error")
+            .await;
         assert_eq!(
-            state.agents().resume(id).await,
-            Err(ResumeRefusal::Unknown),
+            refusal["message"], "no unfinished conversation has this id",
             "{id:?}"
         );
     }
@@ -26,6 +30,7 @@ async fn a_resume_of_an_id_with_no_unfinished_journal_is_refused_and_opens_no_fi
         !dir.path().join("harness").exists(),
         "a refused resume opens no journal"
     );
+    socket.close().await;
 }
 
 #[tokio::test]

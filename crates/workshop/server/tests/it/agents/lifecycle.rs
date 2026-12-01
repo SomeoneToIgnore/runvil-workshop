@@ -5,6 +5,8 @@
 //! as an error frame, and a closed conversation resuming from its journal
 //! under the state directory.
 
+use std::time::SystemTime;
+
 use super::*;
 
 #[tokio::test]
@@ -186,7 +188,7 @@ error('kaboom')
     let mut socket = JsonSocket::connect(&format!("{base}/agents/ws")).await;
     assert_eq!(
         socket.recv_json().await,
-        json!({ "type": "agents", "agents": ["boom", "chat", "echo"] }),
+        json!({ "type": "agents", "agents": ["boom", "chat", "echo"], "resumable": [] }),
         "the freshly written agent is discovered on this connect"
     );
     socket
@@ -232,7 +234,7 @@ async fn an_agent_that_fails_to_parse_reaches_the_socket_as_an_error_frame() {
     let mut socket = JsonSocket::connect(&format!("{base}/agents/ws")).await;
     assert_eq!(
         socket.recv_json().await,
-        json!({ "type": "agents", "agents": ["broken", "chat", "echo"] }),
+        json!({ "type": "agents", "agents": ["broken", "chat", "echo"], "resumable": [] }),
         "the freshly written agent is discovered on this connect"
     );
     socket
@@ -270,15 +272,19 @@ async fn a_closed_conversation_resumes_from_its_journal_in_a_new_server() {
     socket.close().await;
     assert!(state.agents().close(&session), "the session closes");
 
-    let (base, state) = serve_agents_in(&gateway, dir.path()).await;
-    state
-        .agents()
-        .resume(&session)
-        .await
-        .expect("a close leaves the run open in its journal");
-    let mut socket = connect(&base).await;
+    let (base, _state) = serve_agents_in(&gateway, dir.path()).await;
+    let mut socket = JsonSocket::connect(&format!("{base}/agents/ws")).await;
+    assert_eq!(
+        socket.recv_json().await,
+        json!({
+            "type": "agents",
+            "agents": ["chat", "echo"],
+            "resumable": [{ "session": session, "agent": "echo", "title": "ping" }],
+        }),
+        "a close leaves the run open, so the new server lists it by its first message"
+    );
     socket
-        .send_json(&json!({ "type": "attach", "session": session }))
+        .send_json(&json!({ "type": "resume", "session": session }))
         .await;
     assert_eq!(socket.recv_json().await["type"], "agent_session");
     let replayed = collect_turn(&mut socket).await;
@@ -306,6 +312,34 @@ async fn a_closed_conversation_resumes_from_its_journal_in_a_new_server() {
         "the resumed run goes on live"
     );
     socket.close().await;
+}
+
+#[tokio::test]
+async fn a_journal_untouched_for_30_days_is_removed_when_the_list_is_read() {
+    let (base, dir, _state) = spawn_agent_server().await;
+    let journals = dir.path().join("harness").join("conversations");
+    std::fs::create_dir_all(&journals).expect("the journal directory creates");
+    let stale = "0".repeat(32);
+    let fresh = "1".repeat(32);
+    let old = SystemTime::now() - Duration::from_hours(31 * 24);
+    for name in [format!("{stale}.db"), format!("{stale}.db-wal")] {
+        std::fs::File::create(journals.join(name))
+            .expect("the stale journal file writes")
+            .set_modified(old)
+            .expect("the stale journal file ages");
+    }
+    std::fs::File::create(journals.join(format!("{fresh}.db"))).expect("the fresh journal writes");
+
+    let _socket = connect(&base).await;
+    let mut left = std::fs::read_dir(&journals)
+        .expect("the journal directory reads")
+        .filter_map(|entry| {
+            let name = entry.expect("the entry reads").file_name();
+            Some(name.to_str()?.split_once(".db")?.0.to_owned())
+        })
+        .collect::<Vec<_>>();
+    left.dedup();
+    assert_eq!(left, [fresh], "only the stale journal's files are removed");
 }
 
 fn events_of(frames: &[serde_json::Value]) -> Vec<&serde_json::Value> {
