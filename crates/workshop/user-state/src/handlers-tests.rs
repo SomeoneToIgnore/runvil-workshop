@@ -1,4 +1,4 @@
-//! The `/user/state` routes over HTTP: four nulls before any put, a
+//! The `/user/state` routes over HTTP: every key null before any put, a
 //! put-then-get round trip per key that also survives a fresh store over
 //! the same directory, the three refusals (unknown key, over-cap body,
 //! non-JSON body) each answering the envelope and leaving the state
@@ -67,11 +67,12 @@ fn all_null() -> serde_json::Value {
         "zoom": null,
         "recent_files": null,
         "commands_history": null,
+        "ephemeral_layout": null,
     })
 }
 
 /// One distinct value per allow-listed key.
-fn sample_values() -> [(&'static str, serde_json::Value); 4] {
+fn sample_values() -> [(&'static str, serde_json::Value); 5] {
     [
         (
             "editor_settings",
@@ -86,6 +87,7 @@ fn sample_values() -> [(&'static str, serde_json::Value); 4] {
             "commands_history",
             serde_json::json!(["workbench.action.files.save"]),
         ),
+        ("ephemeral_layout", serde_json::json!({ "version": 1 })),
     ]
 }
 
@@ -233,7 +235,9 @@ async fn refused_puts_return_error_envelopes_and_create_no_file() {
             .unwrap_or_else(|| panic!("{label}: envelope missing message"));
         match kind {
             RefusalKind::Key => assert!(
-                message.contains("editor_settings, zoom, recent_files, commands_history"),
+                message.contains(
+                    "editor_settings, zoom, recent_files, commands_history, ephemeral_layout",
+                ),
                 "{label}: {message}"
             ),
             RefusalKind::TooLarge => assert!(
