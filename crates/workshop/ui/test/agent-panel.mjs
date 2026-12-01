@@ -1,3 +1,9 @@
+// The agent panel (src/parts/agent/agent-panel.ts) in jsdom over a fake
+// WebSocket: a new panel launches once per agent list; Continue Last
+// resumes the newest listed conversation, or launches when none is
+// listed, and clears its resume param once acknowledged; Resume
+// Conversation shows the agent menu in place of the session until a
+// resume is acknowledged. Run: node test/agent-panel.mjs
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";

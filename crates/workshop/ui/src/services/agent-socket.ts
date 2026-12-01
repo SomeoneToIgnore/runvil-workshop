@@ -70,6 +70,10 @@ export class AgentSocket extends Disposable {
   readonly onAgents: Event<string[]> = this._onAgents.event;
 
   private readonly _onResumable = this._register(new Emitter<ResumableConversation[]>());
+  /**
+   * Fires for every pushed list of resumable conversations, right after
+   * `onAgents` for the same push.
+   */
   readonly onResumable: Event<ResumableConversation[]> = this._onResumable.event;
 
   private readonly _onSession = this._register(new Emitter<AgentSessionFrame>());
@@ -164,6 +168,11 @@ export class AgentSocket extends Disposable {
     return this.sendFrame({ type: "attach", session } satisfies AttachFrame);
   }
 
+  /**
+   * Sends one `resume` frame reopening the listed conversation with this
+   * id. The failure contract matches `launch`: false when the socket is
+   * down.
+   */
   resume(session: string): boolean {
     return this.sendFrame({ type: "resume", session } satisfies ResumeFrame);
   }

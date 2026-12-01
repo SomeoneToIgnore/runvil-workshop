@@ -1,7 +1,8 @@
 //! Protocol refusals over `/agents/ws`: every malformed or out-of-turn
 //! frame is an error frame, the socket survives its refusals, a message
-//! before the run starts is refused, and a launch with no usable gateway
-//! is refused.
+//! before the run starts is refused, a launch with no usable gateway is
+//! refused, and a resume that names no unfinished conversation is refused
+//! and opens no journal.
 
 use super::*;
 

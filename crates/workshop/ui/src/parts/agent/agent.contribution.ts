@@ -1,6 +1,9 @@
 // The agent contribution: the eager module registering the agent panel
 // type, its New Agents Window row, and the chat pane's commands at module
-// scope, before any service exists.
+// scope, before any service exists. Resume Conversation... and Continue
+// Last Conversation open a fresh agent panel that resumes a conversation
+// from its journal instead of launching one, and both sit at the top of
+// the pane header's "..." menu.
 // The run body of New Agents Window opens a fresh agent panel keyed by a
 // random instance id - each invocation is its own panel, socket, and modal
 // server session in the right zone. main.ts imports zones.ts eagerly (it

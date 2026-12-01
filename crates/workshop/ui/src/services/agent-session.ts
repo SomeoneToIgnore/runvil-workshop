@@ -52,6 +52,7 @@ export interface AgentSessionWire {
   /** Fires when the socket drops; the socket reconnects on its own. */
   readonly onDisconnect: Event<void>;
   launch(agent: string): boolean;
+  /** Sends a resume of the listed conversation; false when the socket is down. */
   resume(session: string): boolean;
   /** Sends the operator's message; false when the socket is down. */
   respond(text: string): boolean;
@@ -269,11 +270,16 @@ export class AgentSessionService extends Disposable {
   private readonly _onDidChangeResumable = this._register(
     new Emitter<readonly ResumableConversation[]>(),
   );
+  /**
+   * Fires with every pushed list of resumable conversations, apart from
+   * the agent list, so a panel that launches on an agent push launches
+   * once per push.
+   */
   readonly onDidChangeResumable: Event<readonly ResumableConversation[]> =
     this._onDidChangeResumable.event;
 
   private readonly _onDidChangeSession = this._register(new Emitter<AgentSessionFrame>());
-  /** Fires on every session acknowledgment, launch and reattach alike. */
+  /** Fires on every session acknowledgment, launch, resume, and reattach alike. */
   readonly onDidChangeSession: Event<AgentSessionFrame> = this._onDidChangeSession.event;
 
   private readonly _onDidChangeTranscript = this._register(new Emitter<void>());
@@ -329,6 +335,7 @@ export class AgentSessionService extends Disposable {
     return this.agentList;
   }
 
+  /** The resumable conversations, newest first, as last pushed by the server. */
   get resumable(): readonly ResumableConversation[] {
     return this.resumableList;
   }
@@ -384,6 +391,12 @@ export class AgentSessionService extends Disposable {
     return this.wire.launch(agent);
   }
 
+  /**
+   * Asks the server to resume the listed conversation; the acknowledgment
+   * (or an error frame for a refused resume) arrives on the wire, and the
+   * replayed transcript follows. False when the socket is down and nothing
+   * was sent.
+   */
   resume(session: string): boolean {
     return this.wire.resume(session);
   }

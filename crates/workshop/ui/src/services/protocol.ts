@@ -197,9 +197,10 @@ export interface AgentEvent {
 }
 
 /**
- * The agent list pushed when an /agents/ws socket connects. Ephemeral:
- * every push is the complete discovered list, resent on every connect;
- * there is no incremental form to lose.
+ * The agent list pushed when an /agents/ws socket connects, beside the
+ * conversations a journal holds unfinished, newest first. Ephemeral:
+ * every push is the complete list, resent on every connect; there is no
+ * incremental form to lose.
  */
 export interface AgentsFrame {
   type: "agents";
@@ -207,6 +208,10 @@ export interface AgentsFrame {
   resumable: ResumableConversation[];
 }
 
+/**
+ * One conversation a `resume` frame can reopen: its id, its agent, and
+ * the first message the operator sent, cut to a bounded length.
+ */
 export interface ResumableConversation {
   session: string;
   agent: string;
@@ -270,6 +275,10 @@ export interface AttachFrame {
   session: string;
 }
 
+/**
+ * The client frame reopening a listed conversation from its journal, or
+ * attaching to it when it already runs.
+ */
 export interface ResumeFrame {
   type: "resume";
   session: string;

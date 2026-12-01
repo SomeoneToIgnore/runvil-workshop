@@ -2,7 +2,12 @@
 // session, one panel - the modal design. The panel composes the wire
 // (AgentSocket), the state (AgentSessionService), and the session view.
 // Closing the panel disposes the tree and closes its socket; every new
-// panel gets a fresh socket and therefore a fresh server session. The
+// panel gets a fresh socket and therefore a fresh server session, unless
+// its `resume` param opens it to resume one: `pick` shows the agent menu
+// with the unfinished conversations in place of the session until one is
+// chosen, and `last` resumes the newest, or launches as a new panel does
+// when there is none. The param is cleared once the session is
+// acknowledged, so a restored layout reopens nothing. The
 // panel is also the handle the agent commands act through (agent-handle.ts):
 // focus the composer, stop the turn, open the mode and model menus, and
 // answer whether the chat is empty enough to reuse.
@@ -26,8 +31,10 @@ const SILENT_STATUS: SttStatus = {
   setRecording: () => undefined,
 };
 
+/** What a panel opened to resume a conversation does: pick one, or take the newest. */
 export type AgentPanelResume = "pick" | "last";
 
+/** The agent a new panel launches: the built-in chat, else the first one listed. */
 function defaultAgent(agents: readonly string[]): string | undefined {
   return agents.includes("chat") ? "chat" : agents[0];
 }
