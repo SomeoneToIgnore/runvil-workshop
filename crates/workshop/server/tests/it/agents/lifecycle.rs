@@ -101,25 +101,37 @@ async fn status_frames_fire_in_order_and_a_completed_reply_resets_the_backoff() 
 }
 
 #[tokio::test]
-async fn a_close_ends_a_waiting_session_at_once() {
+async fn a_close_frame_ends_a_waiting_session_and_leaves_it_listed() {
     let (base, _dir, state) = spawn_agent_server().await;
     let mut socket = connect(&base).await;
     let session = launch_echo(&mut socket).await;
     next_wait(&mut socket).await;
+    answer(&mut socket, "ping").await;
+    collect_turn(&mut socket).await;
     assert!(
         state.agents().run_id(&session).is_some(),
         "the session waiting on its inbox holds its begun run"
     );
 
-    assert!(state.agents().close(&session), "the session closes");
-    assert!(
-        state.agents().run_id(&session).is_none(),
-        "a closed session leaves the registry at once"
-    );
+    socket.send_json(&json!({ "type": "close" })).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.agents().run_id(&session).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a closed session leaves the registry");
     assert!(
         !state.agents().close(&session),
         "closing an already-closed session is a no-op"
     );
+    let mut other = JsonSocket::connect(&format!("{base}/agents/ws")).await;
+    assert_eq!(
+        other.recv_json().await["resumable"],
+        json!([{ "session": session, "agent": "echo", "title": "ping" }]),
+        "the closed conversation stays open in its journal"
+    );
+    other.close().await;
     socket.close().await;
 }
 

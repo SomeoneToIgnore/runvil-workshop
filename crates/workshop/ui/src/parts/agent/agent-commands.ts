@@ -142,6 +142,25 @@ export function resumeChat(resume: "pick" | "last"): void {
   focusChat(openInZone(AGENT_TYPE, { instance: window.crypto.randomUUID(), resume }));
 }
 
+/**
+ * Reveals the chat tab other than `except` that holds the conversation
+ * `session` and focuses its composer, so a resume of a conversation that
+ * is already open never opens it twice. False when no other tab holds it.
+ */
+export function revealChatOf(session: string, except: AgentPanelHandle): boolean {
+  const panel = agentPanels().find((candidate) => {
+    const handle = handleOf(candidate);
+    return handle !== null && handle !== except && handle.sessionId() === session;
+  });
+  if (panel === undefined) {
+    return false;
+  }
+  revealChatPane();
+  panel.api.setActive();
+  focusChat(panel);
+  return true;
+}
+
 /** Stop (Ctrl+Shift+Backspace): cancels the active chat's running turn. */
 export function stopTurn(): void {
   const active = activeAgentPanel();

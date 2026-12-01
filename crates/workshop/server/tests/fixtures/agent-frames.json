@@ -86,5 +86,6 @@
   "launch": { "type": "launch", "agent": "chat" },
   "attach": { "type": "attach", "session": "a1b2" },
   "resume": { "type": "resume", "session": "c3d4" },
-  "cancel": { "type": "cancel" }
+  "cancel": { "type": "cancel" },
+  "close": { "type": "close" }
 }

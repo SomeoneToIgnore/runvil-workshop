@@ -27,6 +27,8 @@ export interface AgentPanelHandle {
   openModeMenu(): void;
   /** Opens the model menu. */
   openModelMenu(): void;
+  /** The id of the conversation the panel holds, or null before one is acknowledged. */
+  sessionId(): string | null;
 }
 
 const HANDLE_METHODS = [
@@ -37,6 +39,7 @@ const HANDLE_METHODS = [
   "toggleVoiceInput",
   "openModeMenu",
   "openModelMenu",
+  "sessionId",
 ] as const;
 
 /** The agent panel handle behind a dock panel's content renderer, or null while its chunk is loading. */

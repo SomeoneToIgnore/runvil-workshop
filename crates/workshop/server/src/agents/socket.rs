@@ -24,7 +24,8 @@
 //! `{"type":"cancel"}` stops the round in
 //! flight - a stop reason, never an error: a message already sent stays
 //! queued for the agent, and the frames that follow are the same run's
-//! own.
+//! own. `{"type":"close"}` ends the attached conversation in this
+//! process, and its run stays open in its journal.
 //!
 //! One task owns the socket: a single `select!` loop reads and writes
 //! the same handle, per the server's socket rule; the conversation table
@@ -206,6 +207,22 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                             }
                             break 'frame true;
                         }
+                        Ok(SessionRequest::Close) => {
+                            match (attached.as_ref(), state.agents()) {
+                                (Some(current), Some(agents)) => {
+                                    let _ = agents.close(current.conversation.id().as_str());
+                                }
+                                _ => {
+                                    send_error(
+                                        &mut socket,
+                                        None,
+                                        "close before a session is attached",
+                                    )
+                                    .await;
+                                }
+                            }
+                            break 'frame true;
+                        }
                         Err(refusal @ RequestRefusal::UnknownType) => {
                             send_error(&mut socket, None, refusal.to_string()).await;
                             break 'frame true;
@@ -267,7 +284,7 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                             send_error(&mut socket, None, refusal.to_string()).await;
                             break 'frame true;
                         }
-                        Ok(SessionRequest::Cancel) => break 'frame true,
+                        Ok(SessionRequest::Cancel | SessionRequest::Close) => break 'frame true,
                     };
 
                     // Take the subscriptions before the replay so nothing lands

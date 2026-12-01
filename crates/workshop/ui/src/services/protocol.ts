@@ -304,6 +304,16 @@ export interface AgentCancelFrame {
   type: "cancel";
 }
 
+/**
+ * The client frame ending the attached conversation in the server's
+ * process, as closing its tab does. The server answers with nothing; the
+ * run stays open in its journal, so the conversation is listed and
+ * resumes later.
+ */
+export interface AgentCloseFrame {
+  type: "close";
+}
+
 // --- Inbound frame guards ---------------------------------------------------
 // Each guard checks every field its type declares: required fields must be
 // present, and optional fields, when present, must hold their type (absent

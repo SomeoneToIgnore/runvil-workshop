@@ -1,9 +1,11 @@
 // The agent panel (src/parts/agent/agent-panel.ts) in jsdom over a fake
 // WebSocket: a new panel launches once per agent list; Continue Last
 // resumes the newest listed conversation, or launches when none is
-// listed, and clears its resume param once acknowledged; Resume
+// listed, and keeps the session in its params once acknowledged; Resume
 // Conversation shows the agent menu in place of the session until a
-// resume is acknowledged. Run: node test/agent-panel.mjs
+// resume is acknowledged, and reveals the tab that already holds a picked
+// conversation; a restored tab resumes its listed conversation or
+// launches; closing a tab ends its conversation. Run: node test/agent-panel.mjs
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -107,13 +109,21 @@ const CONVERSATION = { session: "c3d4", agent: "research", title: "What do the n
 const agentsFrame = (resumable) => ({ type: "agents", agents: ["chat", "research"], resumable });
 const acknowledgment = { type: "agent_session", session: "c3d4", agent: "research" };
 
-function openPanel(params) {
+function openPanel(params, revealed = () => false) {
   const updates = [];
-  const panel = new AgentPanel();
-  panel.init({ params, api: { title: "New Agent", updateParameters: (update) => updates.push(update) } });
+  const closes = [];
+  const panel = new AgentPanel(undefined, undefined, undefined, revealed);
+  panel.init({
+    params,
+    api: {
+      title: "New Agent",
+      updateParameters: (update) => updates.push(update),
+      close: () => closes.push(true),
+    },
+  });
   const wire = fakeSockets.at(-1);
   wire.open();
-  return { panel, wire, updates };
+  return { panel, wire, updates, closes };
 }
 
 await assertNoLeaks(lifecycle, () => {
@@ -136,8 +146,8 @@ await assertNoLeaks(lifecycle, () => {
     );
     wire.message(acknowledgment);
     check(
-      "an answered resume clears the panel's resume param, so a restored layout reopens nothing",
-      isDeepStrictEqual(updates, [{ instance: "b", resume: undefined }]),
+      "an answered resume keeps the session in the panel's params in place of the resume",
+      isDeepStrictEqual(updates, [{ instance: "b", session: "c3d4", resume: undefined }]),
     );
     panel.dispose();
   }
@@ -169,6 +179,52 @@ await assertNoLeaks(lifecycle, () => {
     check(
       "the answered resume replaces the menu with the session",
       panel.element.querySelector(".ws-agent-menu") === null,
+    );
+    panel.dispose();
+  }
+
+  {
+    const { panel, wire } = openPanel({ instance: "e", session: "c3d4" });
+    wire.message(agentsFrame([CONVERSATION]));
+    check(
+      "a restored tab resumes the conversation its params name when the server lists it",
+      isDeepStrictEqual(wire.sent, [{ type: "resume", session: "c3d4" }]),
+    );
+    wire.message(acknowledgment);
+    panel.dispose();
+    check(
+      "closing a tab with a session ends its conversation on the server before the socket closes",
+      isDeepStrictEqual(wire.sent.at(-1), { type: "close" }),
+    );
+  }
+
+  {
+    const { panel, wire } = openPanel({ instance: "f", session: "gone" });
+    wire.message(agentsFrame([CONVERSATION]));
+    check(
+      "a restored tab whose conversation is not listed launches a new chat",
+      isDeepStrictEqual(wire.sent, [{ type: "launch", agent: "chat" }]),
+    );
+    panel.dispose();
+    check(
+      "closing a tab before its session is acknowledged sends no close",
+      isDeepStrictEqual(wire.sent, [{ type: "launch", agent: "chat" }]),
+    );
+  }
+
+  {
+    const revealed = [];
+    const { panel, wire, closes } = openPanel({ instance: "g", resume: "pick" }, (session) => {
+      revealed.push(session);
+      return true;
+    });
+    wire.message(agentsFrame([CONVERSATION]));
+    [...panel.element.querySelectorAll(".ws-agent-menu button")]
+      .find((button) => button.textContent === "What do the notes say? (research)")
+      ?.click();
+    check(
+      "picking a conversation another tab holds reveals that tab and closes this one",
+      isDeepStrictEqual([revealed, closes, wire.sent], [["c3d4"], [true], []]),
     );
     panel.dispose();
   }

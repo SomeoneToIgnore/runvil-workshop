@@ -17,11 +17,14 @@
 //! messages. `{"type":"cancel"}` fires the session's turn-cancel:
 //! cancellation is a stop reason, never an error - no error frame
 //! follows, and the agent's chat loop returns to its inbox, where it goes
-//! on with a message already queued and otherwise waits. Frames already
-//! in flight from the canceled round may still arrive after the cancel: a
-//! defined grace window, never a protocol violation. The canceled round
-//! never settles, so the SPA drops its pending chunks once a later round
-//! settles. The four client requests parse as [`SessionRequest`]; the
+//! on with a message already queued and otherwise waits.
+//! `{"type":"close"}` ends the attached conversation in this process, as
+//! closing its tab does: its run stays open in its journal, so the
+//! conversation is listed and resumes later. Frames already in flight
+//! from the canceled round may still arrive after the cancel: a defined
+//! grace window, never a protocol violation. The canceled round never
+//! settles, so the SPA drops its pending chunks once a later round
+//! settles. The five client requests parse as [`SessionRequest`]; the
 //! operator's message, `input_response`, stays in `workshop-protocol`.
 //!
 //! A session-level failure is pushed as an id-less
@@ -49,8 +52,8 @@ use runvil::metrics::{CallMetrics, ToolCallEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A session request the client sends: `launch`, `attach`, `resume`, or
-/// `cancel`.
+/// A session request the client sends: `launch`, `attach`, `resume`,
+/// `cancel`, or `close`.
 /// Fields beyond the ones a variant names are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -74,6 +77,9 @@ pub(super) enum SessionRequest {
     },
     /// `{"type":"cancel"}` fires the attached session's turn-cancel.
     Cancel,
+    /// `{"type":"close"}` ends the attached conversation in this
+    /// process; its run stays open in its journal.
+    Close,
 }
 
 /// Why an inbound frame is not a [`SessionRequest`]. Each variant renders
@@ -94,7 +100,7 @@ pub(super) enum RequestRefusal {
     /// `input_response` before parsing, so the text lists it too.
     #[error(
         "unknown frame type; expected \"launch\", \"attach\", \"resume\", \
-         \"input_response\", or \"cancel\""
+         \"input_response\", \"cancel\", or \"close\""
     )]
     UnknownType,
 }
@@ -110,7 +116,7 @@ impl SessionRequest {
             Some("launch") => RequestRefusal::LaunchWithoutAgent,
             Some("attach") => RequestRefusal::AttachWithoutSession,
             Some("resume") => RequestRefusal::ResumeWithoutSession,
-            Some("cancel") => RequestRefusal::UnknownType,
+            Some("cancel" | "close") => RequestRefusal::UnknownType,
             _ => return Err(RequestRefusal::UnknownType),
         };
         Self::deserialize(frame).map_err(|_| refusal)

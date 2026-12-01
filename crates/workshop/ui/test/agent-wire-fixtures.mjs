@@ -75,6 +75,7 @@ const CASES = [
   "agents",
   "attach",
   "cancel",
+  "close",
   "input_response",
   "launch",
   "resume",
@@ -273,9 +274,10 @@ await assertNoLeaks(lifecycle, async () => {
   socket.launch(fixture.launch.agent);
   socket.respond(fixture.input_response.text);
   socket.cancelTurn();
+  socket.closeSession();
   check(
-    "launch, input_response, and cancel sends match their fixture entries",
-    isDeepStrictEqual(wire.sent, [fixture.launch, fixture.input_response, fixture.cancel]),
+    "launch, input_response, cancel, and close sends match their fixture entries",
+    isDeepStrictEqual(wire.sent, [fixture.launch, fixture.input_response, fixture.cancel, fixture.close]),
   );
   socket.dispose();
 
