@@ -36,17 +36,22 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
 
-use workshop_agents::{Conversation, Delta, SessionEvent, SessionFailure, SessionState};
+use workshop_agents::{
+    Conversation, Delta, FailureKind, SessionEvent, SessionFailure, SessionState,
+};
 use workshop_protocol::{Activity, ErrorFrame, InputResponse};
 use workshop_support::recv_or_pending;
 
 use super::socket_frames::{delta_frame, drain_events, frame_entry};
 use super::state::SessionsState;
 use super::{Attachment, LaunchRefusal};
-use crate::agents::wire::{AgentSessionFrame, AgentsFrame, RequestRefusal, SessionRequest};
+use crate::agents::wire::{
+    AgentSessionFrame, AgentsFrame, DiscardRefusedFrame, RequestRefusal, SessionEndedFrame,
+    SessionRequest,
+};
 use crate::websocket::{cross_site_refusal, send_error, send_frame};
 
 /// Upgrades a `GET /agents/ws` request to an agent-session socket. A
@@ -82,15 +87,12 @@ pub(super) struct Attached {
 
 /// Runs one agent-session socket until it closes or fails.
 async fn run_socket(mut socket: WebSocket, state: SessionsState) {
+    let mut lists = state.agents().map(|agents| agents.subscribe_lists());
     // The list is discovered per connect: the frame is a complete
     // snapshot, so a directory edited between connects is picked up by
     // the next window with no push machinery. An unregistered sessions
     // handle degrades the discovery to the empty list.
-    let (discovered, resumable) = match state.agents() {
-        Some(agents) => (agents.discover(), agents.resumable().await),
-        None => (Vec::new(), Vec::new()),
-    };
-    if !send_frame(&mut socket, &AgentsFrame::new(discovered, resumable)).await {
+    if !send_agents(&state, &mut socket).await {
         return;
     }
     let mut attached: Option<Attached> = None;
@@ -113,9 +115,14 @@ async fn run_socket(mut socket: WebSocket, state: SessionsState) {
             // event drain last loses nothing, because the cursor
             // delivers everything past it whenever it runs.
             biased;
-            received = recv_or_pending(&mut errors_rx) => {
-                forward_error(received, &mut errors_rx, &mut socket).await
-            }
+            received = recv_or_pending(&mut errors_rx) => match (received, attached.as_mut()) {
+                (Ok(failure), Some(held)) if failure.kind == FailureKind::Unrecorded => {
+                    let open = end_session(held, failure.message, &mut socket).await;
+                    let_go(&mut attached, (&mut events_rx, &mut deltas_rx, &mut errors_rx));
+                    open
+                }
+                (received, _) => forward_error(received, &mut errors_rx, &mut socket).await,
+            },
             inbound = socket.recv() => {
                 let subscriptions = (&mut events_rx, &mut deltas_rx, &mut errors_rx);
                 on_inbound(&state, inbound, &mut attached, subscriptions, &mut socket).await
@@ -126,6 +133,14 @@ async fn run_socket(mut socket: WebSocket, state: SessionsState) {
             received = recv_or_pending(&mut events_rx) => {
                 forward_event(received, &mut events_rx, attached.as_mut(), &mut socket).await
             }
+            changed = changed_or_pending(&mut lists) => {
+                if changed {
+                    send_agents(&state, &mut socket).await
+                } else {
+                    lists = None;
+                    true
+                }
+            }
         };
         if !open {
             break;
@@ -133,6 +148,29 @@ async fn run_socket(mut socket: WebSocket, state: SessionsState) {
     }
     // The socket detaches; the conversation lives on. Reconnecting
     // replays the transcript.
+}
+
+async fn changed_or_pending(lists: &mut Option<watch::Receiver<()>>) -> bool {
+    match lists {
+        Some(lists) => lists.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_agents(state: &SessionsState, socket: &mut WebSocket) -> bool {
+    let (discovered, resumable) = match state.agents() {
+        Some(agents) => (agents.discover(), agents.resumable().await),
+        None => (Vec::new(), Vec::new()),
+    };
+    send_frame(socket, &AgentsFrame::new(discovered, resumable)).await
+}
+
+async fn end_session(attached: &mut Attached, message: String, socket: &mut WebSocket) -> bool {
+    if !drain_events(attached, socket).await {
+        return false;
+    }
+    let session = attached.conversation.id().as_str().to_owned();
+    send_frame(socket, &SessionEndedFrame::new(session, message)).await
 }
 
 /// Forwards one session error report. Errors are ephemeral: a lagged
@@ -288,21 +326,41 @@ async fn handle_frame(
             return true;
         }
         Ok(SessionRequest::Close) => {
-            if let Some(closed) = attached.take() {
-                let (events_rx, deltas_rx, errors_rx) = subscriptions;
-                *events_rx = None;
-                *deltas_rx = None;
-                *errors_rx = None;
-                let _ = closed.hold.release();
-            } else {
+            if !let_go(attached, subscriptions) {
                 send_error(socket, None, "close before a session is attached").await;
             }
             return true;
         }
+        Ok(SessionRequest::Discard { session }) => {
+            let Some(agents) = state.agents() else {
+                send_error(socket, None, "agent sessions are unavailable").await;
+                return true;
+            };
+            let conversation = attached
+                .as_ref()
+                .map(|attached| attached.conversation.clone());
+            let own = conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.id().as_str() == session);
+            match agents.discard(&session, conversation.as_ref()).await {
+                Ok(()) => {
+                    if own {
+                        let_go(attached, subscriptions);
+                    }
+                }
+                Err((refusal, stopped)) => {
+                    let released = stopped && own && let_go(attached, subscriptions);
+                    let refused = DiscardRefusedFrame::new(session, refusal.to_string(), released);
+                    return send_frame(socket, &refused).await;
+                }
+            }
+            return true;
+        }
+        Ok(SessionRequest::List) => return send_agents(state, socket).await,
         Ok(SessionRequest::Launch { agent }) => Ok(OpenRequest::Launch { agent }),
         Ok(SessionRequest::Attach { session }) => Ok(OpenRequest::Attach { session }),
         Ok(SessionRequest::Resume { session }) => Ok(OpenRequest::Resume { session }),
-        Err(refusal @ RequestRefusal::UnknownType) => {
+        Err(refusal @ (RequestRefusal::UnknownType | RequestRefusal::DiscardWithoutSession)) => {
             send_error(socket, None, refusal.to_string()).await;
             return true;
         }
@@ -313,6 +371,18 @@ async fn handle_frame(
         ) => Err(refusal),
     };
     handle_open(state, open, attached, subscriptions, socket).await
+}
+
+fn let_go(attached: &mut Option<Attached>, subscriptions: Subscriptions<'_>) -> bool {
+    let Some(released) = attached.take() else {
+        return false;
+    };
+    let (events_rx, deltas_rx, errors_rx) = subscriptions;
+    *events_rx = None;
+    *deltas_rx = None;
+    *errors_rx = None;
+    let _ = released.hold.release();
+    true
 }
 
 /// A [`SessionRequest`] that opens a conversation.
@@ -365,7 +435,7 @@ async fn answer_input(
 /// messages takes every message until it ends, so a refusal after that
 /// means it ended, even before the conversation is `Closed`.
 fn refused_input_text(conversation: &Conversation) -> &'static str {
-    if conversation.state() == SessionState::Closed || conversation.input_opened() {
+    if conversation.input_opened() || conversation.state() != SessionState::Alive {
         "The agent's run has ended, so your message was not sent."
     } else {
         "The agent is not taking messages yet, so your message was not sent."
@@ -397,21 +467,27 @@ async fn handle_open(
         send_error(socket, None, "agent sessions are unavailable").await;
         return true;
     };
-    let (conversation, receivers) = match open {
+    let (conversation, receivers, hold) = match open {
         Ok(OpenRequest::Launch { agent }) => match agents.launch(&agent).await {
-            Ok(launched) => launched,
+            Ok((conversation, receivers)) => {
+                let hold = agents.attach(&conversation);
+                (conversation, receivers, hold)
+            }
             Err(refusal) => {
                 send_error(socket, None, refusal_text(&refusal)).await;
                 return true;
             }
         },
         Ok(OpenRequest::Attach { session: id }) => {
-            let Some(conversation) = agents.get(&id) else {
+            let Some((conversation, hold)) = agents
+                .get(&id)
+                .and_then(|conversation| Some((conversation.clone(), agents.hold(&conversation)?)))
+            else {
                 send_error(socket, None, "unknown agent session").await;
                 return true;
             };
             let receivers = Receivers::subscribe(&conversation);
-            (conversation, receivers)
+            (conversation, receivers, hold)
         }
         Ok(OpenRequest::Resume { session: id }) => match agents.reopen(&id).await {
             Ok(reopened) => reopened,
@@ -425,7 +501,6 @@ async fn handle_open(
             return true;
         }
     };
-    let hold = agents.attach(conversation.id());
     attach(
         conversation,
         receivers,

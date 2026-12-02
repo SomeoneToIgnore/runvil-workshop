@@ -29,7 +29,7 @@ impl Transcript {
 
     /// Stamps `event` with the next index and its round, appends it, and
     /// returns the stamped entry for the live broadcast.
-    pub(crate) fn push(&self, event: &Event) -> SessionEvent {
+    pub(crate) fn push(&self, event: &Event, replayed: bool) -> SessionEvent {
         let mut events = self.lock();
         // The run serialized this same event for its recorder a moment
         // ago, so this cannot fail; `Null` keeps the index sequence whole
@@ -38,6 +38,7 @@ impl Transcript {
             index: events.len() as u64,
             reply: reply_of(event),
             event: serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+            replayed,
         };
         events.push(stamped.clone());
         stamped

@@ -88,7 +88,7 @@ async fn a_launch_hands_back_the_parse_failure_its_run_ended_on_before_any_attac
         .errors
         .try_recv()
         .expect("the launch's receiver kept the failure");
-    assert_eq!(failure.kind, FailureKind::RunFailed);
+    assert_eq!(failure.kind, FailureKind::Unrecorded);
     assert!(
         failure.message.contains("frontmatter delimiter"),
         "the failure is the parse's own: {}",

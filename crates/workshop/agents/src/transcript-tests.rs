@@ -68,7 +68,7 @@ fn every_event_is_numbered_from_zero_in_the_order_it_lands() {
     let transcript = Transcript::new();
     let stamped: Vec<u64> = [answered("one"), thinking(0), reply(0, ReplyOrigin::Chat)]
         .iter()
-        .map(|event| transcript.push(event).index)
+        .map(|event| transcript.push(event, false).index)
         .collect();
     assert_eq!(stamped, [0, 1, 2], "the live entries number from zero");
     let read: Vec<u64> = transcript
@@ -102,7 +102,7 @@ fn a_rounds_content_events_take_their_reply_from_the_round() {
         (reply(5, ReplyOrigin::Chat), Some(5)),
     ];
     for (event, expected) in cases {
-        let entry = transcript.push(&event);
+        let entry = transcript.push(&event, false);
         assert_eq!(entry.reply, expected, "{event:?}");
         assert_eq!(
             transcript.since(entry.index)[0].reply,
@@ -116,7 +116,7 @@ fn a_rounds_content_events_take_their_reply_from_the_round() {
 fn an_entry_carries_the_event_in_its_persisted_shape() {
     let transcript = Transcript::new();
     let event = answered("ping");
-    let entry = transcript.push(&event);
+    let entry = transcript.push(&event, false);
     assert_eq!(
         entry.event,
         serde_json::to_value(&event).expect("an event serializes"),

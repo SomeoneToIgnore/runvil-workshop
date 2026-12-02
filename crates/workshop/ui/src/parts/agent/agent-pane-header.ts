@@ -19,10 +19,11 @@ import "./agent-pane-header.css";
 
 import type { DockviewGroupPanel, IGroupHeaderProps, IHeaderActionsRenderer } from "dockview";
 
-import { ICON_ADD, ICON_CLOSE, ICON_ELLIPSIS } from "@workshop/look/icons";
+import { ICON_ADD, ICON_CLOSE, ICON_ELLIPSIS, ICON_HISTORY } from "@workshop/look/icons";
 import { Commands, logCommandFailure } from "@workshop/platform/command-registry";
+import { KeybindingsRegistry } from "@workshop/platform/keybinding-registry";
 import { Menu } from "../menu/menu";
-import { AGENT_PANE_MENU } from "./agent-commands";
+import { AGENT_PANE_MENU, showChatHistory } from "./agent-commands";
 
 /** One header button: a codicon on a 24px square, named for assistive tech and the tooltip. */
 function headerButton(label: string, icon: string, onPress: (button: HTMLButtonElement) => void): HTMLButtonElement {
@@ -37,6 +38,15 @@ function headerButton(label: string, icon: string, onPress: (button: HTMLButtonE
     event.stopPropagation();
     onPress(button);
   });
+  return button;
+}
+
+function historyButton(): HTMLButtonElement {
+  const button = headerButton("Chat History", ICON_HISTORY, (pressed) => showChatHistory(pressed));
+  const shortcut = KeybindingsRegistry.lookupKeybinding("composer.showComposerHistory")?.getLabel();
+  if (shortcut !== undefined) {
+    button.title = `Chat History (${shortcut})`;
+  }
   return button;
 }
 
@@ -56,6 +66,7 @@ class AgentPaneHeader implements IHeaderActionsRenderer {
     this.element.className = "ws-pane-header";
     this.element.append(
       headerButton("New Agent", ICON_ADD, () => run("workbench.action.chat.newTab")),
+      historyButton(),
       headerButton("More Actions...", ICON_ELLIPSIS, (button) => this.openMenu(button)),
       headerButton("Close", ICON_CLOSE, () => run("workbench.action.toggleAuxiliaryBar")),
     );

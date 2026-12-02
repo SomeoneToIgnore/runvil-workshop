@@ -87,6 +87,9 @@ fn on_delta(delta: &Delta, push: &Push) {
 /// does makes the loop go on. A failed run's end pushes nothing, since
 /// its failure report sets the status.
 fn on_event(event: &SessionEvent, push: &Push, backoff: &ReconnectBackoff) {
+    if event.replayed {
+        return;
+    }
     let Ok(event) = serde_json::from_value::<Event>(event.event.clone()) else {
         // An event payload this build cannot read: the status bar has
         // nothing to say about it.
@@ -133,7 +136,9 @@ fn failure_label(kind: FailureKind) -> &'static str {
     match kind {
         FailureKind::ModelTurnFailed => "Model turn failed",
         FailureKind::ToolCallFailed => "Tool call failed",
-        FailureKind::RunFailed | FailureKind::Canceled => RUN_FAILED_LABEL,
+        FailureKind::RunFailed | FailureKind::Canceled | FailureKind::Unrecorded => {
+            RUN_FAILED_LABEL
+        }
     }
 }
 

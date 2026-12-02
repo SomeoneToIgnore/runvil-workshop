@@ -50,6 +50,8 @@ pub enum FailureKind {
     /// The run ended canceled: a close, or a stop the program did not
     /// catch, cut it short before it finished on its own.
     Canceled,
+    /// The run ended with no end in its journal.
+    Unrecorded,
 }
 
 /// One operator-facing failure report: the kind is the fact code acts

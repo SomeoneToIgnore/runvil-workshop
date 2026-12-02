@@ -90,35 +90,55 @@ enum Input {
     /// The run replays its journal: each message waits here, in order,
     /// for the run to take messages, since one delivered now would land
     /// among the recorded messages the replay delivers.
-    Held(Vec<String>),
+    Held {
+        messages: Vec<String>,
+        stopped: bool,
+    },
     /// The run takes the operator's messages and a stop through its
     /// control.
     Open(RunControl),
 }
 
 impl Input {
+    fn hold(&mut self) {
+        if matches!(self, Input::Waiting) {
+            *self = Input::Held {
+                messages: Vec::new(),
+                stopped: false,
+            };
+        }
+    }
+
     /// Opens the run to the operator's messages through `control`, after
     /// it takes each held message in the order they were sent, or, with no
     /// `control`, drops the held messages and refuses each later one.
-    fn open(&mut self, control: Option<RunControl>) {
-        let held = match std::mem::replace(self, Input::Waiting) {
-            Input::Held(held) => held,
-            Input::Waiting | Input::Open(_) => Vec::new(),
+    fn open(&mut self, control: Option<RunControl>) -> usize {
+        let (held, stopped) = match std::mem::replace(self, Input::Waiting) {
+            Input::Held { messages, stopped } => (messages, stopped),
+            Input::Waiting | Input::Open(_) => (Vec::new(), false),
         };
-        if let Some(control) = control {
-            for text in held {
-                let _ = control.send(text);
-            }
-            *self = Input::Open(control);
+        let Some(control) = control else {
+            return held.len();
+        };
+        if stopped {
+            control.stop_round();
         }
+        for text in held {
+            let _ = control.send(text);
+        }
+        *self = Input::Open(control);
+        0
     }
 
     /// Refuses each later message when the run ended while its messages
     /// were held.
-    fn drop_held(&mut self) {
-        if matches!(self, Input::Held(_)) {
-            *self = Input::Waiting;
-        }
+    fn drop_held(&mut self) -> usize {
+        let Input::Held { messages, .. } = &*self else {
+            return 0;
+        };
+        let dropped = messages.len();
+        *self = Input::Waiting;
+        dropped
     }
 }
 
@@ -139,12 +159,16 @@ fn closed<T: Clone>() -> broadcast::Receiver<T> {
 impl Conversation {
     /// A conversation with nothing reported yet, which leaves `table`
     /// when it ends.
-    pub(crate) fn new(id: ConversationId, agent: String, table: Weak<Table>) -> Self {
+    pub(crate) fn new(id: ConversationId, agent: String, table: Weak<Table>, held: bool) -> Self {
         let channels = Channels {
             events: broadcast::channel(EVENT_CAPACITY).0,
             deltas: broadcast::channel(DELTA_CAPACITY).0,
             errors: broadcast::channel(ERROR_CAPACITY).0,
         };
+        let mut input = Input::Waiting;
+        if held {
+            input.hold();
+        }
         Self {
             core: Arc::new(Core {
                 id,
@@ -153,7 +177,7 @@ impl Conversation {
                 channels: Mutex::new(Some(channels)),
                 state: watch::Sender::new(SessionState::Alive),
                 run: Mutex::new(None),
-                input: Mutex::new(Input::Waiting),
+                input: Mutex::new(input),
                 table,
             }),
         }
@@ -231,8 +255,8 @@ impl Conversation {
     pub fn send_input(&self, text: String) -> bool {
         match &mut *lock(&self.core.input) {
             Input::Waiting => false,
-            Input::Held(held) => {
-                held.push(text);
+            Input::Held { messages, .. } => {
+                messages.push(text);
                 true
             }
             Input::Open(control) => control.send(text),
@@ -248,11 +272,13 @@ impl Conversation {
 
     /// Stops the round in flight: the run drops every effect in flight
     /// and goes on. A message already sent stays queued for the agent's
-    /// next read of its inbox. Nothing happens before the run takes the
-    /// operator's messages.
+    /// next read of its inbox. While a replay holds the run's input, the
+    /// stop waits and goes out before the messages held with it.
     pub fn stop_round(&self) {
-        if let Input::Open(control) = &*lock(&self.core.input) {
-            control.stop_round();
+        match &mut *lock(&self.core.input) {
+            Input::Open(control) => control.stop_round(),
+            Input::Held { stopped, .. } => *stopped = true,
+            Input::Waiting => {}
         }
     }
 
@@ -265,12 +291,17 @@ impl Conversation {
             .send_modify(|state| *state = state.canceled());
     }
 
-    /// Resolves once a close has been requested.
-    pub async fn closing(&self) {
-        let mut state = self.core.state.subscribe();
-        // The sender lives in the core this handle holds, so the watch
-        // never closes while this waits.
-        let _ = state.wait_for(|state| *state != SessionState::Alive).await;
+    /// Cancels a run that takes messages, then closes the conversation.
+    pub fn cancel(&self) {
+        if let Input::Open(control) = &*lock(&self.core.input) {
+            control.cancel();
+        }
+        self.close();
+    }
+
+    /// Resolves once the conversation has ended and left its table.
+    pub async fn ended(&self) {
+        reached(&self.core.state, |state| state == SessionState::Closed).await;
     }
 
     /// The live senders, or `None` once the conversation has ended.
@@ -296,11 +327,13 @@ impl Conversation {
     /// is reported first, then the event is appended to the transcript
     /// under the next index and that same entry is broadcast.
     pub(crate) fn observe(&self, event: &Event) {
+        let replaying = matches!(*lock(&self.core.input), Input::Held { .. });
         // The program survives a failed round or tool dispatch (the
         // built-in chat pcalls `models.loop` and returns to waiting), so
         // the run never fails and only the conversation can tell the
         // client.
         match event {
+            _ if replaying => {}
             Event::ModelTurnFailed { section, .. } => self.report(
                 FailureKind::ModelTurnFailed,
                 format!("Model turn failed in agent `{section}`"),
@@ -311,7 +344,7 @@ impl Conversation {
             ),
             _ => {}
         }
-        let entry = self.core.transcript.push(event);
+        let entry = self.core.transcript.push(event, replaying);
         if let Some(channels) = self.channels() {
             // No receiver means no client is attached; the transcript
             // already holds the entry, so a late client reads it there.
@@ -322,12 +355,30 @@ impl Conversation {
     /// Ends the conversation once its run has: the state is `Closed`, the
     /// channels close, and the conversation leaves its table.
     fn end(&self) {
-        self.core.state.send_modify(|state| *state = state.done());
-        lock(&self.core.channels).take();
         if let Some(table) = self.core.table.upgrade() {
-            table::lock(&table).remove(&self.core.id);
+            let mut table = table::lock(&table);
+            if table.get(&self.core.id) == Some(self) {
+                table.remove(&self.core.id);
+            }
         }
+        lock(&self.core.channels).take();
+        let mut input = lock(&self.core.input);
+        *input = Input::Waiting;
+        self.core.state.send_modify(|state| *state = state.done());
     }
+}
+
+impl PartialEq for Conversation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.core, &other.core)
+    }
+}
+
+impl Eq for Conversation {}
+
+async fn reached(state: &watch::Sender<SessionState>, goal: impl Fn(SessionState) -> bool) {
+    let mut state = state.subscribe();
+    let _ = state.wait_for(|state| goal(*state)).await;
 }
 
 /// Locks one of the core's slots. Every write is one store, so a poisoned

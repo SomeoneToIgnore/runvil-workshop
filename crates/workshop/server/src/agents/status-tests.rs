@@ -31,6 +31,7 @@ fn session_event(event: &Event) -> SessionEvent {
         index: 0,
         reply: None,
         event: serde_json::to_value(event).expect("an engine event serializes"),
+        replayed: false,
     }
 }
 
@@ -160,6 +161,28 @@ fn the_status_stays_busy_across_a_reply_and_goes_idle_at_the_main_chains_wait() 
     assert_eq!(update.severity, Severity::Info);
     assert_eq!(update.activity, Activity::General);
     assert_eq!(update.label, "Ready");
+}
+
+#[test]
+fn a_replayed_reply_resets_no_backoff_and_a_replayed_wait_pushes_no_status() {
+    let (push, mut status_rx, _guards) = wired_push();
+    let backoff = ReconnectBackoff::with_schedule(
+        Duration::from_millis(1),
+        Duration::from_millis(8),
+        Duration::from_secs(1),
+    );
+    let _ = backoff.next_delay();
+
+    for event in [reply_event(), waiting_event(TaskId::from(ChainId::root()))] {
+        let replayed = SessionEvent {
+            replayed: true,
+            ..session_event(&event)
+        };
+        on_event(&replayed, &push, &backoff);
+    }
+
+    assert!(backoff.is_escalated_for_test());
+    assert!(status_rx.try_recv().is_err());
 }
 
 #[test]

@@ -50,6 +50,7 @@ const expected = {
   ICON_CHEVRON_DOWN: { codicon: "chevron-down", size: 16 },
   ICON_STOP_CIRCLE: { codicon: "stop-circle", size: 16 },
   ICON_ADD: { codicon: "add", size: 16 },
+  ICON_HISTORY: { codicon: "history", size: 16 },
   ICON_ELLIPSIS: { codicon: "ellipsis", size: 16 },
   ICON_WARNING: { codicon: "warning", size: 16 },
   ICON_INFO: { codicon: "info", size: 16 },
@@ -82,8 +83,8 @@ check(
   Object.keys(icons).sort().join(",") === Object.keys(expected).sort().join(","),
 );
 check(
-  "every export is a different codicon, thirty-one in all",
-  new Set(Object.values(expected).map((entry) => entry.codicon)).size === 31,
+  "every export is a different codicon, thirty-two in all",
+  new Set(Object.values(expected).map((entry) => entry.codicon)).size === 32,
 );
 
 // The codicon package root, found through its package.json.

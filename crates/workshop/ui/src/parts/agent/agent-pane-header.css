@@ -43,3 +43,33 @@
   outline: var(--focus-outline);
   outline-offset: var(--focus-outline-offset);
 }
+
+.ws-chat-history {
+  inline-size: 252px;
+  min-inline-size: 0;
+  max-inline-size: calc(100vw - 24px);
+  max-block-size: min(48vh, 420px);
+  overflow-y: auto;
+}
+
+.ws-chat-history > .menu-item {
+  flex-shrink: 0;
+}
+
+.ws-chat-history > .menu-item--current {
+  background: var(--list-active-selection);
+  color: var(--list-active-selection-text);
+}
+
+.ws-chat-history .menu-item__text {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.ws-chat-history .menu-item__label,
+.ws-chat-history .menu-item__description {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -381,6 +381,13 @@ fn each_request_frame_parses_into_its_variant() {
             SessionRequest::Cancel,
         ),
         (serde_json::json!({"type": "close"}), SessionRequest::Close),
+        (
+            serde_json::json!({"type": "discard", "session": "c3d4"}),
+            SessionRequest::Discard {
+                session: "c3d4".to_owned(),
+            },
+        ),
+        (serde_json::json!({"type": "list"}), SessionRequest::List),
     ];
     for (frame, expected) in cases {
         assert_eq!(SessionRequest::parse(&frame), Ok(expected), "{frame}");
@@ -390,7 +397,7 @@ fn each_request_frame_parses_into_its_variant() {
 #[test]
 fn malformed_request_frames_are_refused_with_the_socket_messages() {
     let unknown = "unknown frame type; expected \"launch\", \"attach\", \"resume\", \
-                   \"input_response\", \"cancel\", or \"close\"";
+                   \"input_response\", \"cancel\", \"close\", \"discard\", or \"list\"";
     let cases = [
         (
             serde_json::json!({"type": "launch"}),
@@ -411,6 +418,10 @@ fn malformed_request_frames_are_refused_with_the_socket_messages() {
         (
             serde_json::json!({"type": "resume"}),
             "resume frame without a session id",
+        ),
+        (
+            serde_json::json!({"type": "discard", "session": 7}),
+            "discard frame without a session id",
         ),
         (serde_json::json!({"type": "mystery"}), unknown),
         (serde_json::json!({"agent": "chat"}), unknown),
@@ -448,9 +459,13 @@ fn the_shared_fixture_pins_exactly_the_agreed_case_list() {
             "attach",
             "cancel",
             "close",
+            "discard",
+            "discard_refused",
             "input_response",
             "launch",
+            "list",
             "resume",
+            "session_ended",
         ],
         "both suites pin exactly the same case list, so a case added on \
          one side fails the other"
@@ -473,6 +488,19 @@ fn server_to_client_agent_frames_match_the_shared_fixture() {
     assert_eq!(wire(&agents), fixture["agents"]);
     let session = AgentSessionFrame::new("a1b2".to_owned(), "chat".to_owned());
     assert_eq!(wire(&session), fixture["agent_session"]);
+    let refused = DiscardRefusedFrame::new(
+        "c3d4".to_owned(),
+        "the conversation is open in a chat tab; close that tab to delete it".to_owned(),
+        false,
+    );
+    assert_eq!(wire(&refused), fixture["discard_refused"]);
+    let ended = SessionEndedFrame::new(
+        "c3d4".to_owned(),
+        "the run could not be recorded: the run recorder failed: replay diverged at record 7 of \
+         run 1"
+            .to_owned(),
+    );
+    assert_eq!(wire(&ended), fixture["session_ended"]);
     assert_eq!(
         wire(&AgentEventFrame::new(3, None, &operator_message("hi"))),
         fixture["agent_event_minimal"]
@@ -527,5 +555,15 @@ fn client_to_server_agent_frames_match_the_shared_fixture() {
     assert_eq!(
         SessionRequest::parse(&fixture["close"]),
         Ok(SessionRequest::Close)
+    );
+    assert_eq!(
+        SessionRequest::parse(&fixture["discard"]),
+        Ok(SessionRequest::Discard {
+            session: "c3d4".to_owned()
+        })
+    );
+    assert_eq!(
+        SessionRequest::parse(&fixture["list"]),
+        Ok(SessionRequest::List)
     );
 }

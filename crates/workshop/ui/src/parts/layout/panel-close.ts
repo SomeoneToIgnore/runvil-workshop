@@ -27,6 +27,10 @@ const closedEmitter = new Emitter<IDockviewPanel>();
 /** Fires with each panel the close path closed, after it left the dock. */
 export const onDidClosePanel: Event<IDockviewPanel> = closedEmitter.event;
 
+const closingEmitter = new Emitter<IDockviewPanel>();
+
+export const onWillClosePanel: Event<IDockviewPanel> = closingEmitter.event;
+
 /**
  * The panel a close command acts on: the one a `{ panelId }` argument
  * names, else the active panel. An argument naming no open panel targets
@@ -89,6 +93,7 @@ export async function closeActiveEditor(arg?: unknown): Promise<boolean> {
     return false;
   }
   if ((await confirmPanelClose(panel)) && isInDock(panel)) {
+    closingEmitter.fire(panel);
     panel.api.close();
     closedEmitter.fire(panel);
     return true;
@@ -128,6 +133,7 @@ export async function closeOtherEditors(arg?: unknown): Promise<void> {
   }
   for (const panel of batch) {
     if (isInDock(panel)) {
+      closingEmitter.fire(panel);
       panel.api.close();
       closedEmitter.fire(panel);
     }

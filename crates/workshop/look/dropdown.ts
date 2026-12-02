@@ -24,7 +24,11 @@ export interface DropdownItem {
   iconHtml?: string;
   selected?: boolean;
   danger?: boolean;
+  title?: string;
+  key?: string;
+  current?: boolean;
   onClick: () => void;
+  onContextMenu?: (row: HTMLElement, point: Readonly<{ x: number; y: number }>) => void;
 }
 
 /** How one menu opens. Every field is optional; the default is the shared action menu. */
@@ -42,6 +46,12 @@ export interface DropdownOptions {
   readonly placement?: "above" | "below";
   /** Pixels added to the trigger's left edge (negative moves left); default 0. */
   readonly offsetX?: number;
+  readonly offsetY?: number;
+  readonly from?: "left" | "right";
+  readonly inset?: number;
+  readonly returnTo?: HTMLElement;
+  readonly onClose?: () => void;
+  readonly label?: string;
 }
 
 /**
@@ -52,8 +62,12 @@ export interface DropdownOptions {
  * activation; ArrowUp/ArrowDown/Home/End move focus through the items.
  */
 export class DropdownMenu {
-  private active: { trigger: HTMLElement; close: (restoreFocus?: boolean) => void } | null = null;
-  private nextMenuId = 0;
+  private readonly itemOf = new WeakMap<HTMLButtonElement, DropdownItem>();
+  private active: {
+    trigger: HTMLElement;
+    update: (items: readonly DropdownItem[]) => void;
+    close: (restoreFocus?: boolean) => void;
+  } | null = null;
 
   /** Whether this instance has a menu open. */
   get isOpen(): boolean {
@@ -70,7 +84,7 @@ export class DropdownMenu {
     if (this.active !== null) {
       const wasSameTrigger = this.active.trigger === trigger;
       this.active.close(wasSameTrigger);
-      if (wasSameTrigger) {
+      if (wasSameTrigger && point === undefined) {
         return;
       }
     }
@@ -83,11 +97,232 @@ export class DropdownMenu {
     if (options.className !== undefined) {
       menu.classList.add(...options.className.split(" ").filter((name) => name !== ""));
     }
-    menu.id = `menu-popup-${++this.nextMenuId}`;
+    menuIds += 1;
+    menu.id = `menu-popup-${menuIds}`;
     menu.tabIndex = -1;
     menu.setAttribute("role", "menu");
     menu.setAttribute("aria-orientation", "vertical");
+    if (options.label !== undefined) {
+      menu.setAttribute("aria-label", options.label);
+    }
 
+    let buttons = this.itemButtons(items, options);
+    let keys = items.map((item) => item.key);
+    const gap = options.offsetY ?? 4;
+    menu.append(...buttons);
+
+    // The trigger's popup wiring is restored on close, so a trigger that
+    // had its own aria state gets it back.
+    const previousHasPopup = trigger.getAttribute("aria-haspopup");
+    const previousExpanded = trigger.getAttribute("aria-expanded");
+    const previousControls = trigger.getAttribute("aria-controls");
+    trigger.setAttribute("aria-haspopup", "menu");
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", menu.id);
+
+    document.body.appendChild(menu);
+
+    // Fixed positioning against the viewport: below the trigger, flipped
+    // above when the menu would overflow the bottom edge, right-aligned
+    // to the trigger when it would overflow the right edge.
+    const place = (): void => {
+      const triggerRect = trigger.getBoundingClientRect();
+      const menuWidth = menu.offsetWidth;
+      const menuHeight = menu.offsetHeight;
+      if (point !== undefined) {
+        menu.style.left = `${Math.max(4, Math.min(point.x, window.innerWidth - menuWidth - 4))}px`;
+        menu.style.right = "auto";
+        menu.style.top = `${Math.max(4, Math.min(point.y, window.innerHeight - menuHeight - 4))}px`;
+      } else if (
+        options.placement === "above" ||
+        triggerRect.bottom + gap + menuHeight > window.innerHeight
+      ) {
+        menu.style.top = `${Math.max(4, triggerRect.top - menuHeight - gap)}px`;
+      } else {
+        menu.style.top = `${triggerRect.bottom + gap}px`;
+      }
+      if (point === undefined) {
+        const edge = options.from === "right" ? triggerRect.right : triggerRect.left;
+        const left = edge + (options.offsetX ?? 0);
+        if (options.inset !== undefined) {
+          const inset = options.inset;
+          menu.style.left = `${Math.max(inset, Math.min(left, window.innerWidth - inset - menuWidth))}px`;
+          menu.style.right = "auto";
+        } else if (left + menuWidth > window.innerWidth - 16) {
+          menu.style.left = `${Math.max(4, triggerRect.right - menuWidth)}px`;
+          menu.style.right = "auto";
+        } else {
+          menu.style.left = `${Math.max(0, left)}px`;
+          menu.style.right = "auto";
+        }
+      }
+    };
+    place();
+
+    const onOutsidePointerDown = (event: PointerEvent) => {
+      if (!within(menu, event.target) && !trigger.contains(event.target as Node)) {
+        this.close();
+      }
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      if (!within(menu, event.relatedTarget)) {
+        this.close();
+      }
+    };
+    const onTriggerMouseDown = (event: MouseEvent) => {
+      if (point === undefined && trigger instanceof HTMLButtonElement) {
+        event.preventDefault();
+      }
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && menu.contains(document.activeElement)) {
+        event.preventDefault();
+        this.close(true);
+      }
+    };
+    const focusItem = (offset: number) => {
+      if (buttons.length === 0) {
+        return;
+      }
+      const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      const nextIndex = currentIndex === -1 ? 0 : (currentIndex + offset + buttons.length) % buttons.length;
+      buttons[nextIndex]?.focus();
+    };
+    const onMenuKeydown = (event: KeyboardEvent) => {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        focusItem(1);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        focusItem(-1);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        buttons[0]?.focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        buttons[buttons.length - 1]?.focus();
+      } else if (
+        event.key === "Tab" &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey
+      ) {
+        event.preventDefault();
+      }
+    };
+    menu.addEventListener("keydown", onMenuKeydown);
+    menu.focus();
+    menu.addEventListener("focusout", onFocusOut);
+    trigger.addEventListener("mousedown", onTriggerMouseDown);
+    document.addEventListener("pointerdown", onOutsidePointerDown);
+    document.addEventListener("keydown", onEscape);
+    const onResize = (): void => {
+      if (point === undefined) {
+        place();
+      } else {
+        entry.close(menu.contains(document.activeElement));
+      }
+    };
+    window.addEventListener("resize", onResize);
+
+    const entry = {
+      trigger,
+      update: (next: readonly DropdownItem[]): void => {
+        const focused = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const focusedKey = keys[focused];
+        const scrolled = menu.scrollTop;
+        const nextKeys = next.map((item) => item.key);
+        const fresh = this.itemButtons(next, options).map((button, index) => {
+          const key = nextKeys[index];
+          const item = next[index];
+          const old = key === undefined ? undefined : buttons[keys.indexOf(key)];
+          const before = old === undefined ? undefined : this.itemOf.get(old);
+          if (
+            old === undefined ||
+            before === undefined ||
+            item === undefined ||
+            old.outerHTML !== button.outerHTML ||
+            (before.onContextMenu === undefined) !== (item.onContextMenu === undefined)
+          ) {
+            return button;
+          }
+          this.itemOf.set(old, item);
+          return old;
+        });
+        const focusedButton = buttons[focused];
+        const holds = focusedButton !== undefined && fresh.includes(focusedButton);
+        if (focused !== -1 && !holds) {
+          menu.focus({ preventScroll: true });
+        }
+        for (const child of [...menu.children]) {
+          if (!fresh.includes(child as HTMLButtonElement)) {
+            child.remove();
+          }
+        }
+        fresh.forEach((button, index) => {
+          const at = menu.children[index];
+          if (at !== button) {
+            menu.insertBefore(button, at ?? null);
+          }
+        });
+        buttons = fresh;
+        keys = nextKeys;
+        place();
+        menu.scrollTop = scrolled;
+        if (focused !== -1) {
+          const kept = focusedKey === undefined ? -1 : keys.indexOf(focusedKey);
+          const target = kept === -1 ? Math.min(focused, buttons.length - 1) : kept;
+          if (!holds || document.activeElement !== buttons[target]) {
+            buttons[target]?.focus({ preventScroll: true });
+          }
+          buttons[target]?.scrollIntoView?.({ block: "nearest" });
+        }
+      },
+      close: (restoreFocus = false): void => {
+        menu.removeEventListener("focusout", onFocusOut);
+        trigger.removeEventListener("mousedown", onTriggerMouseDown);
+        menu.remove();
+        document.removeEventListener("pointerdown", onOutsidePointerDown);
+        document.removeEventListener("keydown", onEscape);
+        window.removeEventListener("resize", onResize);
+        restoreAttribute(trigger, "aria-haspopup", previousHasPopup);
+        restoreAttribute(trigger, "aria-expanded", previousExpanded);
+        restoreAttribute(trigger, "aria-controls", previousControls);
+        const back = options.returnTo?.isConnected === true ? options.returnTo : trigger;
+        if (restoreFocus && back.isConnected) {
+          back.focus();
+          if (document.activeElement !== back && trigger.isConnected) {
+            trigger.focus();
+          }
+        }
+        if (this.active === entry) {
+          this.active = null;
+        }
+        options.onClose?.();
+      },
+    };
+    this.active = entry;
+  }
+
+  update(items: readonly DropdownItem[]): void {
+    this.active?.update(items);
+  }
+
+  /** Closes the open menu, if any. */
+  close(restoreFocus = false): void {
+    this.active?.close(restoreFocus);
+  }
+
+  /** Closes the open menu; the owner calls this when it tears down. */
+  dispose(): void {
+    this.close();
+  }
+
+  private itemButtons(
+    items: readonly DropdownItem[],
+    options: DropdownOptions,
+  ): HTMLButtonElement[] {
     const buttons: HTMLButtonElement[] = [];
     for (const item of items) {
       const button = document.createElement("button");
@@ -98,6 +333,9 @@ export class DropdownMenu {
       if (item.selected === true) {
         button.classList.add("menu-item--selected");
         button.setAttribute("aria-current", "true");
+      }
+      if (item.current === true) {
+        button.classList.add("menu-item--current");
       }
       if (item.iconHtml !== undefined) {
         const icon = document.createElement("span");
@@ -131,125 +369,54 @@ export class DropdownMenu {
         }
         button.appendChild(check);
       }
+      this.itemOf.set(button, item);
       button.addEventListener("click", (event) => {
         event.stopPropagation();
-        item.onClick();
+        (this.itemOf.get(button) ?? item).onClick();
         this.close();
       });
+      if (item.title !== undefined) {
+        button.title = item.title;
+      }
+      if (item.onContextMenu !== undefined) {
+        const onContextMenu = (point: { x: number; y: number }): void => {
+          (this.itemOf.get(button) ?? item).onContextMenu?.(button, point);
+        };
+        button.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          onContextMenu({ x: event.clientX, y: event.clientY });
+        });
+        button.addEventListener("keydown", (event) => {
+          if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
+            event.preventDefault();
+            event.stopPropagation();
+            const rect = button.getBoundingClientRect();
+            onContextMenu({ x: rect.left, y: rect.bottom });
+          }
+        });
+      }
       buttons.push(button);
-      menu.appendChild(button);
     }
+    return buttons;
+  }
+}
 
-    // The trigger's popup wiring is restored on close, so a trigger that
-    // had its own aria state gets it back.
-    const previousHasPopup = trigger.getAttribute("aria-haspopup");
-    const previousExpanded = trigger.getAttribute("aria-expanded");
-    const previousControls = trigger.getAttribute("aria-controls");
-    trigger.setAttribute("aria-haspopup", "menu");
-    trigger.setAttribute("aria-expanded", "true");
-    trigger.setAttribute("aria-controls", menu.id);
+let menuIds = 0;
 
-    document.body.appendChild(menu);
-
-    // Fixed positioning against the viewport: below the trigger, flipped
-    // above when the menu would overflow the bottom edge, right-aligned
-    // to the trigger when it would overflow the right edge.
-    const triggerRect = trigger.getBoundingClientRect();
-    const menuWidth = menu.offsetWidth;
-    const menuHeight = menu.offsetHeight;
-    if (point !== undefined) {
-      menu.style.left = `${Math.max(4, Math.min(point.x, window.innerWidth - menuWidth - 4))}px`;
-      menu.style.right = "auto";
-      menu.style.top = `${Math.max(4, Math.min(point.y, window.innerHeight - menuHeight - 4))}px`;
-    } else if (
-      options.placement === "above" ||
-      triggerRect.bottom + 4 + menuHeight > window.innerHeight
-    ) {
-      menu.style.top = `${triggerRect.top - menuHeight - 4}px`;
-    } else {
-      menu.style.top = `${triggerRect.bottom + 4}px`;
+function within(menu: HTMLElement, target: EventTarget | null): boolean {
+  let node = target instanceof Element ? target : null;
+  while (node !== null) {
+    if (menu.contains(node)) {
+      return true;
     }
-    if (point === undefined) {
-      const left = triggerRect.left + (options.offsetX ?? 0);
-      if (left + menuWidth > window.innerWidth - 16) {
-        menu.style.right = `${window.innerWidth - triggerRect.right}px`;
-        menu.style.left = "auto";
-      } else {
-        menu.style.left = `${Math.max(0, left)}px`;
-        menu.style.right = "auto";
-      }
+    const popup = node.closest(".menu-popup");
+    if (popup === null || popup.id === "") {
+      return false;
     }
-
-    const onOutsidePointerDown = (event: PointerEvent) => {
-      if (!menu.contains(event.target as Node) && !trigger.contains(event.target as Node)) {
-        this.close();
-      }
-    };
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        this.close(true);
-      }
-    };
-    const focusItem = (offset: number) => {
-      if (buttons.length === 0) {
-        return;
-      }
-      const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
-      const nextIndex = currentIndex === -1 ? 0 : (currentIndex + offset + buttons.length) % buttons.length;
-      buttons[nextIndex]?.focus();
-    };
-    const onMenuKeydown = (event: KeyboardEvent) => {
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        focusItem(1);
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        focusItem(-1);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        buttons[0]?.focus();
-      } else if (event.key === "End") {
-        event.preventDefault();
-        buttons[buttons.length - 1]?.focus();
-      } else if (event.key === "Tab") {
-        this.close();
-      }
-    };
-    menu.addEventListener("keydown", onMenuKeydown);
-    menu.focus();
-    document.addEventListener("pointerdown", onOutsidePointerDown);
-    document.addEventListener("keydown", onEscape);
-
-    const entry = {
-      trigger,
-      close: (restoreFocus = false): void => {
-        menu.remove();
-        document.removeEventListener("pointerdown", onOutsidePointerDown);
-        document.removeEventListener("keydown", onEscape);
-        restoreAttribute(trigger, "aria-haspopup", previousHasPopup);
-        restoreAttribute(trigger, "aria-expanded", previousExpanded);
-        restoreAttribute(trigger, "aria-controls", previousControls);
-        if (restoreFocus && trigger.isConnected) {
-          trigger.focus();
-        }
-        if (this.active === entry) {
-          this.active = null;
-        }
-      },
-    };
-    this.active = entry;
+    node = document.querySelector(`[aria-controls="${popup.id}"]`);
   }
-
-  /** Closes the open menu, if any. */
-  close(restoreFocus = false): void {
-    this.active?.close(restoreFocus);
-  }
-
-  /** Closes the open menu; the owner calls this when it tears down. */
-  dispose(): void {
-    this.close();
-  }
+  return false;
 }
 
 function restoreAttribute(element: HTMLElement, name: string, value: string | null): void {

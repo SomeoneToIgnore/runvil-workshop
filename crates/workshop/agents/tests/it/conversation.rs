@@ -17,11 +17,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use runvil::Harness;
 use runvil::harness::{MemoryRecorder, RunId};
+use runvil::{Harness, Host, RunSetup};
 use tokio::sync::{broadcast, oneshot};
 use workshop_agents::{
-    Conversation, Conversations, FailureKind, SessionEvent, SessionFailure, SessionState,
+    Conversation, ConversationId, Conversations, FailureKind, SessionEvent, SessionFailure,
+    SessionState,
 };
 
 use crate::support::{AGENT, prompt, run_for};
@@ -39,7 +40,11 @@ fn start(
 ) -> tokio::task::JoinHandle<()> {
     let (host, setup) = run_for(conversation, Arc::clone(recorder), source);
     let conversation = conversation.clone();
-    tokio::spawn(async move { conversation.run(host, AGENT, setup).await })
+    tokio::spawn(async move {
+        conversation
+            .run_harness(async move { made(host, setup, async { true }) })
+            .await;
+    })
 }
 
 /// Waits until the run's main chain parks on its empty inbox, as the
@@ -112,7 +117,7 @@ async fn a_failed_report_becomes_a_run_failed_report_and_ends_the_conversation()
 }
 
 #[tokio::test]
-async fn an_agent_that_fails_to_parse_reports_a_run_failure_and_records_no_run() {
+async fn an_agent_that_fails_to_parse_reports_an_unrecorded_run_and_records_no_run() {
     let table = Conversations::new();
     let conversation = table.open("unclosed");
     let recorder = Arc::new(MemoryRecorder::new());
@@ -129,10 +134,10 @@ async fn an_agent_that_fails_to_parse_reports_a_run_failure_and_records_no_run()
     assert_eq!(
         reports,
         [SessionFailure {
-            kind: FailureKind::RunFailed,
+            kind: FailureKind::Unrecorded,
             message: parse_failure.located_message(),
         }],
-        "the parse failure's located message is the one run-failed report"
+        "the parse failure's located message is the one report, of a run with no recorded end"
     );
     assert_eq!(conversation.run_id(), None, "no run began");
     assert_eq!(
@@ -309,15 +314,19 @@ async fn a_run_that_never_takes_messages_drops_the_held_ones_and_refuses_later_o
     let conversation = table.open("held");
     let recorder = Arc::new(MemoryRecorder::new());
     let mut events = conversation.subscribe_events();
+    let mut errors = conversation.subscribe_errors();
     let (open, run) = start_held(&conversation, &recorder, RECEIVES);
     waits_on_its_inbox(&mut events).await;
     assert!(conversation.send_input("held".to_owned()));
 
     drop(open);
-    tokio::time::timeout(DEADLINE, async {
+    let accepted = tokio::time::timeout(DEADLINE, async {
+        let mut accepted = 1;
         while conversation.send_input("later".to_owned()) {
+            accepted += 1;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        accepted
     })
     .await
     .expect("the run refuses messages once it never takes them");
@@ -325,6 +334,108 @@ async fn a_run_that_never_takes_messages_drops_the_held_ones_and_refuses_later_o
     assert!(!run.is_finished(), "the held message never reached the run");
     conversation.close();
     ended(run).await;
+    assert_eq!(
+        errors.try_recv().ok(),
+        Some(SessionFailure {
+            kind: FailureKind::RunFailed,
+            message: if accepted == 1 {
+                "1 message sent while the conversation resumed was not delivered".to_owned()
+            } else {
+                format!(
+                    "{accepted} messages sent while the conversation resumed were not delivered"
+                )
+            },
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_closing_conversation_keeps_its_id_until_its_run_is_dropped() {
+    let table = Conversations::new();
+    let conversation = table.open("receive");
+    let recorder = Arc::new(MemoryRecorder::new());
+    let mut events = conversation.subscribe_events();
+    let run = start(&conversation, &recorder, prompt(RECEIVES));
+    waits_on_its_inbox(&mut events).await;
+
+    assert!(table.close(conversation.id()));
+    assert_eq!(
+        table.reopen(conversation.id().clone(), "receive"),
+        None,
+        "the closing conversation still holds its id"
+    );
+    ended(run).await;
+    assert_eq!(table.get(conversation.id()), None);
+    let reopened = table.reopen(conversation.id().clone(), "receive");
+    assert_eq!(
+        reopened.as_ref().map(Conversation::id),
+        Some(conversation.id())
+    );
+}
+
+#[tokio::test]
+async fn a_close_while_messages_are_held_refuses_each_later_message() {
+    let table = Conversations::new();
+    let conversation = table.open("held");
+    let recorder = Arc::new(MemoryRecorder::new());
+    let mut events = conversation.subscribe_events();
+    let (_open, run) = start_held(&conversation, &recorder, RECEIVES);
+    waits_on_its_inbox(&mut events).await;
+    assert!(conversation.send_input("held".to_owned()));
+
+    conversation.close();
+    ended(run).await;
+
+    assert!(!conversation.send_input("after the close".to_owned()));
+}
+
+#[tokio::test]
+async fn a_reopened_conversation_holds_a_message_sent_before_its_harness_is_made() {
+    let table = Conversations::new();
+    let conversation = table
+        .reopen(ConversationId::fresh(), "held")
+        .expect("a fresh id opens");
+    let recorder = Arc::new(MemoryRecorder::new());
+    assert!(
+        conversation.send_input("early".to_owned()),
+        "a reopened conversation holds the message for its run"
+    );
+
+    ended(start(&conversation, &recorder, prompt(RECEIVES))).await;
+
+    let run = conversation.run_id().expect("the recorder began the run");
+    assert_eq!(recorder.result(run), Some(Ok("early".to_owned())));
+}
+
+#[tokio::test]
+async fn entries_recorded_before_the_run_takes_messages_are_marked_replayed() {
+    let table = Conversations::new();
+    let conversation = table.open("held");
+    let recorder = Arc::new(MemoryRecorder::new());
+    let mut events = conversation.subscribe_events();
+    let (open, run) = start_held(&conversation, &recorder, RECEIVES);
+    waits_on_its_inbox(&mut events).await;
+    let held = conversation.transcript(0).len();
+    assert!(conversation.send_input("answer".to_owned()));
+
+    open.send(()).expect("the run waits to take messages");
+    ended(run).await;
+
+    let flags = conversation
+        .transcript(0)
+        .iter()
+        .map(|entry| entry.replayed)
+        .collect::<Vec<_>>();
+    let (replayed, live) = flags.split_at(held);
+    assert_eq!(
+        (
+            replayed.is_empty(),
+            replayed.contains(&false),
+            live.is_empty(),
+            live.contains(&true)
+        ),
+        (false, false, false, false)
+    );
 }
 
 /// Runs the conversation's one run over `lua` on its own task, taking the
@@ -340,13 +451,13 @@ fn start_held(
     let conversation = conversation.clone();
     let run = tokio::spawn(async move {
         conversation
-            .run_harness(async move {
-                let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
-                Ok((Harness::new(host, prompt, setup), async move {
-                    opened.await.is_ok()
-                }))
-            })
+            .run_harness(async move { made(host, setup, async move { opened.await.is_ok() }) })
             .await;
     });
     (open, run)
+}
+
+fn made<L>(host: Arc<Host>, setup: RunSetup, live: L) -> Result<(Harness, L), String> {
+    let prompt = host.parse(AGENT).map_err(|error| error.located_message())?;
+    Ok((Harness::new(host, prompt, setup), live))
 }

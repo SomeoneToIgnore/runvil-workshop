@@ -1,9 +1,6 @@
 // The agent contribution: the eager module registering the agent panel
 // type, its New Agents Window row, and the chat pane's commands at module
-// scope, before any service exists. Resume Conversation... and Continue
-// Last Conversation open a fresh agent panel that resumes a conversation
-// from its journal instead of launching one, and both sit at the top of
-// the pane header's "..." menu.
+// scope, before any service exists.
 // The run body of New Agents Window opens a fresh agent panel keyed by a
 // random instance id - each invocation is its own panel, socket, and modal
 // server session in the right zone. main.ts imports zones.ts eagerly (it
@@ -46,7 +43,7 @@ import type { Result } from "../../services/error-catalog";
 import { KeybindingsRegistry, KeybindingWeight } from "@workshop/platform/keybinding-registry";
 import { MenuId, Menus } from "@workshop/platform/menu-registry";
 import { registerPanelType } from "@workshop/platform/panel-registry";
-import { onDidClosePanel } from "../layout/panel-close";
+import { onDidClosePanel, onWillClosePanel } from "../layout/panel-close";
 import { openInZone } from "../layout/zones";
 import {
   AGENT_PANE_MENU,
@@ -59,8 +56,9 @@ import {
   openChat,
   openModeMenu,
   openModelMenu,
+  releaseChat,
   renameChat,
-  resumeChat,
+  showChatHistory,
   stopTurn,
   toggleVoiceInput,
 } from "./agent-commands";
@@ -139,19 +137,11 @@ addAction({
 addChord("workbench.action.chat.newTab", "ctrlcmd+n", `${AGENT_ACTIVE} && !editorTextFocus`);
 
 addAction({
-  id: "workbench.action.chat.resume",
-  title: "Resume Conversation...",
+  id: "composer.showComposerHistory",
+  title: "Show Chat History",
   f1: true,
-  menu: [{ id: AGENT_PANE_MENU, group: "0_conversation", order: 1 }],
-  run: () => resumeChat("pick"),
-});
-
-addAction({
-  id: "workbench.action.chat.continueLast",
-  title: "Continue Last Conversation",
-  f1: true,
-  menu: [{ id: AGENT_PANE_MENU, group: "0_conversation", order: 2 }],
-  run: () => resumeChat("last"),
+  keybinding: { keybinding: "ctrlcmd+alt+'", weight: KeybindingWeight.BuiltinExtension },
+  run: () => showChatHistory(),
 });
 
 addAction({
@@ -278,3 +268,4 @@ addAction({
 
 // Closing the last chat tab hides the pane.
 onDidClosePanel(hidePaneWhenEmpty);
+onWillClosePanel(releaseChat);

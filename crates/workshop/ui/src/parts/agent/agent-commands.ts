@@ -12,13 +12,17 @@
 
 import type { IDockviewPanel } from "dockview";
 
+import { DropdownMenu, type DropdownItem } from "@workshop/look/dropdown";
 import { DOCK, loadPanelType } from "@workshop/platform/panel-registry";
-import { getService } from "@workshop/platform/service-registry";
+import { getService, getServiceOrNull } from "@workshop/platform/service-registry";
+import { TOAST_STACK } from "../../services/toast-service";
 import { closeActiveEditor, closeOtherEditors } from "../layout/panel-close";
 import { setTabName, tabNameOf } from "../layout/tab-names";
 import { groupOfZone, openInZone, setZoneVisibility, zoneOfPanel } from "../layout/zones";
 import { showPanelDialog } from "../shared/panel-dialog";
 import { agentHandleOf, type AgentPanelHandle } from "./agent-handle";
+import type { ResumableConversation } from "../../services/protocol";
+import type { OpenChats } from "./agent-panel";
 
 /** The panel type the chat tabs are. */
 const AGENT_TYPE = "agent";
@@ -132,33 +136,272 @@ export function newChat(): void {
   focusChat(reused);
 }
 
-/**
- * Resume Conversation... and Continue Last Conversation: a fresh chat tab
- * that resumes a conversation from its journal, chosen in its agent menu
- * (`pick`) or the newest one (`last`).
- */
-export function resumeChat(resume: "pick" | "last"): void {
-  revealChatPane();
-  focusChat(openInZone(AGENT_TYPE, { instance: window.crypto.randomUUID(), resume }));
+export function showChatHistory(trigger?: HTMLElement): void {
+  if (history.isOpen) {
+    if (trigger !== undefined) {
+      history.close(true);
+    }
+    return;
+  }
+  const shown = groupOfZone("right")?.activePanel;
+  const target =
+    activeAgentPanel() ??
+    (shown !== undefined && shown.api.component === AGENT_TYPE ? shown : agentPanels()[0]);
+  if (target === undefined) {
+    getServiceOrNull(TOAST_STACK)?.show(NO_CHAT, "info");
+    return;
+  }
+  const anchor = trigger ?? historyButton();
+  if (anchor === undefined || groupOfZone("right")?.api.isVisible !== true) {
+    return;
+  }
+  const focused = document.activeElement;
+  const returnTo =
+    trigger === undefined && focused instanceof HTMLElement && focused !== document.body
+      ? focused
+      : undefined;
+  void loadPanelType(AGENT_TYPE).then(
+    () => {
+      const handle = handleOf(target);
+      if (
+        handle === null ||
+        !anchor.isConnected ||
+        !agentPanels().includes(target) ||
+        groupOfZone("right")?.api.isVisible !== true
+      ) {
+        return;
+      }
+      const apply = showHistory(anchor, target, handle, handle.chats(), returnTo);
+      void handle.listChats().then(apply);
+    },
+    () => undefined,
+  );
 }
 
-/**
- * Reveals the chat tab other than `except` that holds the conversation
- * `session` and focuses its composer, so a resume of a conversation that
- * is already open never opens it twice. False when no other tab holds it.
- */
-export function revealChatOf(session: string, except: AgentPanelHandle): boolean {
-  const panel = agentPanels().find((candidate) => {
-    const handle = handleOf(candidate);
-    return handle !== null && handle !== except && handle.sessionId() === session;
+let historyTarget: IDockviewPanel | null = null;
+
+let historyChats: readonly ResumableConversation[] = [];
+
+let pendingChats: readonly ResumableConversation[] | null = null;
+
+let applyChats: ((chats: readonly ResumableConversation[]) => void) | null = null;
+
+let chatsWatch: { dispose(): void } | null = null;
+
+function flushHeld(): void {
+  setTimeout(() => {
+    if (pendingChats !== null) {
+      applyChats?.(pendingChats);
+    }
+  }, 0);
+}
+
+let hideWatch: { dispose(): void } | null = null;
+
+const NO_CHAT = "No active composer found. Start a new chat to view history.";
+
+const NO_CHATS = "No matching agents";
+
+const GONE = "That chat was deleted.";
+
+export const SOCKET_DOWN = "The agent socket is down; it reconnects by itself. Try again shortly.";
+
+const history = new DropdownMenu();
+
+const rowActions = new DropdownMenu();
+
+function historyButton(): HTMLElement | undefined {
+  return (
+    document.querySelector<HTMLElement>(
+      '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
+    ) ?? undefined
+  );
+}
+
+function showHistory(
+  anchor: HTMLElement,
+  target: IDockviewPanel,
+  handle: AgentPanelHandle,
+  chats: readonly ResumableConversation[],
+  returnTo: HTMLElement | undefined,
+): (chats: readonly ResumableConversation[]) => void {
+  rowActions.close();
+  history.close();
+  historyTarget = target;
+  historyChats = chats;
+  const apply = (next: readonly ResumableConversation[]): void => {
+    if (!history.isOpen || historyTarget !== target || applyChats !== apply) {
+      return;
+    }
+    if (rowActions.isOpen) {
+      pendingChats = next;
+      return;
+    }
+    pendingChats = null;
+    if (JSON.stringify(next) !== JSON.stringify(historyChats)) {
+      historyChats = next;
+      history.update(historyItems(next, handle));
+    }
+  };
+  history.show(anchor, historyItems(chats, handle), undefined, {
+    skin: "composer",
+    className: "ws-chat-history",
+    label: "Agent history",
+    from: "right",
+    offsetX: 3,
+    offsetY: 12,
+    inset: 12,
+    returnTo,
+    onClose: () => {
+      chatsWatch?.dispose();
+      chatsWatch = null;
+      pendingChats = null;
+      applyChats = null;
+    },
   });
+  applyChats = apply;
+  chatsWatch = handle.watchChats(apply);
+  hideWatch?.dispose();
+  hideWatch =
+    groupOfZone("right")?.api.onDidVisibilityChange((event) => {
+      if (!event.isVisible) {
+        rowActions.close();
+        history.close();
+      }
+    }) ?? null;
+  return apply;
+}
+
+function historyItems(
+  chats: readonly ResumableConversation[],
+  via: AgentPanelHandle,
+): DropdownItem[] {
+  if (chats.length === 0) {
+    return [{ label: NO_CHATS, onClick: () => historyButton()?.focus() }];
+  }
+  return chats.map((chat) => ({
+    label: chat.title,
+    description: chat.agent,
+    title: chat.title,
+    key: chat.session,
+    current: chat.session === (via.sessionId() ?? via.lastSession()),
+    onClick: () => {
+      if (via.isListed(chat.session)) {
+        openChats.show(chat.session, null);
+      } else {
+        historyButton()?.focus();
+        getServiceOrNull(TOAST_STACK)?.show(GONE, "error");
+      }
+    },
+    onContextMenu: (row, point) =>
+      rowActions.show(
+        row,
+        [
+          {
+            label: "Delete",
+            title: "Delete chat",
+            danger: true,
+            onClick: () => deleteChat(chat.session, via),
+          },
+        ],
+        { x: point.x, y: point.y + 4 },
+        {
+          skin: "composer",
+          onClose: flushHeld,
+        },
+      ),
+  }));
+}
+
+function deleteChat(session: string, via: AgentPanelHandle): void {
+  history.close();
+  historyButton()?.focus();
+  if (!openChats.remove(session, null) && !via.discardChat(session)) {
+    getServiceOrNull(TOAST_STACK)?.show(SOCKET_DOWN, "error");
+  }
+}
+
+export function revealChatOf(session: string, except: AgentPanelHandle, reveal: boolean): boolean {
+  const panel = chatOf(session, except);
   if (panel === undefined) {
     return false;
   }
-  revealChatPane();
-  panel.api.setActive();
-  focusChat(panel);
+  if (reveal) {
+    if (zoneOfPanel(panel) === "right") {
+      revealChatPane();
+    }
+    panel.api.setActive();
+    focusChat(panel);
+  }
+  const closing = agentPanels().find((candidate) => handleOf(candidate) === except);
+  if (closing !== undefined) {
+    void closeActiveEditor({ panelId: closing.id });
+  }
   return true;
+}
+
+export const openChats: OpenChats = {
+  show: (session, except) => {
+    const held = chatOf(session, except) ?? releasedOf(session, except);
+    if (held !== undefined) {
+      handleOf(held)?.retry();
+    }
+    const panel = held ?? openInZone(AGENT_TYPE, { instance: window.crypto.randomUUID(), session });
+    if (zoneOfPanel(panel) === "right") {
+      revealChatPane();
+    }
+    panel.api.setActive();
+    focusChat(panel);
+  },
+  remove: (session, except) => {
+    const panel = chatOf(session, except) ?? releasedOf(session, except);
+    if (panel === undefined) {
+      return false;
+    }
+    if (handleOf(panel)?.deleteConversation() !== true) {
+      getServiceOrNull(TOAST_STACK)?.show(SOCKET_DOWN, "error");
+    }
+    return true;
+  },
+  closeIfOthers: (except) => {
+    const chats = agentPanels();
+    const closing = chats.find((candidate) => handleOf(candidate) === except);
+    if (closing === undefined || chats.length < 2) {
+      return false;
+    }
+    void closeActiveEditor({ panelId: closing.id });
+    return true;
+  },
+};
+
+function chatOf(session: string, except: AgentPanelHandle | null): IDockviewPanel | undefined {
+  return agentPanels().find((candidate) => {
+    const handle = handleOf(candidate);
+    return handle !== null && handle !== except && handle.sessionId() === session;
+  });
+}
+
+function releasedOf(session: string, except: AgentPanelHandle | null): IDockviewPanel | undefined {
+  return agentPanels().find((candidate) => {
+    const handle = handleOf(candidate);
+    return (
+      handle !== null &&
+      handle !== except &&
+      handle.sessionId() === null &&
+      handle.lastSession() === session
+    );
+  });
+}
+
+export function releaseChat(closing: IDockviewPanel): void {
+  if (closing === historyTarget) {
+    rowActions.close();
+    history.close();
+    historyTarget = null;
+  }
+  if (closing.api.component === AGENT_TYPE) {
+    handleOf(closing)?.closeConversation();
+  }
 }
 
 /** Stop (Ctrl+Shift+Backspace): cancels the active chat's running turn. */

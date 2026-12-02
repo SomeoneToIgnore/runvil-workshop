@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use runvil::event::Event;
-use runvil::harness::{Record, RunId, RunMeta, RunRecorder};
+use runvil::harness::{Record, RunId, RunMeta, RunRecorder, StopAt};
 use runvil::{BoxFuture, Error};
 
 use crate::conversation::Conversation;
@@ -57,6 +57,10 @@ impl RunRecorder for ConversationRecorder {
             self.conversation.observe(event);
             Ok(())
         })
+    }
+
+    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.record_stop(run, stop)
     }
 
     fn end_run(

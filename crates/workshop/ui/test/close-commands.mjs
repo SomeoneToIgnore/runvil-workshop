@@ -51,6 +51,7 @@ const bundle = await esbuild.build({
       export { createPanelComponent, createPanelTabComponent } from "./src/parts/layout/panel-types.ts";
       export { KeybindingDispatcher } from "./src/parts/layout/keybinding-dispatcher.ts";
       export { EditorPanel } from "./src/parts/editor/editor-panel.ts";
+      export { onDidClosePanel, onWillClosePanel } from "./src/parts/layout/panel-close.ts";
     `,
     resolveDir: path.join(uiDir, ".."),
     loader: "ts",
@@ -142,6 +143,8 @@ const {
   createPanelTabComponent,
   KeybindingDispatcher,
   EditorPanel,
+  onDidClosePanel,
+  onWillClosePanel,
 } = await import(pathToFileURL(bundlePath).href);
 
 const failures = [];
@@ -328,11 +331,26 @@ check("Close leaves a closable: false panel open, by id or as the active panel",
 
 const plain = await openPanel("plain");
 const probe = await openPanel("probe");
+const announced = [];
+const willClose = onWillClosePanel((panel) => announced.push(["will", panel.id, isOpen(panel)]));
+const didClose = onDidClosePanel((panel) => announced.push(["did", panel.id, isOpen(panel)]));
 await Commands.execute(CLOSE, { panelId: plain.id });
 await Commands.execute(CLOSE, { panelId: probe.id });
 await flush();
+willClose.dispose();
+didClose.dispose();
 check("Close closes a panel that is not a WorkshopPart directly", !isOpen(plain));
 check("Close closes a clean WorkshopPart through its default confirmClose", !isOpen(probe));
+check(
+  "Close announces each panel while it is still in the dock, then once it left",
+  JSON.stringify(announced) ===
+    JSON.stringify([
+      ["will", plain.id, true],
+      ["did", plain.id, false],
+      ["will", probe.id, true],
+      ["did", probe.id, false],
+    ]),
+);
 
 // --- Close on an unsaved editor: activate, prompt, and honor the answer -------
 
@@ -435,15 +453,22 @@ check(
 check("Close Others settles after the second Cancel", cancelSecond.settled);
 
 surfaces.get("one.txt").type("one again\n");
+const willCloseOthers = [];
+const othersClosing = onWillClosePanel((panel) => willCloseOthers.push([panel.id, isOpen(panel)]));
 const answered = track(Commands.execute(CLOSE_OTHERS, { panelId: keep.id }));
 await flush();
 clickPrompt(one, "Don't Save");
 await flush();
 clickPrompt(two, "Don't Save");
 await flush();
+othersClosing.dispose();
 check(
   "answering both prompts closes every other closable panel, clean ones included",
   others.every((panel) => !isOpen(panel)),
+);
+check(
+  "Close Others announces each panel of the batch while it is still in the dock",
+  JSON.stringify(willCloseOthers) === JSON.stringify(others.map((panel) => [panel.id, true])),
 );
 check("Close Others spares its target and the non-closable panel", isOpen(keep) && isOpen(fixed));
 check("Close Others settles once the batch closes", answered.settled);
