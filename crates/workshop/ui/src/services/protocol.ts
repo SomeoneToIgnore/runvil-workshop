@@ -316,6 +316,28 @@ export interface AgentCloseFrame {
   type: "close";
 }
 
+export interface DiscardFrame {
+  type: "discard";
+  session: string;
+}
+
+export interface ListFrame {
+  type: "list";
+}
+
+export interface SessionEndedFrame {
+  type: "session_ended";
+  session: string;
+  message: string;
+}
+
+export interface DiscardRefusedFrame {
+  type: "discard_refused";
+  session: string;
+  message: string;
+  released: boolean;
+}
+
 // --- Inbound frame guards ---------------------------------------------------
 // Each guard checks every field its type declares: required fields must be
 // present, and optional fields, when present, must hold their type (absent
@@ -463,6 +485,15 @@ export const AGENT_FRAME_GUARDS = {
     reply: isNumber,
   }),
   error: frame<ErrorFrame>("error", { message: isString, id: isAnything }),
+  discard_refused: frame<DiscardRefusedFrame>("discard_refused", {
+    session: isString,
+    message: isString,
+    released: isBoolean,
+  }),
+  session_ended: frame<SessionEndedFrame>("session_ended", {
+    session: isString,
+    message: isString,
+  }),
 };
 
 type GuardedFrame<G> = { [K in keyof G]: G[K] extends Guard<infer T> ? T : never }[keyof G];

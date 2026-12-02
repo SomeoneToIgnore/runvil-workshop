@@ -412,6 +412,8 @@
   --keybinding-label-border-bottom: #44444499;
   --quick-input-separator: #F0F0F01C;
   --list-highlight: var(--cursor-cyan);
+  --list-active-selection: #F5F5F514;
+  --list-active-selection-text: #F5F5F5;
 
   /* Focus: Cursor draws a 1px outline inside list rows, tree rows, menu
      rows, and inputs (controls.css and dropdown.css apply it) */

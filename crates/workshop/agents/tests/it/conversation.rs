@@ -1,12 +1,13 @@
 //! A conversation over its one run: failures, parse errors, completion,
 //! early messages, stop, close, and end-of-run cleanup.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use runvil::Harness;
 use runvil::harness::RunId;
+use runvil::{Harness, Host, RunSetup};
 use tokio::sync::{broadcast, oneshot};
-use workshop_agents::{FailureKind, SessionFailure, SessionState};
+use workshop_agents::{Conversation, ConversationId, FailureKind, SessionFailure, SessionState};
 
 use crate::support::{AGENT, ConversationFixture, RECEIVES, prompt};
 
@@ -40,7 +41,7 @@ async fn a_failed_report_becomes_a_run_failed_report_and_ends_the_conversation()
 }
 
 #[tokio::test]
-async fn an_agent_that_fails_to_parse_reports_a_run_failure_and_records_no_run() {
+async fn an_agent_that_fails_to_parse_reports_an_unrecorded_run_and_records_no_run() {
     let mut fx = ConversationFixture::open("unclosed");
     let unclosed = "---\nname: unclosed\ndescription: d\nrunvil: 0\n\n## Only\n".to_owned();
     let (host, _setup) = fx.run_for(unclosed.clone());
@@ -53,9 +54,10 @@ async fn an_agent_that_fails_to_parse_reports_a_run_failure_and_records_no_run()
     assert_eq!(
         fx.reports(),
         [SessionFailure {
-            kind: FailureKind::RunFailed,
-            message: parse_failure.located_message()
-        }]
+            kind: FailureKind::Unrecorded,
+            message: parse_failure.located_message(),
+        }],
+        "the parse failure's located message is the one report, of a run with no recorded end"
     );
     assert_eq!(fx.conversation.run_id(), None, "no run began");
     assert_eq!(
@@ -151,7 +153,7 @@ async fn a_message_sent_before_the_run_is_handed_its_harness_returns_false_and_r
 async fn messages_sent_before_the_run_takes_messages_wait_and_reach_it_in_order() {
     let mut fx = ConversationFixture::open("held");
     let (open, run) = start_held(&fx, "return (tasks.receive() .. ' ' .. tasks.receive())");
-    wait_for_inbox(&mut fx).await;
+    fx.wait_for_inbox().await;
     assert!(fx.conversation.send_input("first".to_owned()));
     assert!(fx.conversation.send_input("second".to_owned()));
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -166,14 +168,17 @@ async fn messages_sent_before_the_run_takes_messages_wait_and_reach_it_in_order(
 async fn a_run_that_never_takes_messages_drops_the_held_ones_and_refuses_later_ones() {
     let mut fx = ConversationFixture::open("held");
     let (open, run) = start_held(&fx, RECEIVES);
-    wait_for_inbox(&mut fx).await;
+    fx.wait_for_inbox().await;
     assert!(fx.conversation.send_input("held".to_owned()));
 
     drop(open);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let accepted = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut accepted = 1;
         while fx.conversation.send_input("later".to_owned()) {
+            accepted += 1;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        accepted
     })
     .await
     .expect("the run refuses messages once it never takes them");
@@ -181,15 +186,94 @@ async fn a_run_that_never_takes_messages_drops_the_held_ones_and_refuses_later_o
     assert!(!run.is_finished(), "the held message never reached the run");
     fx.conversation.close();
     ConversationFixture::finish(run).await;
+    assert_eq!(
+        fx.errors.try_recv().ok(),
+        Some(SessionFailure {
+            kind: FailureKind::RunFailed,
+            message: if accepted == 1 {
+                "1 message sent while the conversation resumed was not delivered".to_owned()
+            } else {
+                format!(
+                    "{accepted} messages sent while the conversation resumed were not delivered"
+                )
+            },
+        })
+    );
 }
 
-async fn wait_for_inbox(fx: &mut ConversationFixture) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while fx.events.recv().await.expect("event channel open").event["kind"] != "inbox_waiting" {
-        }
-    })
-    .await
-    .expect("agent waits on its inbox in time");
+#[tokio::test]
+async fn a_closing_conversation_keeps_its_id_until_its_run_is_dropped() {
+    let mut fx = ConversationFixture::open("receive");
+    let run = fx.start_until_waiting(prompt(RECEIVES)).await;
+
+    assert!(fx.table.close(fx.conversation.id()));
+    assert_eq!(
+        fx.table.reopen(fx.conversation.id().clone(), "receive"),
+        None,
+        "the closing conversation still holds its id"
+    );
+    ConversationFixture::finish(run).await;
+    assert_eq!(fx.table.get(fx.conversation.id()), None);
+    let reopened = fx.table.reopen(fx.conversation.id().clone(), "receive");
+    assert_eq!(
+        reopened.as_ref().map(Conversation::id),
+        Some(fx.conversation.id())
+    );
+}
+
+#[tokio::test]
+async fn a_close_while_messages_are_held_refuses_each_later_message() {
+    let mut fx = ConversationFixture::open("held");
+    let (_open, run) = start_held(&fx, RECEIVES);
+    fx.wait_for_inbox().await;
+    assert!(fx.conversation.send_input("held".to_owned()));
+
+    fx.conversation.close();
+    ConversationFixture::finish(run).await;
+
+    assert!(!fx.conversation.send_input("after the close".to_owned()));
+}
+
+#[tokio::test]
+async fn a_reopened_conversation_holds_a_message_sent_before_its_harness_is_made() {
+    let fx = ConversationFixture::reopen(ConversationId::fresh(), "held");
+    assert!(
+        fx.conversation.send_input("early".to_owned()),
+        "a reopened conversation holds the message for its run"
+    );
+
+    fx.run_to_end(prompt(RECEIVES)).await;
+
+    assert_eq!(fx.result(), Some(Ok("early".to_owned())));
+}
+
+#[tokio::test]
+async fn entries_recorded_before_the_run_takes_messages_are_marked_replayed() {
+    let mut fx = ConversationFixture::open("held");
+    let (open, run) = start_held(&fx, RECEIVES);
+    fx.wait_for_inbox().await;
+    let held = fx.conversation.transcript(0).len();
+    assert!(fx.conversation.send_input("answer".to_owned()));
+
+    open.send(()).expect("the run waits to take messages");
+    ConversationFixture::finish(run).await;
+
+    let flags = fx
+        .conversation
+        .transcript(0)
+        .iter()
+        .map(|entry| entry.replayed)
+        .collect::<Vec<_>>();
+    let (replayed, live) = flags.split_at(held);
+    assert_eq!(
+        (
+            replayed.is_empty(),
+            replayed.contains(&false),
+            live.is_empty(),
+            live.contains(&true)
+        ),
+        (false, false, false, false)
+    );
 }
 
 fn start_held(
@@ -201,13 +285,13 @@ fn start_held(
     let conversation = fx.conversation.clone();
     let run = tokio::spawn(async move {
         conversation
-            .run_harness(async move {
-                let prompt = host.parse(AGENT).map_err(|error| error.to_string())?;
-                Ok((Harness::new(host, prompt, setup), async move {
-                    opened.await.is_ok()
-                }))
-            })
+            .run_harness(async move { made(host, setup, async move { opened.await.is_ok() }) })
             .await;
     });
     (open, run)
+}
+
+fn made<L>(host: Arc<Host>, setup: RunSetup, live: L) -> Result<(Harness, L), String> {
+    let prompt = host.parse(AGENT).map_err(|error| error.located_message())?;
+    Ok((Harness::new(host, prompt, setup), live))
 }

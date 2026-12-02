@@ -60,6 +60,7 @@ fn entry(index: u64, reply: Option<u64>, event: &Event) -> SessionEvent {
         index,
         reply,
         event: serde_json::to_value(event).expect("an engine event serializes"),
+        replayed: false,
     }
 }
 
@@ -84,6 +85,7 @@ fn framed_entries_take_gap_free_wire_indices_past_unframed_ones() {
             index: 2,
             reply: None,
             event: serde_json::json!({ "kind": "from_a_later_build" }),
+            replayed: false,
         },
         entry(3, Some(1), &again),
     ];

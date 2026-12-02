@@ -16,11 +16,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use runvil::event::Event;
-use runvil::harness::{IntoShared, Record, RunId, RunMeta, RunRecorder};
+use runvil::harness::{IntoShared, Record, RunId, RunMeta, RunRecorder, StopAt};
 use runvil::ids::RoundId;
-use runvil::{BoxFuture, Error, Harness, Host, RunControl, RunSetup};
+use runvil::{BoxFuture, Error, Harness, RunControl, RunReport};
 use tokio::sync::{broadcast, watch};
-use tokio::task;
 
 use crate::protocol::{ConversationId, Delta, DeltaKind, SessionEvent};
 use crate::state::{FailureKind, SessionFailure, SessionState};
@@ -93,35 +92,55 @@ enum Input {
     /// The run replays its journal: each message waits here, in order,
     /// for the run to take messages, since one delivered now would land
     /// among the recorded messages the replay delivers.
-    Held(Vec<String>),
+    Held {
+        messages: Vec<String>,
+        stopped: bool,
+    },
     /// The run takes the operator's messages and a stop through its
     /// control.
     Open(RunControl),
 }
 
 impl Input {
+    fn hold(&mut self) {
+        if matches!(self, Input::Waiting) {
+            *self = Input::Held {
+                messages: Vec::new(),
+                stopped: false,
+            };
+        }
+    }
+
     /// Opens the run to the operator's messages through `control`, after
     /// it takes each held message in the order they were sent, or, with no
     /// `control`, drops the held messages and refuses each later one.
-    fn open(&mut self, control: Option<RunControl>) {
-        let held = match std::mem::replace(self, Input::Waiting) {
-            Input::Held(held) => held,
-            Input::Waiting | Input::Open(_) => Vec::new(),
+    fn open(&mut self, control: Option<RunControl>) -> usize {
+        let (held, stopped) = match std::mem::replace(self, Input::Waiting) {
+            Input::Held { messages, stopped } => (messages, stopped),
+            Input::Waiting | Input::Open(_) => (Vec::new(), false),
         };
-        if let Some(control) = control {
-            for text in held {
-                let _ = control.send(text);
-            }
-            *self = Input::Open(control);
+        let Some(control) = control else {
+            return held.len();
+        };
+        if stopped {
+            control.stop_round();
         }
+        for text in held {
+            let _ = control.send(text);
+        }
+        *self = Input::Open(control);
+        0
     }
 
     /// Refuses each later message when the run ended while its messages
     /// were held.
-    fn drop_held(&mut self) {
-        if matches!(self, Input::Held(_)) {
-            *self = Input::Waiting;
-        }
+    fn drop_held(&mut self) -> usize {
+        let Input::Held { messages, .. } = &*self else {
+            return 0;
+        };
+        let dropped = messages.len();
+        *self = Input::Waiting;
+        dropped
     }
 }
 
@@ -141,12 +160,16 @@ fn closed<T: Clone>() -> broadcast::Receiver<T> {
 impl Conversation {
     /// A conversation with nothing reported yet, which leaves `table`
     /// when it ends.
-    pub(crate) fn new(id: ConversationId, agent: String, table: Weak<Table>) -> Self {
+    pub(crate) fn new(id: ConversationId, agent: String, table: Weak<Table>, held: bool) -> Self {
         let channels = Channels {
             events: broadcast::channel(EVENT_CAPACITY).0,
             deltas: broadcast::channel(DELTA_CAPACITY).0,
             errors: broadcast::channel(ERROR_CAPACITY).0,
         };
+        let mut input = Input::Waiting;
+        if held {
+            input.hold();
+        }
         Self {
             core: Arc::new(Core {
                 id,
@@ -155,7 +178,7 @@ impl Conversation {
                 channels: Mutex::new(Some(channels)),
                 state: watch::Sender::new(SessionState::Alive),
                 run: Mutex::new(None),
-                input: Mutex::new(Input::Waiting),
+                input: Mutex::new(input),
                 table,
             }),
         }
@@ -236,8 +259,8 @@ impl Conversation {
     pub fn send_input(&self, text: String) -> bool {
         match &mut *lock(&self.core.input) {
             Input::Waiting => false,
-            Input::Held(held) => {
-                held.push(text);
+            Input::Held { messages, .. } => {
+                messages.push(text);
                 true
             }
             Input::Open(control) => control.send(text),
@@ -253,11 +276,13 @@ impl Conversation {
 
     /// Stops the round in flight: the run drops every effect in flight
     /// and goes on. A message already sent stays queued for the agent's
-    /// next read of its inbox. Nothing happens before the run takes the
-    /// operator's messages.
+    /// next read of its inbox. While a replay holds the run's input, the
+    /// stop waits and goes out before the messages held with it.
     pub fn stop_round(&self) {
-        if let Input::Open(control) = &*lock(&self.core.input) {
-            control.stop_round();
+        match &mut *lock(&self.core.input) {
+            Input::Open(control) => control.stop_round(),
+            Input::Held { stopped, .. } => *stopped = true,
+            Input::Waiting => {}
         }
     }
 
@@ -270,12 +295,17 @@ impl Conversation {
             .send_modify(|state| *state = state.canceled());
     }
 
-    /// Resolves once a close has been requested.
-    pub async fn closing(&self) {
-        let mut state = self.core.state.subscribe();
-        // The sender lives in the core this handle holds, so the watch
-        // never closes while this waits.
-        let _ = state.wait_for(|state| *state != SessionState::Alive).await;
+    /// Cancels a run that takes messages, then closes the conversation.
+    pub fn cancel(&self) {
+        if let Input::Open(control) = &*lock(&self.core.input) {
+            control.cancel();
+        }
+        self.close();
+    }
+
+    /// Resolves once the conversation has ended and left its table.
+    pub async fn ended(&self) {
+        reached(&self.core.state, |state| state == SessionState::Closed).await;
     }
 
     /// The recorder the run writes through: every call goes on to
@@ -291,26 +321,6 @@ impl Conversation {
         })
     }
 
-    /// Parses the agent `name` on `host` on the blocking pool, then runs
-    /// it with `setup`. A parse failure is reported as a run failure with
-    /// its located message; no run is recorded.
-    ///
-    /// The run's Harness control is held while the run goes on, so the
-    /// operator's messages and a stop reach the run. The
-    /// conversation ends with its run, or with the parse failure.
-    pub async fn run(&self, host: Arc<Host>, name: &str, setup: RunSetup) {
-        let parse_host = Arc::clone(&host);
-        let parse_name = name.to_owned();
-        self.run_harness(async move {
-            let prompt = match task::spawn_blocking(move || parse_host.parse(&parse_name)).await {
-                Ok(parsed) => parsed.map_err(|error| error.located_message()),
-                Err(join) => Err(format!("the agent could not be parsed: {join}")),
-            }?;
-            Ok((Harness::new(host, prompt, setup), std::future::ready(true)))
-        })
-        .await;
-    }
-
     /// Makes the Harness `harness` resolves to and runs it, or reports
     /// the message of a Harness that could not be made as a run failure.
     /// The run takes the operator's messages once the future made beside
@@ -320,12 +330,14 @@ impl Conversation {
         &self,
         harness: impl Future<Output = Result<(Harness, L), String>>,
     ) {
+        let _ending = Ending(self);
         tokio::select! {
             biased;
-            () = self.closing() => {}
+            // The sender lives in the core this handle holds, so the watch
+            // never closes while this waits.
+            () = reached(&self.core.state, |state| state != SessionState::Alive) => {}
             () = self.make_and_run(harness) => {}
         }
-        self.end();
     }
 
     async fn make_and_run<L: Future<Output = bool>>(
@@ -339,24 +351,34 @@ impl Conversation {
                     conversation = %self.core.id,
                     agent = %self.core.agent,
                     %message,
-                    "agent failed to parse"
+                    "the agent's run could not be made"
                 );
-                self.report(FailureKind::RunFailed, message);
+                self.report(FailureKind::Unrecorded, message);
                 return;
             }
         };
         let control = harness.control();
-        *lock(&self.core.input) = Input::Held(Vec::new());
+        lock(&self.core.input).hold();
         let mut run = std::pin::pin!(harness.run());
         let result = tokio::select! {
-            result = &mut run => result,
+            biased;
             live = live => {
-                lock(&self.core.input).open(live.then_some(control));
+                let dropped = lock(&self.core.input).open(live.then_some(control));
+                if let Some(message) = undelivered(dropped) {
+                    self.report(FailureKind::RunFailed, message);
+                }
                 run.await
             }
+            result = &mut run => result,
         };
-        lock(&self.core.input).drop_held();
-        let failure = match result {
+        if let Some(message) = undelivered(lock(&self.core.input).drop_held()) {
+            self.report(FailureKind::RunFailed, message);
+        }
+        self.take_report(result);
+    }
+
+    fn take_report(&self, result: Result<RunReport, Error>) {
+        let (kind, message) = match result {
             Ok(report) => {
                 self.note_run(report.run_id);
                 tracing::info!(
@@ -366,25 +388,23 @@ impl Conversation {
                     "the agent run ended; this many of the operator's messages went unread"
                 );
                 match report.result {
-                    Ok(_) => None,
+                    Ok(_) => return,
                     Err(error) if error.is_canceled() => {
                         self.report(FailureKind::Canceled, CANCELED.to_owned());
-                        None
+                        return;
                     }
-                    Err(error) => Some(error.located_message()),
+                    Err(error) => (FailureKind::RunFailed, error.located_message()),
                 }
             }
-            Err(error) => Some(error.to_string()),
+            Err(error) => (FailureKind::Unrecorded, error.to_string()),
         };
-        if let Some(message) = failure {
-            tracing::warn!(
-                conversation = %self.core.id,
-                agent = %self.core.agent,
-                %message,
-                "agent run failed"
-            );
-            self.report(FailureKind::RunFailed, message);
-        }
+        tracing::warn!(
+            conversation = %self.core.id,
+            agent = %self.core.agent,
+            %message,
+            "agent run failed"
+        );
+        self.report(kind, message);
     }
 
     /// Broadcasts one live piece of the run's round `round` as a
@@ -420,11 +440,16 @@ impl Conversation {
     /// Ends the conversation once its run has: the state is `Closed`, the
     /// channels close, and the conversation leaves its table.
     fn end(&self) {
-        self.core.state.send_modify(|state| *state = state.done());
-        lock(&self.core.channels).take();
         if let Some(table) = self.core.table.upgrade() {
-            table::lock(&table).remove(&self.core.id);
+            let mut table = table::lock(&table);
+            if table.get(&self.core.id) == Some(self) {
+                table.remove(&self.core.id);
+            }
         }
+        lock(&self.core.channels).take();
+        let mut input = lock(&self.core.input);
+        *input = Input::Waiting;
+        self.core.state.send_modify(|state| *state = state.done());
     }
 }
 
@@ -458,11 +483,13 @@ impl RunRecorder for ConversationRecorder {
     ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             self.inner.append_event(run, record, event).await?;
+            let replaying = matches!(*lock(&self.conversation.core.input), Input::Held { .. });
             // The program survives a failed round or tool dispatch (the
             // built-in chat pcalls `models.loop` and returns to waiting), so
             // the run never fails and only the conversation can tell the
             // client.
             match event {
+                _ if replaying => {}
                 Event::ModelTurnFailed { section, .. } => self.conversation.report(
                     FailureKind::ModelTurnFailed,
                     format!("Model turn failed in agent `{section}`"),
@@ -473,17 +500,24 @@ impl RunRecorder for ConversationRecorder {
                 ),
                 _ => {}
             }
-            self.conversation.core.transcript.push(event, |entry| {
-                if let Some(channels) = lock(&self.conversation.core.channels).as_ref()
-                    && channels.events.receiver_count() > 0
-                {
-                    // No receiver means no client is attached; the transcript
-                    // already holds the entry, so a late client reads it there.
-                    let _ = channels.events.send(entry.clone());
-                }
-            });
+            self.conversation
+                .core
+                .transcript
+                .push(event, replaying, |entry| {
+                    if let Some(channels) = lock(&self.conversation.core.channels).as_ref()
+                        && channels.events.receiver_count() > 0
+                    {
+                        // No receiver means no client is attached; the transcript
+                        // already holds the entry, so a late client reads it there.
+                        let _ = channels.events.send(entry.clone());
+                    }
+                });
             Ok(())
         })
+    }
+
+    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.record_stop(run, stop)
     }
 
     fn end_run(
@@ -495,6 +529,36 @@ impl RunRecorder for ConversationRecorder {
     }
 }
 
+impl PartialEq for Conversation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.core, &other.core)
+    }
+}
+
+impl Eq for Conversation {}
+
+async fn reached(state: &watch::Sender<SessionState>, goal: impl Fn(SessionState) -> bool) {
+    let mut state = state.subscribe();
+    let _ = state.wait_for(|state| goal(*state)).await;
+}
+
+struct Ending<'a>(&'a Conversation);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+fn undelivered(dropped: usize) -> Option<String> {
+    match dropped {
+        0 => None,
+        1 => Some("1 message sent while the conversation resumed was not delivered".to_owned()),
+        _ => Some(format!(
+            "{dropped} messages sent while the conversation resumed were not delivered"
+        )),
+    }
+}
 /// Locks one of the core's slots. Every write is one store, so a poisoned
 /// lock still holds a usable value.
 fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {

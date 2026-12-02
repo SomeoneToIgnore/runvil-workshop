@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use harness_gateway_client::TokioTimer;
 use runvil::harness::{FindTextPrompt, MemoryRecorder, OfflineBroker, RunId};
-use runvil::{Error, Host, RunSetup};
+use runvil::{Error, Harness, Host, RunSetup};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use workshop_agents::{Conversation, Conversations, FailureKind, SessionEvent, SessionFailure};
+use workshop_agents::{Conversation, ConversationId, Conversations, SessionEvent, SessionFailure};
 
 pub(crate) const AGENT: &str = "fixture";
 pub(crate) const RECEIVES: &str = "return (tasks.receive())";
@@ -37,6 +37,16 @@ impl ConversationFixture {
     pub(crate) fn open(agent: &str) -> Self {
         let table = Conversations::new();
         let conversation = table.open(agent);
+        Self::from_conversation(table, conversation)
+    }
+
+    pub(crate) fn reopen(id: ConversationId, agent: &str) -> Self {
+        let table = Conversations::new();
+        let conversation = table.reopen(id, agent).expect("fresh id opens");
+        Self::from_conversation(table, conversation)
+    }
+
+    fn from_conversation(table: Conversations, conversation: Conversation) -> Self {
         let errors = conversation.subscribe_errors();
         let events = conversation.subscribe_events();
         Self {
@@ -58,15 +68,21 @@ impl ConversationFixture {
     pub(crate) fn start(&self, source: String) -> JoinHandle<()> {
         let (host, setup) = self.run_for(source);
         let conversation = self.conversation.clone();
-        tokio::spawn(async move { conversation.run(host, AGENT, setup).await })
+        tokio::spawn(async move {
+            conversation
+                .run_harness(async move {
+                    let prompt = host.parse(AGENT).map_err(|error| error.located_message())?;
+                    Ok((Harness::new(host, prompt, setup), std::future::ready(true)))
+                })
+                .await;
+        })
     }
 
     pub(crate) async fn run_to_end(&self, source: String) {
         Self::finish(self.start(source)).await;
     }
 
-    pub(crate) async fn start_until_waiting(&mut self, source: String) -> JoinHandle<()> {
-        let handle = self.start(source);
+    pub(crate) async fn wait_for_inbox(&mut self) {
         tokio::time::timeout(DEADLINE, async {
             while self.events.recv().await.expect("event channel open").event["kind"]
                 != "inbox_waiting"
@@ -74,6 +90,11 @@ impl ConversationFixture {
         })
         .await
         .expect("agent waits on its inbox in time");
+    }
+
+    pub(crate) async fn start_until_waiting(&mut self, source: String) -> JoinHandle<()> {
+        let handle = self.start(source);
+        self.wait_for_inbox().await;
         handle
     }
 
@@ -86,10 +107,6 @@ impl ConversationFixture {
 
     pub(crate) fn reports(&mut self) -> Vec<SessionFailure> {
         std::iter::from_fn(|| self.errors.try_recv().ok()).collect()
-    }
-
-    pub(crate) fn failure_kinds(&mut self) -> Vec<FailureKind> {
-        self.reports().into_iter().map(|r| r.kind).collect()
     }
 
     pub(crate) fn run_id(&self) -> RunId {

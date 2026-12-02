@@ -2,9 +2,7 @@
 // delegate: discovered agents render as launch buttons; an empty
 // discovery shows the empty note; clicking launches through the
 // delegate and disables the buttons until an error frees them; a launch
-// while the socket is down shows the local failure note; the list
-// re-renders on every discovery push; the unfinished conversations render
-// after the agents and a click resumes one. Run: node test/agent-menu.mjs
+// while the socket is down shows the local failure note. Run: node test/agent-menu.mjs
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -61,28 +59,16 @@ function check(name, condition) {
 // The scripted delegate: the AgentSessionService slice the menu reads.
 function makeDelegate(agents = []) {
   const changed = new Emitter();
-  const resumableChanged = new Emitter();
   const errors = new Emitter();
   return {
     agents,
     onDidChangeAgents: changed.event,
-    resumable: [],
-    onDidChangeResumable: resumableChanged.event,
-    resumed: [],
     onError: errors.event,
     launched: [],
     launchResult: true,
     launch(agent) {
       this.launched.push(agent);
       return this.launchResult;
-    },
-    resume(session) {
-      this.resumed.push(session);
-      return this.launchResult;
-    },
-    pushResumable(list) {
-      this.resumable = list;
-      resumableChanged.fire(list);
     },
     push(list) {
       this.agents = list;
@@ -109,8 +95,8 @@ await assertNoLeaks(lifecycle, () => {
     check(
       "the empty state has no lead text: the list opens the menu",
       menu.element.querySelector(".ws-agent-menu__lead") === null &&
-      menu.element.firstElementChild?.classList.contains("ws-agent-menu__list") === true &&
-      !menu.element.textContent.includes("Launch an agent"),
+        menu.element.firstElementChild?.classList.contains("ws-agent-menu__list") === true &&
+        !menu.element.textContent.includes("Launch an agent"),
     );
     delegate.push(["chat", "research"]);
     check(
@@ -126,6 +112,31 @@ await assertNoLeaks(lifecycle, () => {
       "a later push re-renders the complete snapshot",
       isDeepStrictEqual(buttonsOf(menu).map((button) => button.textContent), ["solo"]),
     );
+    const launcher = buttonsOf(menu)[0];
+    delegate.push(["solo"]);
+    check(
+      "a push of the same agents keeps the launcher buttons",
+      buttonsOf(menu)[0] === launcher,
+    );
+    menu.dispose();
+  }
+
+  {
+    const delegate = makeDelegate(["chat", "notes"]);
+    const menu = new AgentMenu(delegate);
+    document.body.appendChild(menu.element);
+    buttonsOf(menu)[1].focus();
+    delegate.push(["chat", "notes", "later"]);
+    const keptAgent = document.activeElement?.textContent === "notes";
+    buttonsOf(menu)[1].focus();
+    buttonsOf(menu)[1].click();
+    const keptWhileLaunching = menu.holdsFocus();
+    delegate.fail("refused");
+    check(
+      "a re-render keeps the focus on the same agent, and a launch and its refusal keep it on the agent pressed",
+      keptAgent && keptWhileLaunching && document.activeElement === buttonsOf(menu)[1],
+    );
+    menu.element.remove();
     menu.dispose();
   }
 
@@ -158,33 +169,6 @@ await assertNoLeaks(lifecycle, () => {
     menu.dispose();
   }
 
-  {
-    const delegate = makeDelegate(["chat"]);
-    const menu = new AgentMenu(delegate);
-    delegate.pushResumable([
-      { session: "c3d4", agent: "research", title: "What do the notes say?" },
-      { session: "a1b2", agent: "chat", title: "Hello" },
-    ]);
-    check(
-      "every unfinished conversation renders after the agents, in the pushed order, by its first message",
-      isDeepStrictEqual(buttonsOf(menu).map((button) => button.textContent), [
-        "chat",
-        "What do the notes say? (research)",
-        "Hello (chat)",
-      ]),
-    );
-    buttonsOf(menu)[1].click();
-    check(
-      "clicking an unfinished conversation resumes it rather than launching",
-      isDeepStrictEqual([delegate.resumed, delegate.launched], [["c3d4"], []]),
-    );
-    check(
-      "a sent resume disables the menu until the server answers",
-      buttonsOf(menu).every((button) => button.disabled),
-    );
-    menu.dispose();
-  }
-
   // --- A launch while the socket is down shows the local note --------------
 
   {
@@ -197,6 +181,23 @@ await assertNoLeaks(lifecycle, () => {
       "a failed send leaves the menu enabled for the retry",
       buttonsOf(menu).every((button) => !button.disabled),
     );
+    menu.dispose();
+  }
+
+  {
+    const delegate = makeDelegate(["chat", "research"]);
+    const menu = new AgentMenu(delegate);
+    document.body.appendChild(menu.element);
+    menu.fail("the agent could not resume");
+    menu.focus();
+    check(
+      "a failure shows its message as an alert, and focus lands on the first launcher",
+      errorOf(menu).textContent === "the agent could not resume" &&
+        errorOf(menu).getAttribute("role") === "alert" &&
+        document.activeElement === buttonsOf(menu)[0] &&
+        menu.holdsFocus(),
+    );
+    menu.element.remove();
     menu.dispose();
   }
 

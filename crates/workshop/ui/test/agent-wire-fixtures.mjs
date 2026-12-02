@@ -76,9 +76,13 @@ const CASES = [
   "attach",
   "cancel",
   "close",
+  "discard",
+  "discard_refused",
   "input_response",
   "launch",
+  "list",
   "resume",
+  "session_ended",
 ];
 check(
   "the fixture holds exactly the cases both suites pin",
@@ -131,6 +135,8 @@ const INBOUND = {
   agent_event_stamped: ["reply"],
   agent_delta_text: [],
   agent_delta_reasoning: [],
+  discard_refused: [],
+  session_ended: [],
 };
 const inbound = Object.entries(INBOUND).map(([name, optional]) => [name, fixture[name], optional]);
 inbound.push(["error (workshop-frames.json)", workshopFixture.error, ["id"]]);
@@ -295,9 +301,24 @@ await assertNoLeaks(lifecycle, async () => {
   resumer.connect();
   fakeSockets[2].open();
   resumer.resume(fixture.resume.session);
+  resumer.discard(fixture.discard.session);
+  resumer.list();
   check(
-    "a resume send matches its fixture entry",
-    isDeepStrictEqual(fakeSockets[2].sent, [fixture.resume]),
+    "resume, discard, and list sends match their fixture entries",
+    isDeepStrictEqual(fakeSockets[2].sent, [fixture.resume, fixture.discard, fixture.list]),
+  );
+  const refusals = [];
+  resumer.onDiscardRefused((refused) => refusals.push(refused));
+  fakeSockets[2].onmessage?.({ data: JSON.stringify(fixture.discard_refused) });
+  check(
+    "a discard_refused frame reaches its event with its session, message, and release",
+    isDeepStrictEqual(refusals, [
+      {
+        session: fixture.discard_refused.session,
+        message: fixture.discard_refused.message,
+        released: fixture.discard_refused.released,
+      },
+    ]),
   );
   resumer.dispose();
 });

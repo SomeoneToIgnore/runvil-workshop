@@ -43,14 +43,15 @@ impl Conversations {
 
     /// Opens a conversation running the agent `agent` under a fresh id,
     /// and holds it until its run ends or [`close`](Self::close) ends it.
-    /// Its run has not started: hand [`Conversation::run`] the run's
-    /// Harness.
+    /// Its run has not started: hand [`Conversation::run_harness`] the
+    /// run's Harness.
     #[must_use]
     pub fn open(&self, agent: impl Into<String>) -> Conversation {
         let conversation = Conversation::new(
             ConversationId::fresh(),
             agent.into(),
             Arc::downgrade(&self.table),
+            false,
         );
         lock(&self.table).insert(conversation.id().clone(), conversation.clone());
         conversation
@@ -65,7 +66,7 @@ impl Conversations {
         if table.contains_key(&id) {
             return None;
         }
-        let conversation = Conversation::new(id, agent.into(), Arc::downgrade(&self.table));
+        let conversation = Conversation::new(id, agent.into(), Arc::downgrade(&self.table), true);
         table.insert(conversation.id().clone(), conversation.clone());
         Some(conversation)
     }
@@ -76,13 +77,13 @@ impl Conversations {
         lock(&self.table).get(id).cloned()
     }
 
-    /// Ends the conversation with this id: it leaves the table at once,
-    /// and its run is dropped unended. Returns whether a conversation was
+    /// Ends the conversation with this id: its run is dropped unended, and
+    /// it leaves the table once it is. Returns whether a conversation was
     /// ended. A handle still held sees the state reach `Closed` once the
     /// run is dropped.
     #[must_use]
     pub fn close(&self, id: &ConversationId) -> bool {
-        let Some(conversation) = lock(&self.table).remove(id) else {
+        let Some(conversation) = self.get(id) else {
             return false;
         };
         conversation.close();

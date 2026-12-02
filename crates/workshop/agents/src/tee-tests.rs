@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use runvil::event::Event;
 use runvil::harness::{
-    MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, make_recorder_error,
+    MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, StopCheck, make_recorder_error,
 };
 use runvil::ids::Provenance;
 use runvil::{BoxFuture, Error, RunSeed, Timestamp};
@@ -166,6 +166,24 @@ async fn begin_run_hands_the_meta_on_unchanged_and_notes_the_run() {
         "the inner recorder receives the Harness's metadata as it was"
     );
     assert_eq!(conversation.run_id(), Some(run));
+}
+
+#[tokio::test]
+async fn each_stop_reaches_the_inner_recorder() {
+    let conversation = Conversations::new().open("echo");
+    let inner = Arc::new(MemoryRecorder::new());
+    let tee = conversation.recorder(inner.clone());
+    let run = tee.begin_run(meta()).await.unwrap();
+    let stop = StopAt {
+        after: 3,
+        check: 2,
+        at: StopCheck::Waiting,
+        reached: 1,
+    };
+
+    tee.record_stop(run, stop).await.unwrap();
+
+    assert_eq!(inner.stops(run), [stop]);
 }
 
 #[tokio::test]

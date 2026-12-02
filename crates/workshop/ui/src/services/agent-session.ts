@@ -49,8 +49,11 @@ export interface AgentSessionWire {
   readonly onEvent: Event<AgentEventFrame>;
   readonly onDelta: Event<AgentDeltaFrame>;
   readonly onError: Event<string>;
+  readonly onDiscardRefused: Event<{ readonly session: string; readonly message: string; readonly released: boolean }>;
+  readonly onReattachRefused: Event<string>;
   /** Fires when the socket drops; the socket reconnects on its own. */
   readonly onDisconnect: Event<void>;
+  readonly connection: number;
   launch(agent: string): boolean;
   /** Sends a resume of the listed conversation; false when the socket is down. */
   resume(session: string): boolean;
@@ -60,6 +63,9 @@ export interface AgentSessionWire {
   cancelTurn(): boolean;
   /** Releases the socket's hold on its conversation; false when the socket is down. */
   closeSession(): boolean;
+  discard(session: string): boolean;
+  list(): boolean;
+  forget(): void;
 }
 
 /** One call of a tool-call batch: its id, name, rendered arguments, bound tool, and vendor. */
@@ -264,6 +270,7 @@ export class AgentSessionService extends Disposable {
    */
   private unechoed = false;
   private dropped = false;
+  private runEnded = false;
 
   private readonly _onDidChangeAgents = this._register(new Emitter<readonly string[]>());
   /** Fires with every pushed agent list - a complete snapshot per connect. */
@@ -300,6 +307,8 @@ export class AgentSessionService extends Disposable {
   /** Fires with the new value whenever `reconnecting` really changes. */
   readonly onDidChangeReconnecting: Event<boolean> = this._onDidChangeReconnecting.event;
 
+  private readonly _onReattachRefused = this._register(new Emitter<string>());
+
   private readonly _onError = this._register(new Emitter<string>());
   /** Fires for every error folded into the transcript, message as shown. */
   readonly onError: Event<string> = this._onError.event;
@@ -329,6 +338,21 @@ export class AgentSessionService extends Disposable {
     this._register(wire.onEvent((frame) => this.foldEvent(frame)));
     this._register(wire.onDelta((frame) => this.foldDelta(frame)));
     this._register(wire.onError((message) => this.foldError(message, null)));
+    this._register(
+      wire.onReattachRefused((message) => {
+        this.foldError(message, null);
+        this.endRun();
+        this._onReattachRefused.fire(message);
+      }),
+    );
+    this._register(
+      wire.onDiscardRefused(({ message, released }) => {
+        if (released) {
+          this.foldError(message, null);
+          this.endRun();
+        }
+      }),
+    );
     this._register(wire.onDisconnect(() => this.setReconnecting(true)));
   }
 
@@ -401,6 +425,31 @@ export class AgentSessionService extends Disposable {
    */
   resume(session: string): boolean {
     return this.wire.resume(session);
+  }
+
+  discard(session: string): boolean {
+    return this.wire.discard(session);
+  }
+
+  list(): boolean {
+    return this.wire.list();
+  }
+
+  forget(): void {
+    this.wire.forget();
+    this.endRun();
+  }
+
+  get onDiscardRefused(): Event<{ readonly session: string; readonly message: string; readonly released: boolean }> {
+    return this.wire.onDiscardRefused;
+  }
+
+  get onReattachRefused(): Event<string> {
+    return this._onReattachRefused.event;
+  }
+
+  get connection(): number {
+    return this.wire.connection;
   }
 
   /**
@@ -479,7 +528,8 @@ export class AgentSessionService extends Disposable {
    */
   private acknowledge(frame: AgentSessionFrame): void {
     const changedSession =
-      this.acknowledged === null || this.acknowledged.session !== frame.session;
+      this.acknowledged === null || this.acknowledged.session !== frame.session || this.runEnded;
+    this.runEnded = false;
     this.acknowledged = frame;
     this.stopped = false;
     if (changedSession) {
@@ -524,18 +574,7 @@ export class AgentSessionService extends Disposable {
         return;
       }
       case "run_ended": {
-        // The run ended and takes no more messages: no thinking is still
-        // running, the latest batch's work is over, nothing is generating,
-        // and the cancel grace window is over.
-        const closed = this.closeThinking(null);
-        const ended = this.endBatch();
-        this.stopped = false;
-        this.batchStopped = false;
-        this.setLogWorking(false);
-        this.setStarted(false);
-        if (closed || ended) {
-          this._onDidChangeTranscript.fire();
-        }
+        this.endRun();
         return;
       }
       case "user_message": {
@@ -842,6 +881,22 @@ export class AgentSessionService extends Disposable {
       }
     }
     return -1;
+  }
+
+  private endRun(): void {
+    this.runEnded = true;
+    // The run ended and takes no more messages: no thinking is still
+    // running, the latest batch's work is over, nothing is generating,
+    // and the cancel grace window is over.
+    const closed = this.closeThinking(null);
+    const ended = this.endBatch();
+    this.stopped = false;
+    this.batchStopped = false;
+    this.setLogWorking(false);
+    this.setStarted(false);
+    if (closed || ended) {
+      this._onDidChangeTranscript.fire();
+    }
   }
 
   /** Sets `started`, firing only on a real change. */

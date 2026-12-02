@@ -209,13 +209,20 @@ globalThis.document = window.document;
 // The agent panel composes an AgentSocket on init; a scripted stand-in
 // that never opens keeps the panel inert - this test drives placement,
 // not the agent wire.
+const agentSockets = [];
 globalThis.WebSocket = class {
   static CONNECTING = 0;
   static OPEN = 1;
   static CLOSING = 2;
   static CLOSED = 3;
   readyState = 0;
-  send() {}
+  sent = [];
+  constructor() {
+    agentSockets.push(this);
+  }
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
   close() {}
 };
 
@@ -311,13 +318,13 @@ check(
 const paneHeader = agentPanel.group.element.querySelector(".ws-pane-header");
 const headerButtons = [...(paneHeader?.querySelectorAll(".ws-pane-header__button") ?? [])];
 check(
-  "the right group holds the pane header with three buttons in order",
+  "the right group holds the pane header with four buttons in order",
   headerButtons.map((button) => button.getAttribute("aria-label")).join("|") ===
-    "New Agent|More Actions...|Close",
+    "New Agent|Chat History|More Actions...|Close",
 );
 check(
   "every header button draws a codicon",
-  headerButtons.length === 3 && headerButtons.every((button) => button.querySelector("svg") !== null),
+  headerButtons.length === 4 && headerButtons.every((button) => button.querySelector("svg") !== null),
 );
 check(
   "the left group holds the header element too, which the stylesheet shows for the right zone only",
@@ -331,7 +338,7 @@ await flush();
 check("New Agent reuses the empty chat rather than opening another", dock.panels.length === 2);
 
 // More Actions opens the pane menu with the group's active chat as its target.
-headerButtons[1].click();
+headerButtons[2].click();
 const paneMenuLabels = () =>
   [...window.document.querySelectorAll(".ws-window-titlebar__popover")]
     .filter((popover) => !popover.hidden)
@@ -339,9 +346,8 @@ const paneMenuLabels = () =>
     .map((label) => label.textContent)
     .join("|");
 check(
-  `More Actions lists the two resume rows, Toggle Chat Pane, and the three close rows (got: ${paneMenuLabels()})`,
-  paneMenuLabels() ===
-    "Resume Conversation...|Continue Last Conversation|Toggle Chat Pane|Close Tab|Close Other Tabs|Close All Tabs",
+  `More Actions lists Toggle Chat Pane and the three close rows (got: ${paneMenuLabels()})`,
+  paneMenuLabels() === "Toggle Chat Pane|Close Tab|Close Other Tabs|Close All Tabs",
 );
 window.document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
 check("an outside press closes the pane menu", paneMenuLabels() === "");
@@ -856,9 +862,18 @@ check("isPanelType narrows registered names", isPanelType("editor") && !isPanelT
 // --- Closing the last chat tab hides the right zone ---------------------------------
 
 check("the right zone is showing before its last chat closes", groupOfZone("right")?.api.isVisible === true);
+for (const socket of agentSockets) {
+  socket.readyState = 1;
+  socket.onopen?.();
+  socket.onmessage?.({ data: JSON.stringify({ type: "agent_session", session: "s", agent: "chat" }) });
+}
 await Commands.execute("workbench.action.closeActiveEditor", { panelId: "agent" });
 await flush();
 check("the last chat tab is gone", dock.getPanel("agent") === undefined);
+check(
+  "closing the chat tab releases its conversation on its socket",
+  agentSockets.flatMap((socket) => socket.sent).filter((frame) => frame.type === "close").length === 1,
+);
 check(
   "closing the last chat tab hides the right zone, which stays alive and empty",
   groupOfZone("right") !== undefined &&
@@ -869,6 +884,317 @@ check(
   "the hidden right zone shows again when a chat opens",
   openInZone("agent", { instance: "again" }).group.api.isVisible === true,
 );
+const chatTabs = dock.panels.length;
+await Commands.execute("composer.showComposerHistory");
+await flush();
+await Commands.execute("composer.showComposerHistory");
+await flush();
+const histories = () => [...window.document.querySelectorAll(".ws-chat-history")];
+check(
+  "Show Chat History opens one history menu over the chats and no tab, pressed twice",
+  dock.panels.length === chatTabs &&
+    histories().length === 1 &&
+    histories()[0].textContent === "No matching agents",
+);
+const historyHeader = dock
+  .getPanel("agent:again")
+  ?.group.element.querySelector('.ws-pane-header__button[aria-label="Chat History"]');
+historyHeader?.click();
+await flush();
+check(
+  "the header's Chat History button closes the open history and keeps the focus",
+  histories().length === 0 && window.document.activeElement === historyHeader,
+);
+const againSocket = agentSockets.at(-1);
+againSocket.readyState = 1;
+againSocket.onopen?.();
+await Commands.execute("composer.showComposerHistory");
+await flush();
+check(
+  "the history opens at once with the chats the tab holds, before its fresh list arrives",
+  againSocket.sent.some((frame) => frame.type === "list") &&
+    histories().length === 1 &&
+    histories()[0].textContent === "No matching agents",
+);
+check(
+  "the history opens 12 px below its button and at least 12 px inside the window",
+  histories()[0].style.top === "12px" &&
+    histories()[0].style.left === "12px" &&
+    histories()[0].style.right === "auto",
+);
+const firstShown = histories()[0];
+againSocket.onmessage?.({
+  data: JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [{ session: "p1", agent: "chat", title: "Earlier chat" }],
+  }),
+});
+await flush();
+const pastRows = [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])];
+check(
+  "the history asks for a fresh list and shows the chats the server sends then, in the same menu",
+  againSocket.sent.some((frame) => frame.type === "list") &&
+    histories()[0] === firstShown &&
+    pastRows.map((row) => row.textContent).join("|") === "Earlier chatchat",
+);
+pastRows[0]?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
+[...window.document.querySelectorAll(".menu-item")].find((item) => item.textContent === "Delete")?.click();
+check(
+  "Delete in a past chat's menu asks the server to discard that chat",
+  againSocket.sent.some((frame) => frame.type === "discard" && frame.session === "p1"),
+);
+await Commands.execute("composer.showComposerHistory");
+await flush();
+check(
+  "the history leaves out a chat whose delete this tab sent until the server's list drops it",
+  histories()[0]?.textContent === "No matching agents",
+);
+window.document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
+againSocket.onmessage?.({
+  data: JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [{ session: "p2", agent: "chat", title: "Earlier chat" }],
+  }),
+});
+await flush();
+await Commands.execute("composer.showComposerHistory");
+await flush();
+histories()[0]
+  ?.querySelector(".menu-item")
+  ?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
+const rowMenuOpen = () =>
+  [...window.document.querySelectorAll(".menu-popup")].some(
+    (menu) => !menu.classList.contains("ws-chat-history"),
+  );
+const rowMenuBefore = rowMenuOpen();
+againSocket.onmessage?.({
+  data: JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [
+      { session: "p2", agent: "chat", title: "Earlier chat" },
+      { session: "p9", agent: "chat", title: "Later chat" },
+    ],
+  }),
+});
+await flush();
+check(
+  "a fresh list that arrives while a row's menu is open leaves that menu and the rows as they are",
+  rowMenuBefore &&
+    rowMenuOpen() &&
+    histories()[0]?.querySelectorAll(".menu-item").length === 1,
+);
+check(
+  "a row's menu opens 4 px below the pointer",
+  [...window.document.querySelectorAll(".menu-popup")].find(
+    (menu) => !menu.classList.contains("ws-chat-history"),
+  )?.style.top === "9px",
+);
+window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+await flush();
+const heldRows = [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])].map((row) => row.textContent);
+againSocket.onmessage?.({
+  data: JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [
+      { session: "p2", agent: "chat", title: "Earlier chat" },
+      { session: "p9", agent: "chat", title: "Later chat" },
+      { session: "p7", agent: "chat", title: "Newest chat" },
+    ],
+  }),
+});
+await flush();
+check(
+  "the open history shows the list held while a row's menu was open once that menu closes, and every later list after it",
+  !rowMenuOpen() &&
+    heldRows.join("|") === "Earlier chatchat|Later chatchat" &&
+    [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])].length === 3,
+);
+const rowsNow = () => [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])];
+rowsNow()[0]?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
+againSocket.onmessage?.({
+  data: JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [
+      { session: "p2", agent: "chat", title: "Earlier chat" },
+      { session: "p9", agent: "chat", title: "Later chat" },
+    ],
+  }),
+});
+await flush();
+const heldWhileOpen = rowMenuOpen() && rowsNow().length === 3;
+rowsNow()[1]?.focus();
+await flush();
+check(
+  "a focus move onto a history row that closes a row's menu keeps the focus on that row once the held list lands",
+  heldWhileOpen &&
+    !rowMenuOpen() &&
+    rowsNow().length === 2 &&
+    window.document.activeElement === rowsNow()[1],
+);
+rowsNow()[0]?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
+againSocket.onmessage?.({
+  data: JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [
+      { session: "p4", agent: "chat", title: "Fresh chat" },
+      { session: "p2", agent: "chat", title: "Earlier chat" },
+      { session: "p9", agent: "chat", title: "Later chat" },
+    ],
+  }),
+});
+await flush();
+const pressed = rowsNow()[1];
+pressed?.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
+await flush();
+const landedWhilePressed = !rowMenuOpen() && rowsNow().length === 3 && rowsNow().includes(pressed);
+pressed?.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true }));
+check(
+  "a held list that lands during a press on a history row keeps the pressed row's element",
+  landedWhilePressed && pressed?.isConnected === true,
+);
+const grabbed = rowsNow()[2];
+grabbed?.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
+againSocket.onmessage?.({
+  data: JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [
+      { session: "p6", agent: "chat", title: "Newer chat" },
+      { session: "p4", agent: "chat", title: "Fresh chat" },
+      { session: "p2", agent: "chat", title: "Earlier chat" },
+      { session: "p9", agent: "chat", title: "Later chat" },
+    ],
+  }),
+});
+await flush();
+const grabbedKept = rowsNow().length === 4 && rowsNow().includes(grabbed);
+grabbed?.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true }));
+check(
+  "a list that lands during a press on a history row with no row menu open keeps the pressed row's element",
+  grabbedKept && grabbed?.isConnected === true,
+);
+window.document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
+await flush();
+await Commands.execute("composer.showComposerHistory");
+await flush();
+againSocket.onmessage?.({
+  data: JSON.stringify({ type: "agents", agents: ["chat"], resumable: [] }),
+});
+await flush();
+const openBeforeHide = histories().length === 1;
+await Commands.execute("workbench.action.toggleAuxiliaryBar");
+await flush();
+check(
+  "hiding the chat pane closes the history over it",
+  openBeforeHide && histories().length === 0 && groupOfZone("right").api.isVisible === false,
+);
+const elsewhere = window.document.body.appendChild(window.document.createElement("button"));
+for (const [leave, away] of [
+  ["hiding the chat pane", () => Commands.execute("workbench.action.toggleAuxiliaryBar")],
+  [
+    "a press outside its button",
+    () =>
+      window.document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true })),
+  ],
+  ["a focus change", () => elsewhere.focus()],
+]) {
+  if (groupOfZone("right").api.isVisible !== true) {
+    await Commands.execute("workbench.action.toggleAuxiliaryBar");
+    await flush();
+  }
+  await Commands.execute("composer.showComposerHistory");
+  await flush();
+  await away();
+  await flush();
+  for (const socket of agentSockets) {
+    socket.onmessage?.({
+      data: JSON.stringify({
+        type: "agents",
+        agents: ["chat"],
+        resumable: [{ session: leave, agent: "chat", title: leave }],
+      }),
+    });
+  }
+  await flush();
+  check(`${leave} closes the history, and its fresh list does not reopen it`, histories().length === 0);
+}
+const chatCount = () => dock.panels.filter((panel) => panel.api.component === "agent").length;
+for (const frame of [
+  { type: "agent_session", session: "p5", agent: "chat" },
+  { type: "session_ended", session: "p5", message: "replay diverged" },
+  {
+    type: "agents",
+    agents: ["chat"],
+    resumable: [{ session: "p5", agent: "chat", title: "Diverged chat" }],
+  },
+]) {
+  againSocket.onmessage?.({ data: JSON.stringify(frame) });
+}
+await flush();
+const chatsBeforePick = chatCount();
+await Commands.execute("composer.showComposerHistory");
+await flush();
+check(
+  "the history marks the row of the chat a released tab still shows",
+  [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])].some(
+    (row) => row.classList.contains("menu-item--current") && row.textContent?.startsWith("Diverged chat"),
+  ),
+);
+[...(histories()[0]?.querySelectorAll(".menu-item") ?? [])]
+  .find((row) => row.textContent?.startsWith("Diverged chat"))
+  ?.click();
+await flush();
+check(
+  "picking a chat whose tab was released resumes it in that tab, so its draft stays",
+  dock.getPanel("agent:again") !== undefined &&
+    chatCount() === chatsBeforePick &&
+    againSocket.sent.at(-1)?.type === "resume" &&
+    againSocket.sent.at(-1)?.session === "p5",
+);
+againSocket.onmessage?.({
+  data: JSON.stringify({ type: "agent_session", session: "p5", agent: "chat" }),
+});
+await flush();
+await Commands.execute("composer.showComposerHistory");
+await flush();
+check(
+  "the history marks the row of the chat its tab holds",
+  [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])].some(
+    (row) => row.classList.contains("menu-item--current") && row.textContent?.startsWith("Diverged chat"),
+  ),
+);
+window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+await flush();
+elsewhere.focus();
+await Commands.execute("composer.showComposerHistory");
+await flush();
+const movedIn = histories()[0]?.contains(window.document.activeElement) === true;
+window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+await flush();
+check(
+  "Escape in a history the command opened returns the focus to where it was",
+  movedIn && histories().length === 0 && window.document.activeElement === elsewhere,
+);
+await Commands.execute("composer.showComposerHistory");
+await flush();
+elsewhere.disabled = true;
+window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+await flush();
+check(
+  "Escape gives the focus to the Chat History button when the element the command left can no longer take it",
+  histories().length === 0 &&
+    window.document.activeElement ===
+      window.document.querySelector(
+        '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
+      ),
+);
+elsewhere.disabled = false;
 
 if (failures.length > 0) {
   console.error(`workshop-zones: ${failures.length} failure(s)`);

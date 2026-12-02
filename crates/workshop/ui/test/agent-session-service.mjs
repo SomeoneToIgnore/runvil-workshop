@@ -64,6 +64,8 @@ function makeWire() {
     event: new Emitter(),
     delta: new Emitter(),
     error: new Emitter(),
+    reattachRefused: new Emitter(),
+    discardRefused: new Emitter(),
     disconnect: new Emitter(),
   };
   return {
@@ -73,6 +75,8 @@ function makeWire() {
     onEvent: emitters.event.event,
     onDelta: emitters.delta.event,
     onError: emitters.error.event,
+    onReattachRefused: emitters.reattachRefused.event,
+    onDiscardRefused: emitters.discardRefused.event,
     onDisconnect: emitters.disconnect.event,
     launched: [],
     responses: [],
@@ -117,6 +121,7 @@ function makeWire() {
           event: { kind: "awaiting_input", section: "chat", turn: 0, content: "" },
         }),
       error: (message) => emitters.error.fire(message),
+      reattachRefused: (message) => emitters.reattachRefused.fire(message),
     },
     disposeEmitters: () => {
       for (const emitter of Object.values(emitters)) emitter.dispose();
@@ -431,6 +436,26 @@ await assertNoLeaks(lifecycle, () => {
     check(
       "run_ended renders no item, and announces the ended thinking once",
       service.items.length === 2 && transcriptFires === 1,
+    );
+    service.dispose();
+  }
+
+  {
+    const wire = makeWire();
+    const clock = { now: 10 };
+    const service = new AgentSessionService(wire, () => clock.now);
+    wire.fire.session("s1");
+    wire.fire.awaiting();
+    service.respond("bye");
+    wire.fire.event("user_message", "bye");
+    wire.fire.event("tool_call", '[{"id":"call_1","name":"ask","arguments":{}}]', { reply: 0 });
+    clock.now = 40;
+    wire.fire.reattachRefused("the run could not be recorded");
+    check(
+      "a session the server ends settles the run as run_ended does: started off, the open tool-call batch over, the message folded in",
+      service.started === false &&
+        service.items.find((item) => item.kind === "tool-call")?.ended === true &&
+        service.items.at(-1).kind === "error",
     );
     service.dispose();
   }

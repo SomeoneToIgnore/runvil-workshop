@@ -174,5 +174,11 @@ async fn refusals_are_error_frames_and_the_socket_survives() {
             .is_some_and(|message| message.contains("invalid input_response")),
         "a shapeless input_response is refused, not fatal: {frame}"
     );
+
+    socket.send_json(&json!({ "type": "discard" })).await;
+    let frame = socket
+        .recv_until(Duration::from_secs(10), |frame| frame["type"] == "error")
+        .await;
+    assert_eq!(frame["message"], "discard frame without a session id");
     socket.close().await;
 }

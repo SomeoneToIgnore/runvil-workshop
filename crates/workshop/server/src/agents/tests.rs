@@ -2,10 +2,12 @@
 //! `mcp.json` reading, prompt finder, VFS tools, and delta streaming.
 
 use std::env::consts::{DLL_EXTENSION, DLL_PREFIX, DLL_SUFFIX};
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use harness_gateway_client::TokioTimer;
 use runvil::effect::Round;
@@ -13,16 +15,20 @@ use runvil::event::ReplyOrigin;
 use runvil::harness::{Delta, MemoryRecorder, OfflineBroker, PluginReport, PluginSource};
 use runvil::ids::RoundId;
 use runvil::vfs::{Origin, VfsError, VfsRef};
-use runvil::{Error, ErrorCode, ErrorFact, Host, PromptFinder, RunSetup};
+use runvil::{Error, ErrorCode, ErrorFact, Harness, Host, PromptFinder, RunSetup};
 use serde_json::json;
-use workshop_agents::{Conversations, DeltaKind, SessionState, load_agent};
+use workshop_agents::{ConversationId, Conversations, DeltaKind, SessionState, load_agent};
+use workshop_gateway::ResolvedGateway;
 use workshop_registry::Registry;
 use workshop_support::MountConfig;
 
 use super::{
-    PluginListing, PluginPacks, SHIPPED_PACKS, agent_finder, list_plugin_dir, live_pieces, mounted,
-    read_mcp_servers, resources, with_plugins,
+    AgentSessions, JournalFiles, PluginListing, PluginPacks, SHIPPED_PACKS, UNHELD_GRACE,
+    agent_finder, group, journal_files, list_plugin_dir, live_pieces, mounted, read_mcp_servers,
+    remove_journals, resources, with_plugins,
 };
+use crate::app::state_with_gateway;
+use crate::app::test_helpers::config_for;
 
 #[path = "bindings-tests.rs"]
 mod bindings;
@@ -127,7 +133,11 @@ async fn run_agent_on(
     )
     .vfs(vfs)
     .has_user(true);
-    tokio::time::timeout(Duration::from_secs(10), conversation.run(host, name, setup))
+    let made = async {
+        let prompt = host.parse(name).map_err(|error| error.located_message())?;
+        Ok((Harness::new(host, prompt, setup), async { true }))
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversation.run_harness(made))
         .await
         .expect("the run ends in time");
     assert_eq!(conversation.state(), SessionState::Closed);
@@ -781,4 +791,280 @@ fn duplicate_mount_points_keep_the_first_mount() {
     .expect("the filesystem is acquired");
 
     assert_eq!(fallback.read("/dup/only.txt"), Ok(b"second".to_vec()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conversation_no_socket_holds_closes_one_grace_after_its_last_hold_went_away() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sessions = sessions_in(dir.path());
+    let kept = sessions.inner.conversations.open("chat");
+    let dropped = sessions.inner.conversations.open("chat");
+
+    drop(sessions.attach(&kept));
+    drop(sessions.attach(&dropped));
+    tokio::time::sleep(UNHELD_GRACE / 2).await;
+    drop(sessions.attach(&kept));
+    tokio::time::sleep(UNHELD_GRACE * 3 / 4).await;
+
+    assert_eq!(
+        (kept.state(), dropped.state()),
+        (SessionState::Alive, SessionState::Closing)
+    );
+    tokio::time::sleep(UNHELD_GRACE / 2).await;
+    assert_eq!(kept.state(), SessionState::Closing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_on_an_ended_conversation_neither_keeps_nor_closes_the_one_reopened_under_its_id() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sessions = sessions_in(dir.path());
+    let old = sessions.inner.conversations.open("chat");
+    let stale = sessions.attach(&old);
+    old.run_harness(async { Err::<(Harness, std::future::Ready<bool>), _>("gone".to_owned()) })
+        .await;
+    let reopened = sessions
+        .inner
+        .conversations
+        .reopen(old.id().clone(), "chat")
+        .expect("the ended conversation's id opens again");
+    let fresh = sessions.attach(&reopened);
+    drop(stale);
+    tokio::time::sleep(UNHELD_GRACE * 2).await;
+    assert_eq!(
+        tokio::time::timeout(
+            UNHELD_GRACE,
+            sessions.discard(reopened.id().as_str(), Some(&old))
+        )
+        .await
+        .map(|discarded| discarded.map_err(|(refusal, stopped)| (refusal.to_string(), stopped))),
+        Ok(Err((
+            "the conversation is open in a chat tab; close that tab to delete it".to_owned(),
+            false
+        )))
+    );
+    assert_eq!(reopened.state(), SessionState::Alive);
+    drop(fresh);
+    tokio::time::sleep(UNHELD_GRACE * 2).await;
+
+    assert_eq!(reopened.state(), SessionState::Closing);
+}
+
+#[tokio::test]
+async fn a_discard_closes_a_running_conversation_no_socket_holds_and_removes_its_journal() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sessions = sessions_in(dir.path());
+    let conversation = sessions.inner.conversations.open("chat");
+    let journal = sessions.journal_path(conversation.id());
+    std::fs::create_dir_all(&sessions.inner.journals).expect("the journal directory is made");
+    std::fs::write(&journal, b"").expect("the journal file writes");
+    let running = tokio::spawn({
+        let conversation = conversation.clone();
+        async move {
+            conversation
+                .run_harness(std::future::pending::<
+                    Result<(Harness, std::future::Ready<bool>), String>,
+                >())
+                .await;
+        }
+    });
+
+    let discarded = tokio::time::timeout(
+        Duration::from_secs(10),
+        sessions.discard(conversation.id().as_str(), None),
+    )
+    .await
+    .map(|discarded| discarded.map_err(|(refusal, _)| refusal.to_string()));
+
+    assert_eq!(
+        (discarded, conversation.state(), journal.exists()),
+        (Ok(Ok(())), SessionState::Closed, false)
+    );
+    running.await.expect("the run's task joins");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_discard_of_a_conversation_whose_run_never_ends_waits_without_the_gate_and_gives_up_after_its_wait()
+ {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sessions = sessions_in(dir.path());
+    let stuck = sessions.inner.conversations.open("chat");
+    let discarding = tokio::spawn({
+        let sessions = sessions.clone();
+        let id = stuck.id().as_str().to_owned();
+        async move {
+            sessions
+                .discard(&id, None)
+                .await
+                .map_err(|(refusal, stopped)| (refusal.to_string(), stopped))
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let free_while_waiting = {
+        let _gate = sessions.inner.gate.lock().await;
+        !discarding.is_finished()
+    };
+    let refused = discarding.await.expect("the discard task ends");
+
+    assert_eq!(
+        (
+            free_while_waiting,
+            refused,
+            sessions.inner.gate.try_lock().is_ok()
+        ),
+        (
+            true,
+            Err((
+                "the conversation did not stop within 5 s; delete it again".to_owned(),
+                true
+            )),
+            true
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_of_a_closing_conversation_whose_run_never_ends_gives_up_after_its_wait() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sessions = sessions_in(dir.path());
+    let stuck = sessions.inner.conversations.open("chat");
+    stuck.close();
+
+    let reopened = tokio::time::timeout(
+        Duration::from_secs(10),
+        sessions.reopen(stuck.id().as_str()),
+    )
+    .await
+    .map(|reopened| reopened.map(drop).map_err(|refusal| refusal.to_string()));
+
+    assert_eq!(
+        reopened,
+        Ok(Err(
+            "the conversation did not stop within 5 s; open it again".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn journals_with_one_file_time_list_in_the_order_of_their_ids() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let mut ids = (0..8)
+        .map(|_| ConversationId::fresh().as_str().to_owned())
+        .collect::<Vec<_>>();
+    for id in &ids {
+        std::fs::File::create(dir.path().join(format!("{id}.db")))
+            .and_then(|file| file.set_modified(stamp))
+            .expect("the journal is made with its time");
+    }
+    ids.sort();
+
+    let listed = journal_files(dir.path())
+        .iter()
+        .map(|files| files.id.as_str().to_owned())
+        .collect::<Vec<_>>();
+
+    assert_eq!(listed, ids);
+}
+
+#[tokio::test]
+async fn a_list_read_of_a_journal_removed_since_the_scan_creates_no_file() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sessions = sessions_in(dir.path());
+    std::fs::create_dir_all(&sessions.inner.journals).expect("the journal directory is made");
+    let id = ConversationId::fresh();
+    let path = sessions.journal_path(&id);
+    let files = JournalFiles {
+        id,
+        touched: SystemTime::now(),
+        size: 0,
+        has_db: true,
+        unreadable: false,
+        paths: Vec::from([path.clone()]),
+    };
+
+    let entry = sessions.entry_of(&files).await;
+
+    assert_eq!((entry.is_none(), path.exists()), (true, false));
+}
+
+#[test]
+fn a_journal_whose_database_cannot_be_read_is_unreadable_and_lists_its_database_first() {
+    let id = ConversationId::fresh();
+    let found = group(
+        [
+            (
+                OsString::from(format!("{id}.db-wal")),
+                PathBuf::from("wal"),
+                Ok((SystemTime::UNIX_EPOCH, 1)),
+            ),
+            (
+                OsString::from(format!("{id}.db")),
+                PathBuf::from("db"),
+                Err(io::Error::other("the stat failed")),
+            ),
+        ]
+        .into_iter(),
+    );
+
+    assert_eq!(
+        found
+            .iter()
+            .map(|files| (files.has_db, files.unreadable, files.paths.clone()))
+            .collect::<Vec<_>>(),
+        [(
+            true,
+            true,
+            Vec::from([PathBuf::from("db"), PathBuf::from("wal")])
+        )]
+    );
+}
+
+#[test]
+fn a_journal_whose_database_cannot_be_removed_keeps_its_side_files() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let id = ConversationId::fresh();
+    let database = dir.path().join(format!("{id}.db"));
+    std::fs::create_dir(&database).expect("the database stand-in is made");
+    std::fs::write(database.join("inside"), b"x").expect("the stand-in holds a file");
+    let wal = dir.path().join(format!("{id}.db-wal"));
+    std::fs::write(&wal, b"frames").expect("the side file writes");
+
+    remove_journals(&journal_files(dir.path()));
+
+    assert_eq!((database.exists(), wal.exists()), (true, true));
+}
+
+#[tokio::test]
+async fn a_discard_whose_journal_cannot_be_removed_is_refused() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sessions = sessions_in(dir.path());
+    let id = ConversationId::fresh();
+    let database = sessions.journal_path(&id);
+    std::fs::create_dir_all(&database).expect("the database stand-in is made");
+    std::fs::write(database.join("inside"), b"x").expect("the stand-in holds a file");
+
+    let refused = sessions
+        .discard(id.as_str(), None)
+        .await
+        .map_err(|(refusal, stopped)| (refusal.to_string(), stopped));
+
+    assert_eq!(
+        (refused, database.exists()),
+        (
+            Err((
+                "the conversation's journal could not be removed".to_owned(),
+                false
+            )),
+            true
+        )
+    );
+}
+
+fn sessions_in(dir: &Path) -> AgentSessions {
+    let config = config_for("http://127.0.0.1:1", dir);
+    let gateway = ResolvedGateway::from_config(&config.gateway);
+    state_with_gateway(&config, &gateway)
+        .expect("state builds in tests")
+        .agents()
 }

@@ -21,12 +21,11 @@
 //! `{"type":"close"}` releases the socket's hold on the attached
 //! conversation, as closing its tab does, and the conversation ends in
 //! this process once no socket holds it: its run stays open in its
-//! journal, so the conversation is listed and resumes later. Frames already in flight
-//! from the canceled round may still arrive after the cancel: a defined
-//! grace window, never a protocol violation. The canceled round never
-//! settles, so the SPA drops its pending chunks once a later round
-//! settles. The five client requests parse as [`SessionRequest`]; the
-//! operator's message, `input_response`, stays in `workshop-protocol`.
+//! journal, so the conversation is listed and resumes later.
+//! Frames already in flight from the canceled round may still arrive
+//! after the cancel: a defined grace window, never a protocol violation.
+//! The canceled round never settles, so the SPA drops its pending chunks
+//! once a later round settles.
 //!
 //! A session-level failure is pushed as an id-less
 //! [`ErrorFrame`](workshop_protocol::ErrorFrame): a model round that
@@ -53,8 +52,6 @@ use runvil::metrics::{CallMetrics, ToolCallEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A session request the client sends: `launch`, `attach`, `resume`,
-/// `cancel`, or `close`.
 /// Fields beyond the ones a variant names are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -82,6 +79,10 @@ pub(super) enum SessionRequest {
     /// conversation, which ends in this process once no socket holds it;
     /// its run stays open in its journal.
     Close,
+    Discard {
+        session: String,
+    },
+    List,
 }
 
 /// Why an inbound frame is not a [`SessionRequest`]. Each variant renders
@@ -98,11 +99,13 @@ pub(super) enum RequestRefusal {
     /// A `resume` frame whose `session` is absent or not a string.
     #[error("resume frame without a session id")]
     ResumeWithoutSession,
+    #[error("discard frame without a session id")]
+    DiscardWithoutSession,
     /// A frame whose `type` names no request. The socket routes
     /// `input_response` before parsing, so the text lists it too.
     #[error(
         "unknown frame type; expected \"launch\", \"attach\", \"resume\", \
-         \"input_response\", \"cancel\", or \"close\""
+         \"input_response\", \"cancel\", \"close\", \"discard\", or \"list\""
     )]
     UnknownType,
 }
@@ -118,7 +121,8 @@ impl SessionRequest {
             Some("launch") => RequestRefusal::LaunchWithoutAgent,
             Some("attach") => RequestRefusal::AttachWithoutSession,
             Some("resume") => RequestRefusal::ResumeWithoutSession,
-            Some("cancel" | "close") => RequestRefusal::UnknownType,
+            Some("discard") => RequestRefusal::DiscardWithoutSession,
+            Some("cancel" | "close" | "list") => RequestRefusal::UnknownType,
             _ => return Err(RequestRefusal::UnknownType),
         };
         Self::deserialize(frame).map_err(|_| refusal)
@@ -175,6 +179,46 @@ impl ResumableConversation {
             session,
             agent,
             title,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct DiscardRefusedFrame {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    session: String,
+    message: String,
+    released: bool,
+}
+
+impl DiscardRefusedFrame {
+    #[must_use]
+    pub(super) fn new(session: String, message: String, released: bool) -> Self {
+        Self {
+            kind: "discard_refused",
+            session,
+            message,
+            released,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct SessionEndedFrame {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    session: String,
+    message: String,
+}
+
+impl SessionEndedFrame {
+    #[must_use]
+    pub(super) fn new(session: String, message: String) -> Self {
+        Self {
+            kind: "session_ended",
+            session,
+            message,
         }
     }
 }

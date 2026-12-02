@@ -191,6 +191,74 @@ dropdown.show(trigger, [
     "one menu at a time",
     window.document.querySelectorAll(".menu-popup").length === 1,
   );
+
+  const three = (prefix) =>
+    ["a", "b", "c"].map((name) => ({ label: `${prefix}${name}`, onClick: () => undefined }));
+  dropdown.show(trigger, three("old-"));
+  const shown = menuEl();
+  itemsOf(shown)[1]?.focus();
+  shown.scrollTop = 7;
+  dropdown.update(three("new-"));
+  check(
+    "updating an open menu replaces its rows in place, keeping the focused row and the scroll",
+    menuEl() === shown &&
+      itemsOf(shown).map((item) => item.textContent).join("|") === "new-a|new-b|new-c" &&
+      window.document.activeElement === itemsOf(shown)[1] &&
+      shown.scrollTop === 7,
+  );
+  dropdown.close();
+
+  const keyed = (names) =>
+    names.map((name) => ({ label: name, key: name, onClick: () => undefined }));
+  dropdown.show(trigger, keyed(["a", "b", "c"]));
+  const focusedRow = itemsOf(menuEl())[1];
+  focusedRow?.focus();
+  const scrolled = [];
+  window.HTMLElement.prototype.scrollIntoView = function (options) {
+    scrolled.push([this.textContent, options?.block]);
+  };
+  dropdown.update(keyed(["new", "a", "b", "c"]));
+  delete window.HTMLElement.prototype.scrollIntoView;
+  check(
+    "an update keeps the element and the focus of the unchanged row with the same key when rows are inserted above it, and brings that row into view",
+    window.document.activeElement === focusedRow &&
+      focusedRow?.textContent === "b" &&
+      JSON.stringify(scrolled) === JSON.stringify([["b", "nearest"]]),
+  );
+  dropdown.close();
+
+  const clicked = [];
+  const tagged = (names, tag) =>
+    names.map((name) => ({ label: name, key: name, onClick: () => clicked.push(`${tag}:${name}`) }));
+  dropdown.show(trigger, tagged(["a", "b", "c"], "old"));
+  const moved = itemsOf(menuEl())[2];
+  moved?.focus();
+  dropdown.update(tagged(["c", "a", "b"], "new"));
+  const keptMoved = itemsOf(menuEl())[0] === moved && window.document.activeElement === moved;
+  moved?.click();
+  check(
+    "an update that moves the focused unchanged row keeps its element and the focus, and its click runs the new item's action",
+    keptMoved && JSON.stringify(clicked) === JSON.stringify(["new:c"]),
+  );
+
+  dropdown.show(trigger, [{ label: "Only", onClick: () => undefined }], { x: 10, y: 10 });
+  const pointed = menuEl();
+  dropdown.show(trigger, [{ label: "Only", onClick: () => undefined }], { x: 30, y: 40 });
+  check(
+    "showing a point menu again from the same trigger opens it anew at the new point",
+    pointed?.isConnected === false &&
+      menuEl()?.style.left === "30px" &&
+      menuEl()?.style.top === "40px",
+  );
+  const atPoint = menuEl();
+  window.dispatchEvent(new window.Event("resize"));
+  check(
+    "a menu opened at a point closes when the window resizes and gives the focus it held back to its trigger",
+    atPoint?.isConnected === false &&
+      dropdown.isOpen === false &&
+      window.document.activeElement === trigger,
+  );
+  dropdown.close();
 }
 
 // --- The composer skin: check-only selection, descriptions, placement --------
@@ -253,6 +321,73 @@ dropdown.show(trigger, [
 }
 
 {
+  const anchored = window.document.createElement("button");
+  anchored.type = "button";
+  window.document.body.appendChild(anchored);
+  let right = 0;
+  anchored.getBoundingClientRect = () => ({
+    x: right - 30, y: 20, left: right - 30, right, top: 20, bottom: 44, width: 30, height: 24, toJSON: () => ({}),
+  });
+  const width = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "offsetWidth");
+  Object.defineProperty(window.HTMLElement.prototype, "offsetWidth", {
+    configurable: true,
+    get() {
+      return this.classList.contains("ws-test-wide") ? 258 : 0;
+    },
+  });
+  const innerWidth = window.innerWidth;
+  const placed = (viewport, edge, options = {}) => {
+    window.innerWidth = viewport;
+    right = edge;
+    const probe = new DropdownMenu();
+    probe.show(anchored, [{ label: "Only", onClick: () => undefined }], undefined, {
+      className: "ws-test-wide",
+      ...options,
+    });
+    const menu = [...window.document.querySelectorAll(".ws-test-wide")].at(-1);
+    const edges = [menu?.style.left, menu?.style.right];
+    probe.dispose();
+    return edges;
+  };
+  const roomy = placed(400, 380);
+  const narrow = placed(220, 160);
+  const after = { from: "right", offsetX: 3, inset: 12 };
+  const shifted = placed(400, 380, after);
+  const spare = placed(1000, 80, after);
+  const squeezed = placed(220, 160, after);
+  window.innerWidth = 1000;
+  right = 980;
+  const following = new DropdownMenu();
+  following.show(anchored, [{ label: "Only", onClick: () => undefined }], undefined, {
+    className: "ws-test-wide",
+    ...after,
+  });
+  const followed = [...window.document.querySelectorAll(".ws-test-wide")].at(-1);
+  const beforeResize = followed?.style.left;
+  window.innerWidth = 600;
+  right = 580;
+  window.dispatchEvent(new window.Event("resize"));
+  const afterResize = followed?.style.left;
+  following.dispose();
+  window.innerWidth = innerWidth;
+  Object.defineProperty(window.HTMLElement.prototype, "offsetWidth", width);
+  anchored.remove();
+  check(
+    "a menu that would overflow the right edge lines its right edge up with the trigger's, and never starts left of 4px",
+    JSON.stringify([roomy, narrow]) === JSON.stringify([["122px", "auto"], ["4px", "auto"]]),
+  );
+  check(
+    "a menu that starts past the trigger's right edge shifts to stay its inset inside the window",
+    JSON.stringify([shifted, spare, squeezed]) ===
+      JSON.stringify([["130px", "auto"], ["83px", "auto"], ["12px", "auto"]]),
+  );
+  check(
+    "an open menu follows its trigger when the window resizes",
+    JSON.stringify([beforeResize, afterResize]) === JSON.stringify(["730px", "330px"]),
+  );
+}
+
+{
   // The plain skin is untouched: the text check, no composer classes.
   const plain = new DropdownMenu();
   plain.show(trigger, [{ label: "One", selected: true, onClick: () => undefined }]);
@@ -265,9 +400,120 @@ dropdown.show(trigger, [
   plain.dispose();
 }
 
+{
+  const rows = new DropdownMenu();
+  const anchor = window.document.createElement("button");
+  window.document.body.appendChild(anchor);
+  const opened = [];
+  rows.show(anchor, [
+    {
+      label: "Row",
+      title: "Row tip",
+      onClick: () => undefined,
+      onContextMenu: (row, point) => opened.push([row, point.x, point.y]),
+    },
+  ]);
+  const [row] = itemsOf(window.document.querySelector(`#${anchor.getAttribute("aria-controls")}`));
+  row?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 7, clientY: 9 }));
+  row?.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, key: "F10", shiftKey: true }));
+  check(
+    "a row shows its title and hands a right click and Shift+F10 to its context callback",
+    row?.title === "Row tip" &&
+      opened.length === 2 &&
+      opened[0][0] === row &&
+      opened[0][1] === 7 &&
+      opened[0][2] === 9 &&
+      opened[1][0] === row,
+  );
+  rows.dispose();
+  anchor.remove();
+}
+
+{
+  const keyed = new DropdownMenu();
+  const anchor = window.document.createElement("button");
+  window.document.body.appendChild(anchor);
+  keyed.show(anchor, [{ label: "First", onClick: () => undefined }]);
+  const focused = window.document.activeElement;
+  const press = new window.MouseEvent("mousedown", { bubbles: true, cancelable: true });
+  anchor.dispatchEvent(press);
+  const tab = new window.KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Tab" });
+  focused?.dispatchEvent(tab);
+  const backward = new window.KeyboardEvent("keydown", {
+    bubbles: true,
+    cancelable: true,
+    key: "Tab",
+    shiftKey: true,
+  });
+  focused?.dispatchEvent(backward);
+  check(
+    "a press on the trigger keeps the focus in the menu, and Tab in a menu is canceled and leaves the menu open with its focus, and Shift+Tab is not, as Cursor's menus do",
+    press.defaultPrevented &&
+      keyed.isOpen &&
+      tab.defaultPrevented &&
+      !backward.defaultPrevented &&
+      window.document.activeElement === focused,
+  );
+  keyed.dispose();
+  anchor.remove();
+  const panel = window.document.createElement("div");
+  window.document.body.appendChild(panel);
+  keyed.show(panel, [{ label: "First", onClick: () => undefined }]);
+  const inPanel = new window.MouseEvent("mousedown", { bubbles: true, cancelable: true });
+  panel.dispatchEvent(inPanel);
+  check("a press on a trigger that is no button is left alone", keyed.isOpen && !inPanel.defaultPrevented);
+  keyed.dispose();
+  panel.remove();
+}
+
+{
+  const outer = new DropdownMenu();
+  const inner = new DropdownMenu();
+  const outerAnchor = window.document.createElement("button");
+  const elsewhere = window.document.createElement("button");
+  window.document.body.append(outerAnchor, elsewhere);
+  outer.show(
+    outerAnchor,
+    [
+      { label: "Row", onClick: () => undefined },
+      { label: "Other", onClick: () => undefined },
+    ],
+    undefined,
+    { label: "Outer menu" },
+  );
+  const outerPopup = window.document.querySelector(`#${outerAnchor.getAttribute("aria-controls")}`);
+  const [row, other] = itemsOf(outerPopup);
+  inner.show(row, [{ label: "Inner", onClick: () => undefined }], { x: 1, y: 1 });
+  const innerPopup = window.document.querySelector(`#${row.getAttribute("aria-controls")}`);
+  innerPopup?.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true }));
+  const pressInChild = outer.isOpen && inner.isOpen && innerPopup?.id !== outerPopup?.id;
+  window.document.activeElement?.dispatchEvent(
+    new window.KeyboardEvent("keydown", { bubbles: true, key: "Escape" }),
+  );
+  const escapeInChild = outer.isOpen && !inner.isOpen && window.document.activeElement === row;
+  inner.show(row, [{ label: "Inner", onClick: () => undefined }], { x: 1, y: 1 });
+  other.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true }));
+  other.focus();
+  const pressInParent = outer.isOpen && !inner.isOpen;
+  elsewhere.focus();
+  check(
+    "a menu opened from inside another keeps it open, has its own id, and closes alone on Escape or a press in the other",
+    pressInChild && escapeInChild && pressInParent,
+  );
+  check(
+    "a menu takes the label it is given and closes once the focus leaves it",
+    outerPopup?.getAttribute("aria-label") === "Outer menu" && !outer.isOpen,
+  );
+  outer.dispose();
+  inner.dispose();
+  outerAnchor.remove();
+  elsewhere.remove();
+}
+
 // --- dispose() closes the open menu ------------------------------------------
 
 {
+  dropdown.show(otherTrigger, [{ label: "Other", onClick: () => undefined }]);
   check("a menu is open before dispose", menuEl() !== null);
   dropdown.dispose();
   check("dispose closes the open menu", menuEl() === null);

@@ -38,8 +38,10 @@ import {
   type AgentEventFrame,
   type AgentSessionFrame,
   type AttachFrame,
+  type DiscardFrame,
   type InputResponseFrame,
   type LaunchFrame,
+  type ListFrame,
   type ResumableConversation,
   type ResumeFrame,
   narrowFrame,
@@ -100,6 +102,21 @@ export class AgentSocket extends Disposable {
   /** Fires for every server error frame, message as sent. */
   readonly onError: Event<string> = this._onError.event;
 
+  private readonly _onDiscardRefused = this._register(
+    new Emitter<{ readonly session: string; readonly message: string; readonly released: boolean }>(),
+  );
+  readonly onDiscardRefused: Event<{ readonly session: string; readonly message: string; readonly released: boolean }> =
+    this._onDiscardRefused.event;
+
+  private connections = 0;
+
+  private reattaching = false;
+
+  private ended = false;
+
+  private readonly _onReattachRefused = this._register(new Emitter<string>());
+  readonly onReattachRefused: Event<string> = this._onReattachRefused.event;
+
   private readonly _onDisconnect = this._register(new Emitter<void>());
   /** Fires when the socket disconnects; a reconnect is already scheduled. */
   readonly onDisconnect: Event<void> = this._onDisconnect.event;
@@ -130,15 +147,18 @@ export class AgentSocket extends Disposable {
     const socket = new WebSocket(this.url);
     this.socket = socket;
     socket.onopen = () => {
+      this.connections += 1;
       this.backoff.reset();
       // Sessions outlive sockets: a fresh connection reattaches to the
       // acknowledged session. The replay from index zero that follows is
       // deduplicated by the event cursor.
-      if (this.acknowledged) {
+      this.reattaching = false;
+      if (this.acknowledged && !this.ended) {
+        this.reattaching = true;
         this.sendFrame({
-          type: "attach",
+          type: "resume",
           session: this.acknowledged.session,
-        } satisfies AttachFrame);
+        } satisfies ResumeFrame);
       }
     };
     socket.onerror = () => {
@@ -175,7 +195,16 @@ export class AgentSocket extends Disposable {
    * down.
    */
   resume(session: string): boolean {
-    return this.sendFrame({ type: "resume", session } satisfies ResumeFrame);
+    const renewing = this.ended && this.acknowledged?.session === session;
+    if (renewing) {
+      this.ended = false;
+      this.nextIndex = 0;
+    }
+    const sent = this.sendFrame({ type: "resume", session } satisfies ResumeFrame);
+    if (renewing) {
+      this.reattaching = sent;
+    }
+    return sent;
   }
 
   /**
@@ -184,7 +213,10 @@ export class AgentSocket extends Disposable {
    * steers its running turn.
    */
   respond(text: string): boolean {
-    return this.sendFrame({ type: "input_response", text } satisfies InputResponseFrame);
+    return (
+      !this.reattaching &&
+      this.sendFrame({ type: "input_response", text } satisfies InputResponseFrame)
+    );
   }
 
   /**
@@ -193,7 +225,7 @@ export class AgentSocket extends Disposable {
    * its own view. False when the socket is down.
    */
   cancelTurn(): boolean {
-    return this.sendFrame({ type: "cancel" } satisfies AgentCancelFrame);
+    return !this.reattaching && this.sendFrame({ type: "cancel" } satisfies AgentCancelFrame);
   }
 
   /**
@@ -203,6 +235,22 @@ export class AgentSocket extends Disposable {
    */
   closeSession(): boolean {
     return this.sendFrame({ type: "close" } satisfies AgentCloseFrame);
+  }
+
+  discard(session: string): boolean {
+    return this.sendFrame({ type: "discard", session } satisfies DiscardFrame);
+  }
+
+  list(): boolean {
+    return this.sendFrame({ type: "list" } satisfies ListFrame);
+  }
+
+  forget(): void {
+    this.ended = true;
+  }
+
+  get connection(): number {
+    return this.connections;
   }
 
   /** Sends one JSON frame; false when the socket is down or the send threw. */
@@ -249,6 +297,8 @@ export class AgentSocket extends Disposable {
         if (this.acknowledged !== null && this.acknowledged.session !== frame.session) {
           this.nextIndex = 0;
         }
+        this.ended = false;
+        this.reattaching = false;
         this.acknowledged = frame;
         this._onSession.fire(frame);
         return;
@@ -259,13 +309,41 @@ export class AgentSocket extends Disposable {
           return;
         }
         this.nextIndex = frame.index + 1;
+        if (frame.event.kind === "run_ended") {
+          this.ended = true;
+        }
         this._onEvent.fire(frame);
         return;
       case "agent_delta":
         this._onDelta.fire(frame);
         return;
       case "error":
+        if (this.reattaching) {
+          this.reattaching = false;
+          if (!this.ended) {
+            this.ended = true;
+            this._onReattachRefused.fire(frame.message);
+          }
+          return;
+        }
         this._onError.fire(frame.message !== "" ? frame.message : "the agent session failed");
+        return;
+      case "session_ended":
+        if (frame.session === this.acknowledged?.session) {
+          this.reattaching = false;
+          this.ended = true;
+          this._onReattachRefused.fire(frame.message);
+        }
+        return;
+      case "discard_refused":
+        if (frame.released && frame.session === this.acknowledged?.session) {
+          this.ended = true;
+        }
+        this._onDiscardRefused.fire({
+          session: frame.session,
+          message: frame.message,
+          released: frame.released,
+        });
         return;
     }
   }

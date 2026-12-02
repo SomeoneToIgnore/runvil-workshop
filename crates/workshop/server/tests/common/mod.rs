@@ -431,7 +431,9 @@ pub(crate) async fn launch(socket: &mut JsonSocket, agent: &str) -> String {
     socket
         .send_json(&json!({ "type": "launch", "agent": agent }))
         .await;
-    let frame = socket.recv_json().await;
+    let frame = socket
+        .recv_until(RECV_TIMEOUT, |frame| frame["type"] != "agents")
+        .await;
     assert_eq!(
         frame["type"], "agent_session",
         "launch acknowledged: {frame}"

@@ -29,7 +29,12 @@ impl Transcript {
 
     /// Stamps `event` with the next index and its round, runs `on_push`
     /// with the stamped entry under the lock, and appends it.
-    pub(crate) fn push<R>(&self, event: &Event, on_push: impl FnOnce(&SessionEvent) -> R) -> R {
+    pub(crate) fn push<R>(
+        &self,
+        event: &Event,
+        replayed: bool,
+        on_push: impl FnOnce(&SessionEvent) -> R,
+    ) -> R {
         // The run serialized this same event for its recorder a moment
         // ago, so this cannot fail; `Null` keeps the index sequence whole
         // if it ever did.
@@ -44,6 +49,7 @@ impl Transcript {
                 _ => None,
             },
             event: payload,
+            replayed,
         };
         let result = on_push(&stamped);
         events.push(stamped);

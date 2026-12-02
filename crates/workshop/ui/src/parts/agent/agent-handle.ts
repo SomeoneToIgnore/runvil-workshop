@@ -8,6 +8,7 @@
 // exist yet.
 
 import type { IContentRenderer } from "dockview";
+import type { ResumableConversation } from "../../services/protocol";
 
 import { resolvePanelContent } from "@workshop/platform/panel-registry";
 
@@ -27,8 +28,16 @@ export interface AgentPanelHandle {
   openModeMenu(): void;
   /** Opens the model menu. */
   openModelMenu(): void;
-  /** The id of the conversation the panel holds, or null before one is acknowledged. */
   sessionId(): string | null;
+  lastSession(): string | null;
+  retry(): void;
+  closeConversation(): void;
+  chats(): readonly ResumableConversation[];
+  listChats(): Promise<readonly ResumableConversation[]>;
+  watchChats(listener: (chats: readonly ResumableConversation[]) => void): { dispose(): void };
+  discardChat(session: string): boolean;
+  isListed(session: string): boolean;
+  deleteConversation(): boolean;
 }
 
 const HANDLE_METHODS = [
@@ -40,6 +49,15 @@ const HANDLE_METHODS = [
   "openModeMenu",
   "openModelMenu",
   "sessionId",
+  "lastSession",
+  "retry",
+  "closeConversation",
+  "chats",
+  "listChats",
+  "watchChats",
+  "discardChat",
+  "isListed",
+  "deleteConversation",
 ] as const;
 
 /** The agent panel handle behind a dock panel's content renderer, or null while its chunk is loading. */

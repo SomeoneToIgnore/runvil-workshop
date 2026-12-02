@@ -1,31 +1,17 @@
 // The agent-session surface as a Dockview panel: one socket, one
 // session, one panel - the modal design. The panel composes the wire
 // (AgentSocket), the state (AgentSessionService), and the session view.
-// Closing the panel releases its hold on its conversation, which ends on
-// the server once no other tab or client holds it and leaves the run open
-// in its journal, then disposes the tree and closes its socket.
-// Every new panel gets a fresh socket and therefore a fresh server
-// session, unless its params open it to resume one: `resume: "pick"`
-// shows the agent menu with the unfinished conversations in place of the
-// session until one is chosen, `resume: "last"` resumes the newest, or
-// launches as a new panel does when there is none, and `session` resumes
-// that conversation when the server lists it, which is how a restored
-// layout brings each tab's conversation back. Once a session is
-// acknowledged, the params hold its id and no `resume`. A conversation
-// that another tab already holds is revealed there, and the panel that
-// would have opened it a second time closes. The panel is also the handle
-// the agent commands act through (agent-handle.ts): focus the composer,
-// stop the turn, open the mode and model menus, answer whether the chat
-// is empty enough to reuse, and name the conversation it holds.
 
 import type { GroupPanelPartInitParameters } from "dockview";
-import { toDisposable } from "@workshop/platform/lifecycle";
+import { getServiceOrNull } from "@workshop/platform/service-registry";
 import { WorkshopPart } from "@workshop/platform/workshop-part";
 import { AgentSessionService } from "../../services/agent-session";
 import { AgentSocket } from "../../services/agent-socket";
 import type { ModelService } from "../../services/model-service";
+import type { ResumableConversation } from "../../services/protocol";
 import type { SpeechCaptureService } from "../../services/speech-capture";
 import type { SttStatus } from "../../services/stt-status";
+import { TOAST_STACK } from "../../services/toast-service";
 import type { AgentPanelHandle } from "./agent-handle";
 import { AgentMenu, type AgentMenuDelegate } from "./agent-menu";
 import { AgentSessionView } from "./agent-session-view";
@@ -38,17 +24,29 @@ const SILENT_STATUS: SttStatus = {
   setRecording: () => undefined,
 };
 
-/** What a panel opened to resume a conversation does: pick one, or take the newest. */
-export type AgentPanelResume = "pick" | "last";
+export type RevealChat = (session: string, except: AgentPanelHandle, reveal: boolean) => boolean;
 
-/**
- * Reveals the tab other than the given panel that holds the conversation
- * with this id; false when no other tab holds it.
- */
-export type RevealChat = (session: string, except: AgentPanelHandle) => boolean;
+export interface OpenChats {
+  show(session: string, except: AgentPanelHandle | null): void;
+  remove(session: string, except: AgentPanelHandle | null): boolean;
+  closeIfOthers(except: AgentPanelHandle): boolean;
+}
 
 /** The reveal of a panel built without the dock (the registry tests): no other tab exists. */
 const NO_OTHER_TAB: RevealChat = () => false;
+
+const NO_OPEN_CHATS: OpenChats = {
+  show: () => undefined,
+  remove: () => false,
+  closeIfOthers: () => false,
+};
+
+type Intent =
+  | { readonly kind: "launch" }
+  | { readonly kind: "pick"; readonly session?: string }
+  | { readonly kind: "resume"; readonly session: string };
+
+const LIST_WAIT_MS = 2000;
 
 /** The agent a new panel launches: the built-in chat, else the first one listed. */
 function defaultAgent(agents: readonly string[]): string | undefined {
@@ -57,10 +55,14 @@ function defaultAgent(agents: readonly string[]): string | undefined {
 
 export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   private instance: string | undefined;
-  private resume: AgentPanelResume | undefined;
-  private restored: string | undefined;
+  private intent: Intent | null = { kind: "launch" };
   private service: AgentSessionService | null = null;
   private view: AgentSessionView | null = null;
+  private menu: AgentMenu | null = null;
+  private deleting: { readonly session: string; readonly connection: number } | null = null;
+  private released = false;
+  private readonly discarding = new Map<string, number>();
+  private opened: { readonly intent: Intent; readonly connection: number } | null = null;
   // A focus asked for before the view exists lands as soon as it does.
   private focusWhenBuilt = false;
 
@@ -69,6 +71,7 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
     private readonly modelService?: ModelService,
     private readonly speechCapture?: SpeechCaptureService,
     private readonly revealChat: RevealChat = NO_OTHER_TAB,
+    private readonly openChats: OpenChats = NO_OPEN_CHATS,
   ) {
     super();
     this.element.className = "ws-agent-panel";
@@ -77,17 +80,16 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   override init(parameters: GroupPanelPartInitParameters): void {
     const instance = parameters.params?.instance;
     this.instance = typeof instance === "string" ? instance : undefined;
-    const resume = parameters.params?.resume;
-    this.resume = resume === "pick" || resume === "last" ? resume : undefined;
     const session = parameters.params?.session;
-    this.restored = typeof session === "string" ? session : undefined;
+    if (typeof session === "string") {
+      this.intent = { kind: "resume", session };
+    }
     super.init(parameters);
   }
 
   protected create(parent: HTMLElement): void {
     const socket = new AgentSocket();
     const service = new AgentSessionService(socket);
-    this._register(toDisposable(() => service.closeSession()));
     this._register(socket);
     this._register(service);
     this.service = service;
@@ -99,20 +101,17 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
     );
     this.view = view;
     parent.appendChild(view.element);
-    const menu =
-      this.resume === "pick" ? this._register(new AgentMenu(this.menuDelegate(service))) : null;
-    if (menu !== null) {
-      view.element.hidden = true;
-      parent.appendChild(menu.element);
-    }
     this._register(
       service.onDidChangeSession((frame) => {
-        if (menu !== null) {
-          menu.element.remove();
-          view.element.hidden = false;
+        if (
+          frame.session === this.deleting?.session &&
+          service.connection > this.deleting.connection
+        ) {
+          this.deleting = null;
         }
-        this.resume = undefined;
-        this.restored = undefined;
+        this.intent = null;
+        this.released = false;
+        this.hideMenu();
         this.panelApi?.updateParameters({
           instance: this.instance,
           session: frame.session,
@@ -120,50 +119,50 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
         });
       }),
     );
+    this._register(service.onError((message) => this.refused(service, message)));
+    const release = (message: string): void => {
+      this.released = true;
+      this.intent = null;
+      if (!service.items.some((item) => item.kind !== "error")) {
+        this.pick(service, message);
+      }
+    };
+    this._register(service.onReattachRefused(release));
     this._register(
-      service.onDidChangeAgents((agents) => {
-        const target = defaultAgent(agents);
-        if (
-          this.resume === undefined &&
-          this.restored === undefined &&
-          target !== undefined &&
-          service.session === null
-        ) {
-          service.launch(target);
+      service.onDiscardRefused(({ session, message, released }) => {
+        this.discarding.delete(session);
+        if (session === this.deleting?.session) {
+          this.deleting = null;
+        }
+        if (released) {
+          release(message);
+          return;
+        }
+        if (this.menu === null || this.panelApi?.isVisible !== true) {
+          getServiceOrNull(TOAST_STACK)?.show(message, "error");
+        } else {
+          this.menu.fail(message);
         }
       }),
     );
     this._register(
       service.onDidChangeResumable((resumable) => {
-        if (service.session !== null) {
-          return;
-        }
-        const target = defaultAgent(service.agents);
-        if (this.restored !== undefined) {
-          const restored = this.restored;
-          if (resumable.some((conversation) => conversation.session === restored)) {
-            service.resume(restored);
-          } else if (target !== undefined) {
-            this.restored = undefined;
-            service.launch(target);
+        for (const [session, connection] of this.discarding) {
+          if (
+            service.connection > connection ||
+            !resumable.some((listed) => listed.session === session)
+          ) {
+            this.discarding.delete(session);
           }
-          return;
         }
-        if (this.resume !== "last") {
-          return;
-        }
-        const newest = resumable[0];
-        if (newest !== undefined) {
-          this.resumeHere(service, newest.session);
-        } else if (target !== undefined) {
-          service.launch(target);
-        }
+        this.deleted(service, resumable);
+        this.act(service, resumable);
       }),
     );
     socket.connect();
     if (this.focusWhenBuilt) {
       this.focusWhenBuilt = false;
-      view.focusInput();
+      this.focusInput();
     }
   }
 
@@ -172,14 +171,24 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
       this.focusWhenBuilt = true;
       return;
     }
+    if (this.menu !== null) {
+      this.menu.focus();
+      return;
+    }
     this.view.focusInput();
   }
 
   hasFocus(): boolean {
-    return this.view?.hasFocus() ?? false;
+    return (
+      (this.view?.hasFocus() ?? false) ||
+      (this.menu?.element.contains(document.activeElement) ?? false)
+    );
   }
 
   isEmpty(): boolean {
+    if (this.intent !== null && this.intent.kind !== "launch") {
+      return false;
+    }
     return this.view?.isEmpty() ?? true;
   }
 
@@ -188,35 +197,247 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   }
 
   toggleVoiceInput(): void {
-    this.view?.toggleVoiceInput();
+    if (this.menu === null) {
+      this.view?.toggleVoiceInput();
+    }
   }
 
   openModeMenu(): void {
-    this.view?.openModeMenu();
+    if (this.menu === null) {
+      this.view?.openModeMenu();
+    }
   }
 
   openModelMenu(): void {
-    this.view?.openModelMenu();
+    if (this.menu === null) {
+      this.view?.openModelMenu();
+    }
   }
 
-  sessionId(): string | null {
+  lastSession(): string | null {
     return this.service?.session?.session ?? null;
   }
 
-  /**
-   * Resumes the conversation `session` in this panel, or, when another
-   * tab holds it, reveals that tab and closes this one. False when the
-   * socket is down and nothing was sent.
-   */
+  sessionId(): string | null {
+    if (this.released) {
+      return null;
+    }
+    const acknowledged = this.service?.session?.session;
+    if (acknowledged !== undefined) {
+      return acknowledged;
+    }
+    return this.intent?.kind === "resume" || this.intent?.kind === "pick"
+      ? (this.intent.session ?? null)
+      : null;
+  }
+
+  retry(): void {
+    const service = this.service;
+    if (service === null) {
+      return;
+    }
+    const last = this.released ? this.lastSession() : null;
+    if (last !== null) {
+      const reopen: Intent = { kind: "resume", session: last };
+      this.released = false;
+      this.intent = reopen;
+      if (this.opens(reopen, service)) {
+        this.resumeHere(service, last);
+      }
+      return;
+    }
+    const intent = this.intent;
+    if (service.session !== null || intent?.kind !== "pick" || intent.session === undefined) {
+      return;
+    }
+    this.intent = { kind: "resume", session: intent.session };
+    this.act(service, service.resumable);
+  }
+
+  closeConversation(): void {
+    if (!this.released) {
+      this.service?.closeSession();
+    }
+  }
+
+  chats(): readonly ResumableConversation[] {
+    return this.shown(this.service?.resumable ?? []);
+  }
+
+  listChats(): Promise<readonly ResumableConversation[]> {
+    const service = this.service;
+    if (service === null) {
+      return Promise.resolve([]);
+    }
+    service.list();
+    return new Promise((resolve) => {
+      const answered = service.onDidChangeResumable((resumable) => {
+        clearTimeout(waited);
+        answered.dispose();
+        resolve(this.shown(resumable));
+      });
+      const waited = setTimeout(() => {
+        answered.dispose();
+        resolve(this.shown(service.resumable));
+      }, LIST_WAIT_MS);
+    });
+  }
+
+  watchChats(listener: (chats: readonly ResumableConversation[]) => void): { dispose(): void } {
+    const service = this.service;
+    if (service === null) {
+      return { dispose: () => undefined };
+    }
+    return service.onDidChangeResumable((resumable) => listener(this.shown(resumable)));
+  }
+
+  discardChat(session: string): boolean {
+    const service = this.service;
+    if (service === null || !service.discard(session)) {
+      return false;
+    }
+    this.discarding.set(session, service.connection);
+    return true;
+  }
+
+  isListed(session: string): boolean {
+    return this.service?.resumable.some((listed) => listed.session === session) ?? false;
+  }
+
+  deleteConversation(): boolean {
+    const session = this.released ? this.lastSession() : this.sessionId();
+    if (
+      session !== null &&
+      session === this.deleting?.session &&
+      this.deleting.connection === this.service?.connection
+    ) {
+      return true;
+    }
+    if (this.service === null || session === null || !this.service.discard(session)) {
+      return false;
+    }
+    this.deleting = { session, connection: this.service.connection };
+    this.discarding.set(session, this.service.connection);
+    return true;
+  }
+
+  private shown(resumable: readonly ResumableConversation[]): readonly ResumableConversation[] {
+    return resumable.filter((chat) => !this.discarding.has(chat.session));
+  }
+
+  private act(service: AgentSessionService, resumable: readonly ResumableConversation[]): void {
+    const intent = this.intent;
+    if (intent === null || (service.session !== null && !this.released)) {
+      return;
+    }
+    switch (intent.kind) {
+      case "pick":
+        return;
+      case "launch": {
+        const target = defaultAgent(service.agents);
+        if (target !== undefined && this.opens(intent, service)) {
+          service.launch(target);
+        }
+        return;
+      }
+      case "resume": {
+        if (!resumable.some((listed) => listed.session === intent.session)) {
+          this.intent = { kind: "launch" };
+          this.act(service, resumable);
+          return;
+        }
+        if (this.opens(intent, service)) {
+          this.resumeHere(service, intent.session);
+        }
+        return;
+      }
+    }
+  }
+
+  private opens(intent: Intent, service: AgentSessionService): boolean {
+    if (this.opened?.intent === intent && this.opened.connection === service.connection) {
+      return false;
+    }
+    this.opened = { intent, connection: service.connection };
+    return true;
+  }
+
+  private refused(service: AgentSessionService, message: string): void {
+    const intent = this.intent;
+    if (intent?.kind === "launch" && this.released) {
+      this.pick(service, message);
+      return;
+    }
+    if (intent?.kind !== "resume" || service.session !== null) {
+      return;
+    }
+    this.pick(service, message, intent.session);
+  }
+
+  private pick(service: AgentSessionService, message: string, session?: string): void {
+    this.intent = { kind: "pick", session };
+    if (this.menu !== null) {
+      this.menu.fail(message);
+      return;
+    }
+    const focused = this.view?.hasFocus() ?? false;
+    const menu = this.showMenu(service);
+    menu.fail(message);
+    if (focused) {
+      menu.focus();
+    }
+  }
+
+  private deleted(service: AgentSessionService, resumable: readonly ResumableConversation[]): void {
+    const session = this.deleting?.session ?? null;
+    if (session === null || resumable.some((listed) => listed.session === session)) {
+      return;
+    }
+    this.deleting = null;
+    this.intent = null;
+    this.released = true;
+    service.forget();
+    if (this.openChats.closeIfOthers(this)) {
+      return;
+    }
+    this.intent = { kind: "launch" };
+    this.act(service, resumable);
+  }
+
+  private showMenu(service: AgentSessionService): AgentMenu {
+    const menu = this._register(new AgentMenu(this.menuDelegate(service)));
+    this.menu = menu;
+    if (this.view !== null) {
+      this.view.element.hidden = true;
+    }
+    this.element.appendChild(menu.element);
+    return menu;
+  }
+
+  private hideMenu(): void {
+    const menu = this.menu;
+    if (menu === null) {
+      return;
+    }
+    const focused = menu.holdsFocus();
+    menu.element.remove();
+    menu.dispose();
+    this.menu = null;
+    if (this.view !== null) {
+      this.view.element.hidden = false;
+      if (focused) {
+        this.view.focusInput();
+      }
+    }
+  }
+
   private resumeHere(service: AgentSessionService, session: string): boolean {
-    if (this.revealChat(session, this)) {
-      this.panelApi?.close();
+    if (this.revealChat(session, this, false)) {
       return true;
     }
     return service.resume(session);
   }
 
-  /** The menu's view of `service`, whose resume goes through `resumeHere`. */
   private menuDelegate(service: AgentSessionService): AgentMenuDelegate {
     return {
       get agents() {
@@ -224,12 +445,10 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
       },
       onDidChangeAgents: service.onDidChangeAgents,
       onError: service.onError,
-      launch: (agent) => service.launch(agent),
-      get resumable() {
-        return service.resumable;
+      get connection() {
+        return service.connection;
       },
-      onDidChangeResumable: service.onDidChangeResumable,
-      resume: (session) => this.resumeHere(service, session),
+      launch: (agent) => service.launch(agent),
     };
   }
 }

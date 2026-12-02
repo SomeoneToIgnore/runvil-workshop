@@ -29,6 +29,10 @@
   scrollbar-gutter: stable;
 }
 
+.ws-agent-menu:focus {
+  outline: none;
+}
+
 .ws-agent-menu__list {
   list-style: none;
   margin: 0;

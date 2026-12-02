@@ -8,7 +8,7 @@
 //! builds that run's `RunSetup` around the recorder tee the
 //! [`Conversation`] hands it, streams the run's own rounds into it
 //! through [`Conversation::publish_delta`], and hands it to
-//! [`Conversation::run`], which parses the agent on the server's Host and
+//! [`Conversation::run_harness`], which makes the run's Harness and
 //! drives the run. An agent that fails to parse is reported as a failed
 //! run and records none. [`Conversation::send_input`] sends the
 //! operator's message to the run's main chain. A stop drops the round in

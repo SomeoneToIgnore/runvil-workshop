@@ -131,8 +131,8 @@ await assertNoLeaks(lifecycle, async () => {
   const rewire = fakeSockets[1];
   rewire.open();
   check(
-    "a reconnect reattaches to the acknowledged session by itself",
-    isDeepStrictEqual(rewire.sent, [{ type: "attach", session: "s1" }]),
+    "a reconnect resumes the acknowledged session by itself",
+    isDeepStrictEqual(rewire.sent, [{ type: "resume", session: "s1" }]),
   );
   rewire.message({ type: "agent_session", session: "s1", agent: "chat" });
   check(
@@ -158,7 +158,9 @@ await assertNoLeaks(lifecycle, async () => {
   const relaunchDelivered = [];
   const refusals = [];
   relaunch.onEvent((frame) => relaunchDelivered.push(frame.index));
-  relaunch.onError((message) => refusals.push(message));
+  const errors = [];
+  relaunch.onReattachRefused((message) => refusals.push(message));
+  relaunch.onError((message) => errors.push(message));
   relaunch.connect();
   const doomed = fakeSockets[fakeSockets.length - 1];
   doomed.open();
@@ -170,19 +172,47 @@ await assertNoLeaks(lifecycle, async () => {
   relaunch.connect();
   const fresh = fakeSockets[fakeSockets.length - 1];
   fresh.open();
+  const sendsWhileReattaching = [relaunch.respond("early"), relaunch.cancelTurn()];
+  check(
+    "a send or a cancel before the reconnect's resume is answered is refused locally",
+    isDeepStrictEqual([sendsWhileReattaching, fresh.sent], [[false, false], [{ type: "resume", session: "old" }]]),
+  );
   fresh.message({ type: "error", message: "unknown agent session" });
   check(
-    "a refused reattach surfaces as the server's error",
-    isDeepStrictEqual(refusals, ["unknown agent session"]),
+    "a refused reattach surfaces as its own refusal with the server's message, not as an error",
+    isDeepStrictEqual([refusals, errors], [["unknown agent session"], []]),
   );
+  fresh.drop();
+  relaunch.connect();
+  const later = fakeSockets[fakeSockets.length - 1];
+  later.open();
+  check("a reconnect after a refused reattach asks to resume nothing", later.sent.length === 0);
   relaunch.launch("chat");
-  fresh.message({ type: "agent_session", session: "new", agent: "chat" });
-  fresh.message(event(0, "fresh start"));
+  later.message({ type: "agent_session", session: "new", agent: "chat" });
+  later.message(event(0, "fresh start"));
   check(
     "a new session's acknowledgment resets the cursor, so its log head delivers",
     isDeepStrictEqual(relaunchDelivered, [0, 1, 0]),
   );
   relaunch.dispose();
+
+  const finished = new AgentSocket("ws://fake/agents/ws");
+  finished.connect();
+  const ending = fakeSockets[fakeSockets.length - 1];
+  ending.open();
+  finished.launch("chat");
+  ending.message({ type: "agent_session", session: "done", agent: "chat" });
+  ending.message({
+    type: "agent_event",
+    index: 0,
+    event: { kind: "run_ended", section: "chat", turn: 0, content: "" },
+  });
+  ending.drop();
+  finished.connect();
+  const after = fakeSockets[fakeSockets.length - 1];
+  after.open();
+  check("a reconnect after the run ended asks to resume nothing", after.sent.length === 0);
+  finished.dispose();
 
   // --- Sends report false when the socket is down --------------------------
 
