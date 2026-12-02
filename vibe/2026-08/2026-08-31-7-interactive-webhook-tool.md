@@ -67,7 +67,7 @@ isProject: false
 ## For a fresh session: context in brief
 
 - **Status: nothing is implemented.** All 16 todos are pending. Execution begins at step 1 after confirming a clean worktree (`git status` in the repo). This plan file is the source of truth: mark todo statuses here as steps complete.
-- Repo: `C:\Users\Vinnie\cursor\runvil` - a Rust workspace (29 crates under `crates/*`) plus a TypeScript SPA under `crates/runvil-workshop-server/ui`.
+- Repo: `runvil` - a Rust workspace (29 crates under `crates/*`) plus a TypeScript SPA under `crates/runvil-workshop-server/ui`.
 - Runvil runs **document prompts** (`.md`: sections, prose, a built-in tool loop) via `execute::run` in `runvil-core`. This plan adds **agent programs** (`.lua`: a Lua main loop that drives model turns itself) via `run_agent` in a NEW crate `workshop-agent` (the first crate breaking from the `runvil-` prefix; the workshop family is moving away from it).
 - The end state: the Workshop's direct-to-gateway chat relay is deleted and `agents/chat.lua` - a minimal agent - is the only chat. Six parity tests (step 15) gate the deletion (step 16).
 - Vocabulary: the **Observer** is write-only run reporting (core-support). The **EventLog** is the read-side history agents build context from - a separate trait, deliberately not the Observer. **Deltas** are live streaming chunks for the UI only; they never enter the EventLog. The **model client** (`runvil-model-client`, renamed in step 1 from `runvil-gateway-client`) is the HTTP client executors use to reach the gateway; it is not part of the gateway binary.

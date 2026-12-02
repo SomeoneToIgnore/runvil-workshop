@@ -70,24 +70,20 @@ mod tests {
 
     // `None` means the path passes through unchanged.
     const CASES: &[(&str, &str, Option<&str>)] = &[
-        ("plain", r"C:\Users\Vinnie\Documents\project", None),
-        (
-            "spaces",
-            r"C:\Users\Vinnie\My Documents\file name.txt",
-            None,
-        ),
+        ("plain", r"C:\Users\alice\Documents\project", None),
+        ("spaces", r"C:\Users\alice\My Documents\file name.txt", None),
         (
             "unicode",
-            "C:\\Users\\Vinnie\\caf\u{e9} \u{4e2d}\u{6587}.txt",
+            "C:\\Users\\alice\\caf\u{e9} \u{4e2d}\u{6587}.txt",
             None,
         ),
         ("drive dir", r"D:\src\runvil\crates", None),
         ("plain unc", r"\\server\share\file.txt", None),
-        ("posix", "/home/vinnie/project/file.txt", None),
+        ("posix", "/home/alice/project/file.txt", None),
         (
             "verbatim",
-            r"\\?\C:\Users\Vinnie\file.txt",
-            Some(r"C:\Users\Vinnie\file.txt"),
+            r"\\?\C:\Users\alice\file.txt",
+            Some(r"C:\Users\alice\file.txt"),
         ),
         (
             "verbatim unicode",

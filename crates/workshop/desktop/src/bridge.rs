@@ -328,10 +328,10 @@ mod tests {
             "drop with files",
             Some(DROP_MESSAGE),
             &[
-                Some(r"C:\Users\Vinnie\Documents\project"),
+                Some(r"C:\Users\alice\Documents\project"),
                 Some(r"D:\src\notes.md"),
             ],
-            &[r"C:\Users\Vinnie\Documents\project", r"D:\src\notes.md"],
+            &[r"C:\Users\alice\Documents\project", r"D:\src\notes.md"],
             true,
         ),
         (

@@ -96,8 +96,11 @@ const HARNESS_STATE_DIR: &str = "harness";
 /// The switch: `true` mounts the guide in every run.
 const LANGUAGE_GUIDE_ENABLED: bool = false;
 
-/// The directory on this machine that holds the guide's pages.
-const LANGUAGE_GUIDE_SOURCE: &str = r"C:\Users\Vinnie\cursor\runvil-docs\src\language";
+/// The sibling `runvil-docs` directory that holds the guide's pages.
+const LANGUAGE_GUIDE_SOURCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../runvil-docs/src/language"
+);
 
 /// The virtual path a run sees the guide at.
 const LANGUAGE_GUIDE_MOUNT: &str = "/_runvil/language-guide";

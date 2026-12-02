@@ -74,7 +74,7 @@ function scenario({ desktop, responder }) {
   const { window, calls } = scenario({ desktop: false });
   window.dispatchEvent(
     new window.CustomEvent("runvil:file-drop", {
-      detail: { paths: ["C:\\Users\\Vinnie\\project"] },
+      detail: { paths: ["C:\\Users\\alice\\project"] },
     }),
   );
   await flush();
@@ -90,8 +90,8 @@ function scenario({ desktop, responder }) {
     changed += 1;
   });
   const paths = [
-    "C:\\Users\\Vinnie\\My Documents\\project",
-    "C:\\Users\\Vinnie\\café 中文.txt",
+    "C:\\Users\\alice\\My Documents\\project",
+    "C:\\Users\\alice\\café 中文.txt",
   ];
   window.dispatchEvent(
     new window.CustomEvent("runvil:file-drop", { detail: { paths } }),
