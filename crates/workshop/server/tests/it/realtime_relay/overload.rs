@@ -3,11 +3,11 @@
 use super::*;
 
 #[tokio::test]
-async fn stalled_browser_cleanup_is_bounded_after_gateway_disconnect() {
-    let probe = StalledPeerProbe::default();
+async fn a_stalled_browser_send_is_canceled_within_the_relay_deadline() {
+    let probe = RelayReleaseProbe::default();
     let gateway = spawn_gateway(
         Router::new()
-            .route("/v1/realtime", get(send_large_frame_then_disconnect))
+            .route("/v1/realtime", get(send_frames_until_the_relay_lets_go))
             .with_state(probe.clone()),
     )
     .await;
@@ -16,15 +16,28 @@ async fn stalled_browser_cleanup_is_bounded_after_gateway_disconnect() {
         tokio_tungstenite::connect_async(server.ws_url("/v1/realtime?intent=transcription"))
             .await
             .expect("the Workshop Realtime socket upgrades");
-    tokio::time::timeout(RECV_TIMEOUT, probe.wait_for_frame())
+    // The browser reads nothing until the relay lets go: a read would make
+    // room for the stalled send, which could then finish inside the deadline.
+    tokio::time::timeout(RECV_TIMEOUT, probe.wait_for_release())
         .await
-        .expect("the Gateway fills the relay's browser send");
+        .expect("the relay gives up on a browser that never reads");
 
-    let first = tokio::time::timeout(RECV_TIMEOUT, socket.next())
-        .await
-        .expect("bounded relay cleanup releases the stalled browser");
+    // The frames the sockets took before the stall can arrive whole, so the
+    // test counts frames instead of checking the first one.
+    let mut frames = 0;
+    loop {
+        let next = tokio::time::timeout(RECV_TIMEOUT, socket.next())
+            .await
+            .expect("the released browser socket ends");
+        match next {
+            Some(Ok(ClientMessage::Binary(_))) => frames += 1,
+            Some(Ok(ClientMessage::Close(_)) | Err(_)) | None => break,
+            Some(Ok(_)) => {}
+        }
+    }
     assert!(
-        !matches!(first, Some(Ok(ClientMessage::Binary(_)))),
-        "the stalled send is canceled before peer reads can release it"
+        frames < STALL_FRAMES,
+        "the stalled send is canceled before peer reads can release it: \
+         {frames} of {STALL_FRAMES} frames reached the browser"
     );
 }

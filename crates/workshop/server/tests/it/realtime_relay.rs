@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
@@ -254,35 +255,49 @@ async fn upstream_close(ws: WebSocketUpgrade) -> Response {
     })
 }
 
+/// The size of each frame the stalling Gateway sends. The relay reads the
+/// Gateway under tungstenite's default 16 MiB `max_frame_size`, and refuses a
+/// larger frame before it forwards anything, so no browser send would stall.
+const STALL_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most frames the stalling Gateway sends: more bytes than the socket
+/// buffers between the relay and the browser hold, so a browser that never
+/// reads stalls one of the relay's sends.
+const STALL_FRAMES: usize = 16;
+
 #[derive(Clone, Default)]
-struct StalledPeerProbe {
-    frame_sent: Arc<AtomicBool>,
-    frame_sent_event: Arc<Notify>,
+struct RelayReleaseProbe {
+    released: Arc<AtomicBool>,
+    released_event: Arc<Notify>,
 }
 
-impl StalledPeerProbe {
-    async fn wait_for_frame(&self) {
-        let notified = self.frame_sent_event.notified();
-        if self.frame_sent.load(Ordering::Acquire) {
+impl RelayReleaseProbe {
+    async fn wait_for_release(&self) {
+        let notified = self.released_event.notified();
+        if self.released.load(Ordering::Acquire) {
             return;
         }
         notified.await;
     }
 }
 
-async fn send_large_frame_then_disconnect(
-    State(probe): State<StalledPeerProbe>,
+/// Sends frames until the relay stops taking them, then reports when the
+/// relay drops the Gateway socket, which it does only once it has given up on
+/// the browser.
+async fn send_frames_until_the_relay_lets_go(
+    State(probe): State<RelayReleaseProbe>,
     ws: WebSocketUpgrade,
 ) -> Response {
     ws.on_upgrade(move |mut socket| async move {
-        if socket
-            .send(Message::Binary(vec![0x5a; 32 * 1024 * 1024].into()))
-            .await
-            .is_ok()
-        {
-            probe.frame_sent.store(true, Ordering::Release);
-            probe.frame_sent_event.notify_one();
+        let frame = Bytes::from(vec![0x5a; STALL_FRAME_BYTES]);
+        for _ in 0..STALL_FRAMES {
+            if socket.send(Message::Binary(frame.clone())).await.is_err() {
+                break;
+            }
         }
+        while let Some(Ok(_)) = socket.recv().await {}
+        probe.released.store(true, Ordering::Release);
+        probe.released_event.notify_one();
     })
 }
 
