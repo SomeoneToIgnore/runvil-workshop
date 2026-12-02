@@ -17,38 +17,9 @@ tools.offer("std")
 tools.offer("bash")
 tools.offer("web")
 tools.offer(tools.packs.extras())
-local function compact(reason)
-  local first = 1
-  while messages[first] and messages[first].role == "system" do
-    first = first + 1
-  end
-  local cut, turns = first, 0
-  for i = #messages, first, -1 do
-    if messages[i].role == "user" then
-      turns = turns + 1
-      if turns == 2 then cut = i break end
-    end
-  end
-  if cut == first then return compactors.fail(reason) end
-  local lines, room = {}, 48000
-  for i = cut - 1, first, -1 do
-    local text = json.encode(messages[i].content)
-    if #text > 1500 then text = text:sub(1, utf8.offset(text, 0, 1501) - 1) end
-    local line = messages[i].role .. ": " .. text
-    if #line > room then break end
-    room = room - #line
-    table.insert(lines, 1, line)
-  end
-  local summary = models.infer("Summarize this conversation:\n" .. table.concat(lines, "\n"))
-  messages:replace(first, cut - 1, {
-    role = "user",
-    content = "Summary of the earlier conversation: " .. summary,
-    meta = { summary = true },
-  })
-end
 --messages:system("Runvil prompting language documentation can be found in /_runvil/language-guide")
 while true do
     messages:user(tasks.receive())
-    pcall(function() return models.loop(compact) end)
+    pcall(models.loop)
 end
 ```

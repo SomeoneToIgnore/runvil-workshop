@@ -129,12 +129,12 @@ impl InferenceBroker for WorkshopBroker {
                         .catalog()
                         .latest()
                         .map_or_else(Vec::new, |push| push.models);
-                    if let Some(pick_window) =
-                        narrower_pick_window(&models, &pick, binding.context())
+                    if let Some(bound) = binding.context()
+                        && let Some(pick_window) = narrower_pick_window(&models, &pick, bound)
                     {
                         tracing::warn!(
                             pick_window,
-                            binding_window = binding.context().get(),
+                            binding_window = bound.get(),
                             "the selected model's context window is smaller than the launch model's; \
                              the round is sent to the selected model anyway"
                         );

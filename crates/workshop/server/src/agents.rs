@@ -768,9 +768,6 @@ fn live_pieces(conversation: Conversation) -> impl Fn(Round, HarnessDelta) + Sen
         let (kind, content) = match piece {
             HarnessDelta::Text(text) => (DeltaKind::Text, text),
             HarnessDelta::Reasoning(text) => (DeltaKind::Reasoning, text),
-            // The enum is non-exhaustive across the crate seam; any other
-            // piece has no delta kind and stays unshown.
-            _ => return,
         };
         conversation.publish_delta(round.id, kind, content);
     }

@@ -124,7 +124,7 @@ async fn round(broker: &WorkshopBroker) -> Result<String, Error> {
         .await?;
     match completion.result() {
         CompletionResult::Text(text) => Ok(text.clone()),
-        other => panic!("the round replies with text: {other:?}"),
+        other @ CompletionResult::ToolCalls(_) => panic!("the round replies with text: {other:?}"),
     }
 }
 
@@ -152,7 +152,7 @@ async fn streamed_round(broker: &WorkshopBroker) -> (Result<String, Error>, Vec<
         .await;
     let reply = completion.map(|completion| match completion.result() {
         CompletionResult::Text(text) => text.clone(),
-        other => panic!("the round replies with text: {other:?}"),
+        other @ CompletionResult::ToolCalls(_) => panic!("the round replies with text: {other:?}"),
     });
     let pieces = kept.lock().unwrap_or_else(PoisonError::into_inner).clone();
     (reply, pieces)
