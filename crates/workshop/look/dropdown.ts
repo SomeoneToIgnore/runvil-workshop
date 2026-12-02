@@ -161,7 +161,11 @@ export class DropdownMenu {
 
     const onOutsidePointerDown = (event: PointerEvent) => {
       if (!within(menu, event.target) && !trigger.contains(event.target as Node)) {
+        const hadFocus = menu.contains(document.activeElement);
         this.close();
+        if (hadFocus && trigger.isConnected && trigger.closest(".menu-popup") !== null) {
+          trigger.focus({ preventScroll: true });
+        }
       }
     };
     const onFocusOut = (event: FocusEvent) => {
@@ -225,10 +229,112 @@ export class DropdownMenu {
       }
     };
     window.addEventListener("resize", onResize);
+    let pressing: "pointer" | "key" | undefined;
+    let waits = false;
+    let released: ReturnType<typeof setTimeout> | undefined;
+    let held: readonly DropdownItem[] | undefined;
+    const expanded = (): boolean => buttons.some((button) => button.getAttribute("aria-expanded") === "true");
+    const flush = (): void => {
+      if (pressing !== undefined) {
+        return;
+      }
+      const next = held;
+      held = undefined;
+      if (next !== undefined) {
+        entry.update(next);
+      }
+    };
+    const settle = (): void => {
+      if (pressing === undefined) {
+        return;
+      }
+      pressing = undefined;
+      clearTimeout(released);
+      released = undefined;
+      if (held !== undefined) {
+        setTimeout(flush);
+      }
+    };
+    const press = (by: "pointer" | "key"): void => {
+      clearTimeout(released);
+      released = undefined;
+      pressing = by;
+    };
+    const onMenuPointerDown = (event: PointerEvent): void => {
+      press("pointer");
+      waits = event.pointerType === "touch" || event.pointerType === "pen" || event.button !== 0;
+    };
+    const onMenuSpaceDown = (event: KeyboardEvent): void => {
+      if (
+        event.key === " " &&
+        !event.repeat &&
+        !event.metaKey &&
+        buttons.includes(event.target as HTMLButtonElement)
+      ) {
+        press("key");
+      }
+    };
+    let collapse: MutationObserver | undefined;
+    const watchCollapse = (): void => {
+      collapse ??= new MutationObserver(() => {
+        if (held !== undefined && !expanded()) {
+          setTimeout(flush);
+        }
+      });
+      collapse.observe(menu, { subtree: true, attributeFilter: ["aria-expanded"] });
+    };
+    const onFocusElsewhere = (event: FocusEvent): void => {
+      if (!within(menu, event.target) && !trigger.contains(event.target as Node)) {
+        this.close();
+      }
+    };
+    const onPointerUp = (): void => {
+      if (pressing !== "pointer") {
+        return;
+      }
+      if (waits) {
+        released ??= setTimeout(settle, ACTIVATION_WAIT_MS);
+      } else {
+        settle();
+      }
+    };
+    const onActivation = (): void => {
+      if (pressing === "pointer" && waits) {
+        settle();
+      }
+    };
+    const onPointerMove = (event: PointerEvent): void => {
+      if (pressing === "pointer" && released === undefined && event.buttons === 0) {
+        settle();
+      }
+    };
+    const onSpaceUp = (event: KeyboardEvent): void => {
+      if (pressing === "key" && event.key === " ") {
+        settle();
+      }
+    };
+    menu.addEventListener("pointerdown", onMenuPointerDown);
+    menu.addEventListener("keydown", onMenuSpaceDown);
+    document.addEventListener("focusin", onFocusElsewhere);
+    document.addEventListener("pointerup", onPointerUp, true);
+    document.addEventListener("pointercancel", settle, true);
+    document.addEventListener("pointermove", onPointerMove, true);
+    document.addEventListener("click", onActivation, true);
+    document.addEventListener("contextmenu", onActivation, true);
+    document.addEventListener("auxclick", onActivation, true);
+    document.addEventListener("keyup", onSpaceUp, true);
+    window.addEventListener("blur", settle);
 
     const entry = {
       trigger,
       update: (next: readonly DropdownItem[]): void => {
+        if (pressing !== undefined || held !== undefined || expanded()) {
+          held = next;
+          if (expanded()) {
+            watchCollapse();
+          }
+          return;
+        }
         const focused = buttons.indexOf(document.activeElement as HTMLButtonElement);
         const focusedKey = keys[focused];
         const scrolled = menu.scrollTop;
@@ -250,9 +356,9 @@ export class DropdownMenu {
           this.itemOf.set(old, item);
           return old;
         });
-        const focusedButton = buttons[focused];
-        const holds = focusedButton !== undefined && fresh.includes(focusedButton);
-        if (focused !== -1 && !holds) {
+        const anchor = buttons[focused];
+        const at = anchor === undefined ? -1 : fresh.indexOf(anchor);
+        if (focused !== -1 && at === -1) {
           menu.focus({ preventScroll: true });
         }
         for (const child of [...menu.children]) {
@@ -260,12 +366,21 @@ export class DropdownMenu {
             child.remove();
           }
         }
-        fresh.forEach((button, index) => {
-          const at = menu.children[index];
-          if (at !== button) {
-            menu.insertBefore(button, at ?? null);
+        let previous: Element | null = at === -1 ? null : (anchor ?? null);
+        for (const button of fresh.slice(at + 1)) {
+          const place = previous === null ? menu.firstElementChild : previous.nextElementSibling;
+          if (place !== button) {
+            menu.insertBefore(button, place);
           }
-        });
+          previous = button;
+        }
+        let following: Element | null = anchor ?? null;
+        for (const button of fresh.slice(0, Math.max(at, 0)).reverse()) {
+          if (button.nextElementSibling !== following) {
+            menu.insertBefore(button, following);
+          }
+          following = button;
+        }
         buttons = fresh;
         keys = nextKeys;
         place();
@@ -273,7 +388,7 @@ export class DropdownMenu {
         if (focused !== -1) {
           const kept = focusedKey === undefined ? -1 : keys.indexOf(focusedKey);
           const target = kept === -1 ? Math.min(focused, buttons.length - 1) : kept;
-          if (!holds || document.activeElement !== buttons[target]) {
+          if (document.activeElement !== buttons[target]) {
             buttons[target]?.focus({ preventScroll: true });
           }
           buttons[target]?.scrollIntoView?.({ block: "nearest" });
@@ -281,11 +396,25 @@ export class DropdownMenu {
       },
       close: (restoreFocus = false): void => {
         menu.removeEventListener("focusout", onFocusOut);
+        document.removeEventListener("focusin", onFocusElsewhere);
+        collapse?.disconnect();
         trigger.removeEventListener("mousedown", onTriggerMouseDown);
         menu.remove();
         document.removeEventListener("pointerdown", onOutsidePointerDown);
         document.removeEventListener("keydown", onEscape);
         window.removeEventListener("resize", onResize);
+        menu.removeEventListener("pointerdown", onMenuPointerDown);
+        menu.removeEventListener("keydown", onMenuSpaceDown);
+        document.removeEventListener("pointerup", onPointerUp, true);
+        document.removeEventListener("pointercancel", settle, true);
+        document.removeEventListener("pointermove", onPointerMove, true);
+        document.removeEventListener("click", onActivation, true);
+        document.removeEventListener("contextmenu", onActivation, true);
+        document.removeEventListener("auxclick", onActivation, true);
+        document.removeEventListener("keyup", onSpaceUp, true);
+        window.removeEventListener("blur", settle);
+        clearTimeout(released);
+        held = undefined;
         restoreAttribute(trigger, "aria-haspopup", previousHasPopup);
         restoreAttribute(trigger, "aria-expanded", previousExpanded);
         restoreAttribute(trigger, "aria-controls", previousControls);
@@ -370,8 +499,17 @@ export class DropdownMenu {
         button.appendChild(check);
       }
       this.itemOf.set(button, item);
+      let contextClicked = false;
+      button.addEventListener("pointerdown", () => {
+        contextClicked = false;
+      });
       button.addEventListener("click", (event) => {
         event.stopPropagation();
+        const swallowed = contextClicked && event.detail > 0;
+        contextClicked = false;
+        if (swallowed) {
+          return;
+        }
         (this.itemOf.get(button) ?? item).onClick();
         this.close();
       });
@@ -385,6 +523,7 @@ export class DropdownMenu {
         button.addEventListener("contextmenu", (event) => {
           event.preventDefault();
           event.stopPropagation();
+          contextClicked = true;
           onContextMenu({ x: event.clientX, y: event.clientY });
         });
         button.addEventListener("keydown", (event) => {
@@ -401,6 +540,8 @@ export class DropdownMenu {
     return buttons;
   }
 }
+
+const ACTIVATION_WAIT_MS = 500;
 
 let menuIds = 0;
 

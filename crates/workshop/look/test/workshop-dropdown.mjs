@@ -27,6 +27,7 @@ globalThis.HTMLElement = window.HTMLElement;
 globalThis.HTMLButtonElement = window.HTMLButtonElement;
 globalThis.Element = window.Element;
 globalThis.Node = window.Node;
+globalThis.MutationObserver = window.MutationObserver;
 
 const bundle = await esbuild.build({
   entryPoints: [path.join(lookDir, "dropdown.ts")],
@@ -63,6 +64,30 @@ function pressKey(target, key) {
 
 function pointerDownOn(target) {
   target.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+}
+
+function blurringMoves(run) {
+  const insertBefore = window.Node.prototype.insertBefore;
+  const remove = window.Element.prototype.remove;
+  const blurWithin = (node) => {
+    if (node.contains(window.document.activeElement)) {
+      window.document.activeElement.blur();
+    }
+  };
+  window.Node.prototype.insertBefore = function (node, child) {
+    blurWithin(node);
+    return insertBefore.call(this, node, child);
+  };
+  window.Element.prototype.remove = function () {
+    blurWithin(this);
+    return remove.call(this);
+  };
+  try {
+    run();
+  } finally {
+    window.Node.prototype.insertBefore = insertBefore;
+    window.Element.prototype.remove = remove;
+  }
 }
 
 const trigger = window.document.createElement("button");
@@ -198,9 +223,9 @@ dropdown.show(trigger, [
   const shown = menuEl();
   itemsOf(shown)[1]?.focus();
   shown.scrollTop = 7;
-  dropdown.update(three("new-"));
+  blurringMoves(() => dropdown.update(three("new-")));
   check(
-    "updating an open menu replaces its rows in place, keeping the focused row and the scroll",
+    "updating an open menu, in an engine that blurs a node it removes, replaces its rows in place, keeping the focused row and the scroll",
     menuEl() === shown &&
       itemsOf(shown).map((item) => item.textContent).join("|") === "new-a|new-b|new-c" &&
       window.document.activeElement === itemsOf(shown)[1] &&
@@ -223,6 +248,7 @@ dropdown.show(trigger, [
     "an update keeps the element and the focus of the unchanged row with the same key when rows are inserted above it, and brings that row into view",
     window.document.activeElement === focusedRow &&
       focusedRow?.textContent === "b" &&
+      itemsOf(menuEl()).map((item) => item.textContent).join("|") === "new|a|b|c" &&
       JSON.stringify(scrolled) === JSON.stringify([["b", "nearest"]]),
   );
   dropdown.close();
@@ -233,13 +259,197 @@ dropdown.show(trigger, [
   dropdown.show(trigger, tagged(["a", "b", "c"], "old"));
   const moved = itemsOf(menuEl())[2];
   moved?.focus();
-  dropdown.update(tagged(["c", "a", "b"], "new"));
-  const keptMoved = itemsOf(menuEl())[0] === moved && window.document.activeElement === moved;
+  let blurs = 0;
+  moved?.addEventListener("blur", () => blurs++);
+  blurringMoves(() => dropdown.update(tagged(["c", "a", "b"], "new")));
+  const keptMoved = dropdown.isOpen && itemsOf(menuEl())[0] === moved && window.document.activeElement === moved;
   moved?.click();
   check(
-    "an update that moves the focused unchanged row keeps its element and the focus, and its click runs the new item's action",
-    keptMoved && JSON.stringify(clicked) === JSON.stringify(["new:c"]),
+    "an update that reorders the rows around the focused unchanged row, in an engine that blurs a node it moves, keeps the menu open, the row's element, and the focus with no blur, and its click runs the new item's action",
+    keptMoved && blurs === 0 && JSON.stringify(clicked) === JSON.stringify(["new:c"]),
   );
+
+  dropdown.show(trigger, keyed(["a", "b", "c", "d"]));
+  const order = () => itemsOf(menuEl()).map((item) => item.textContent).join("");
+  itemsOf(menuEl())[1]?.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+  dropdown.update(keyed(["x", "c", "b", "a", "d"]));
+  dropdown.update(keyed(["c", "b", "a", "d"]));
+  const heldWhilePressed = order();
+  window.document.dispatchEvent(new window.PointerEvent("pointerup", { bubbles: true, button: 0 }));
+  const heldAtRelease = order();
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  await tick();
+  check(
+    "a list that lands during a press on a row waits until a task after the release, so the release's click lands on the pressed row, and then the newest list lands",
+    heldWhilePressed === "abcd" && heldAtRelease === "abcd" && order() === "cbad",
+  );
+  dropdown.close();
+
+  const pointer = (type, init) => new window.PointerEvent(type, { bubbles: true, ...init });
+  const ended = [];
+  dropdown.show(trigger, keyed(["a", "b", "c", "d"]));
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { pointerType: "touch", button: 0 }));
+  dropdown.update(keyed(["d", "c", "b", "a"]));
+  window.document.dispatchEvent(pointer("pointerup", { pointerType: "touch", button: 0 }));
+  await tick();
+  ended.push(order());
+  menuEl()?.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await tick();
+  ended.push(order());
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { pointerType: "mouse", button: 2 }));
+  dropdown.update(keyed(["a", "b", "c", "d"]));
+  window.document.dispatchEvent(pointer("pointerup", { pointerType: "mouse", button: 2 }));
+  await tick();
+  ended.push(order());
+  menuEl()?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, button: 2 }));
+  await tick();
+  ended.push(order());
+  itemsOf(menuEl())[1]?.focus();
+  itemsOf(menuEl())[1]?.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, key: " " }));
+  dropdown.update(keyed(["d", "c", "b", "a"]));
+  await tick();
+  ended.push(order());
+  window.document.dispatchEvent(new window.KeyboardEvent("keyup", { bubbles: true, key: " " }));
+  await tick();
+  ended.push(order());
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { pointerType: "mouse", button: 1 }));
+  dropdown.update(keyed(["a", "b", "c", "d"]));
+  window.document.dispatchEvent(pointer("pointerup", { pointerType: "mouse", button: 1 }));
+  await tick();
+  ended.push(order());
+  menuEl()?.dispatchEvent(new window.MouseEvent("auxclick", { bubbles: true, button: 1 }));
+  await tick();
+  ended.push(order());
+  itemsOf(menuEl())[1]?.focus();
+  itemsOf(menuEl())[1]?.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, key: " ", metaKey: true }));
+  dropdown.update(keyed(["d", "c", "b", "a"]));
+  await tick();
+  ended.push(order());
+  check(
+    "a list that lands during a touch, a secondary or middle press, or a Space press waits until the click, the context menu, the auxclick, or the keyup that ends it, and Cmd+Space starts no press",
+    JSON.stringify(ended) ===
+      JSON.stringify(["abcd", "dcba", "dcba", "abcd", "abcd", "dcba", "dcba", "abcd", "dcba"]),
+  );
+  dropdown.close();
+
+  const unreleased = [];
+  dropdown.show(trigger, keyed(["a", "b", "c", "d"]));
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { button: 0 }));
+  dropdown.update(keyed(["d", "c", "b", "a"]));
+  window.document.dispatchEvent(pointer("pointermove", { buttons: 1 }));
+  await tick();
+  unreleased.push(order());
+  window.document.dispatchEvent(pointer("pointermove", { buttons: 0 }));
+  await tick();
+  unreleased.push(order());
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { button: 0 }));
+  dropdown.update(keyed(["a", "b", "c", "d"]));
+  window.dispatchEvent(new window.Event("blur"));
+  await tick();
+  unreleased.push(order());
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { pointerType: "touch", button: 0 }));
+  dropdown.update(keyed(["d", "c", "b", "a"]));
+  window.document.dispatchEvent(pointer("pointerup", { pointerType: "touch", button: 0 }));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  unreleased.push(order());
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { pointerType: "touch", button: 0 }));
+  dropdown.update(keyed(["a", "b", "c", "d"]));
+  window.document.dispatchEvent(pointer("pointercancel", { pointerType: "touch" }));
+  await tick();
+  unreleased.push(order());
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { pointerType: "touch", button: 0 }));
+  window.document.dispatchEvent(pointer("pointerup", { pointerType: "touch", button: 0 }));
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { button: 0 }));
+  dropdown.update(keyed(["d", "c", "b", "a"]));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  unreleased.push(order());
+  window.document.dispatchEvent(pointer("pointerup", { button: 0 }));
+  await tick();
+  unreleased.push(order());
+  check(
+    "a press whose release never comes ends when the pointer moves with no button down or the window loses the focus, a tap that no click follows ends half a second after its release, a cancel ends a press, and a new press stops the timer of the tap before it",
+    JSON.stringify(unreleased) === JSON.stringify(["abcd", "dcba", "abcd", "dcba", "abcd", "abcd", "dcba"]),
+  );
+  dropdown.close();
+
+  const inner = new DropdownMenu();
+  const nested = (names) =>
+    names.map((name) => ({
+      label: name,
+      key: name,
+      onClick: () => undefined,
+      onContextMenu: (row, point) => inner.show(row, [{ label: "Delete", onClick: () => undefined }], point),
+    }));
+  dropdown.show(trigger, nested(["a", "b", "c"]));
+  const opener = itemsOf(menuEl())[1];
+  opener?.dispatchEvent(pointer("pointerdown", { pointerType: "mouse", button: 2 }));
+  dropdown.update(nested(["c", "b", "a"]));
+  opener?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 1, clientY: 1 }));
+  await tick();
+  const openedNested = order() === "abc" && opener?.isConnected === true && inner.isOpen;
+  dropdown.update(nested(["b", "c", "a"]));
+  await tick();
+  const whileNested = openedNested && order() === "abc" && opener?.isConnected === true;
+  inner.close();
+  await tick();
+  await tick();
+  check(
+    "a list that lands as a row's own menu opens, or while it is open, waits until that menu closes, however the focus moves, so the row the menu hangs on stays, and then the newest list lands",
+    whileNested && order() === "bca" && itemsOf(menuEl())[0] === opener,
+  );
+  inner.show(opener, [{ label: "Delete", onClick: () => undefined }], { x: 1, y: 1 });
+  trigger.dispatchEvent(pointer("pointerdown", { pointerType: "mouse", button: 2 }));
+  check(
+    "a press on the trigger of the menu a row's menu hangs on closes only the row's menu and gives its focus back to the row",
+    !inner.isOpen && dropdown.isOpen && window.document.activeElement === opener,
+  );
+  inner.close();
+  dropdown.close();
+  dropdown.show(trigger, keyed(["a", "b"]));
+  itemsOf(menuEl())[0]?.focus();
+  const pressedAway = window.document.body.appendChild(window.document.createElement("div"));
+  pressedAway.dispatchEvent(pointer("pointerdown", { pointerType: "mouse", button: 0 }));
+  check(
+    "an outside press that closes a menu whose trigger sits in no menu leaves the focus off that trigger",
+    !dropdown.isOpen && window.document.activeElement !== trigger,
+  );
+  pressedAway.remove();
+  dropdown.show(trigger, nested(["a", "b", "c"]));
+  inner.show(itemsOf(menuEl())[1], [{ label: "Delete", onClick: () => undefined }], { x: 1, y: 1 });
+  const away = window.document.body.appendChild(window.document.createElement("button"));
+  away.focus();
+  check(
+    "a focus move from a row's menu to outside both menus closes both",
+    !inner.isOpen && !dropdown.isOpen,
+  );
+  away.remove();
+  inner.dispose();
+  dropdown.close();
+
+  const acted = [];
+  dropdown.show(trigger, [
+    { label: "Row", key: "row", onClick: () => acted.push("click"), onContextMenu: () => acted.push("menu") },
+  ]);
+  const ctrlRow = itemsOf(menuEl())[0];
+  ctrlRow?.dispatchEvent(pointer("pointerdown", { button: 0, ctrlKey: true }));
+  ctrlRow?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+  ctrlRow?.dispatchEvent(new window.MouseEvent("click", { bubbles: true, button: 0, ctrlKey: true, detail: 1 }));
+  const afterCtrl = JSON.stringify(acted);
+  ctrlRow?.dispatchEvent(pointer("pointerdown", { button: 0 }));
+  ctrlRow?.dispatchEvent(new window.MouseEvent("click", { bubbles: true, button: 0, detail: 1 }));
+  dropdown.show(trigger, [
+    { label: "Row", key: "row", onClick: () => acted.push("click"), onContextMenu: () => acted.push("menu") },
+  ]);
+  const chromiumRow = itemsOf(menuEl())[0];
+  chromiumRow?.dispatchEvent(pointer("pointerdown", { button: 0, ctrlKey: true }));
+  chromiumRow?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+  chromiumRow?.dispatchEvent(new window.MouseEvent("click", { bubbles: true, ctrlKey: true, detail: 0 }));
+  check(
+    "a Ctrl+click that opens a row's menu and then clicks, as WebKit's does on macOS, runs only the menu, while the next click, or a keyboard click after a Chromium Ctrl+click that sends no click, runs the row",
+    afterCtrl === JSON.stringify(["menu"]) &&
+      JSON.stringify(acted) === JSON.stringify(["menu", "click", "menu", "click"]),
+  );
+  dropdown.close();
 
   dropdown.show(trigger, [{ label: "Only", onClick: () => undefined }], { x: 10, y: 10 });
   const pointed = menuEl();
