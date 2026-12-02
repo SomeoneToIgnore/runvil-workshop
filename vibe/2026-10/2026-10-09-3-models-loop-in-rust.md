@@ -929,7 +929,7 @@ Phase 0 migrates every handle-first call and adds tests for the new forms and th
     - a passage on `replace(first, last, records...)` and its bounds, and on record views: a record read from a list is read-only, its `type()` is `userdata`, and changes go through `replace`.
   - `src/language/17-quick-reference.md`, the `messages` table (lines 83 to 97): add `list:replace`, `#list`, and `list[i]` rows; `list:append` validates the record and drops extra fields instead of appending it unchanged; the `record.*` rows read a read-only view.
   - Also, as Technical Design adds, chapter 11 line 129 and the list's `pairs` behavior, which commit `b5ea5d9b4` set: a `pairs` loop over a list stops at the record count it started with, so a loop that appends to the list ends, while `ipairs` reads the live list, so the two visit different records when the loop edits the list.
-- Tests: the books build, run as written: `$env:RUNVIL_DOCS = '../runvil-docs'; cargo xtask site --books-only`.
+- Tests: the books build, run as written: `Push-Location ../runvil; $env:RUNVIL_DOCS = '../runvil-docs'; cargo xtask site --books-only; Pop-Location`.
 - Verify: the books build above rebuilds cleanly (`runvil-docs/CONTRIBUTING.md`, line 7). The `runvil` code is unchanged since Step 1, so the Project Survey's commands are not rerun for this step, and the marker commit changes only the plan.
 - Commit, in `runvil-docs`: `Describe handle methods and the Rust-backed messages list`.
 
