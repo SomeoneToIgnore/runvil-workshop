@@ -23,10 +23,10 @@ use harness_gateway_client::GatewayBroker;
 use runvil::effect::Round;
 use runvil::harness::{InferenceBroker, PieceSink};
 use runvil::model::{
-    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
-    make_completion_error, phrase,
+    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, make_completion_error,
+    phrase,
 };
-use runvil::{BoxFuture, Error, ErrorCode};
+use runvil::{BoxFuture, Error, ErrorCode, ToolInfo};
 use serde_json::Value;
 use workshop_menu::MenuHandles;
 use workshop_registry::Registry;
@@ -111,7 +111,7 @@ impl InferenceBroker for WorkshopBroker {
         &self,
         binding: ModelBinding,
         messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
+        tools: Vec<Arc<ToolInfo>>,
         mut options: CompletionOptions,
         round: Round,
         on_piece: Option<PieceSink>,
