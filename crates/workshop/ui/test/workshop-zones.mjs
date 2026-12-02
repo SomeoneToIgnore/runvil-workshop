@@ -1052,11 +1052,12 @@ await flush();
 const pressed = rowsNow()[1];
 pressed?.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
 await flush();
-const landedWhilePressed = !rowMenuOpen() && rowsNow().length === 3 && rowsNow().includes(pressed);
+const heldWhilePressed = !rowMenuOpen() && rowsNow().length === 2 && rowsNow()[1] === pressed;
 pressed?.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true }));
+await flush();
 check(
-  "a held list that lands during a press on a history row keeps the pressed row's element",
-  landedWhilePressed && pressed?.isConnected === true,
+  "a held list that lands during a press on a history row waits for the release, and then lands keeping the pressed row's element",
+  heldWhilePressed && rowsNow().length === 3 && rowsNow().includes(pressed),
 );
 const grabbed = rowsNow()[2];
 grabbed?.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
@@ -1073,11 +1074,12 @@ againSocket.onmessage?.({
   }),
 });
 await flush();
-const grabbedKept = rowsNow().length === 4 && rowsNow().includes(grabbed);
+const grabbedHeld = rowsNow().length === 3 && rowsNow()[2] === grabbed;
 grabbed?.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true }));
+await flush();
 check(
-  "a list that lands during a press on a history row with no row menu open keeps the pressed row's element",
-  grabbedKept && grabbed?.isConnected === true,
+  "a list that lands during a press on a history row with no row menu open waits for the release, and then lands keeping the pressed row's element",
+  grabbedHeld && rowsNow().length === 4 && rowsNow().includes(grabbed),
 );
 window.document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
 await flush();
@@ -1160,6 +1162,8 @@ check(
 againSocket.onmessage?.({
   data: JSON.stringify({ type: "agent_session", session: "p5", agent: "chat" }),
 });
+await flush();
+await new Promise((resolve) => window.requestAnimationFrame(resolve));
 await flush();
 await Commands.execute("composer.showComposerHistory");
 await flush();
