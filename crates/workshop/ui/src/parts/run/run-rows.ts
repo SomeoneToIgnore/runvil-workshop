@@ -3,7 +3,7 @@
 // key present in the prompt except `uses`, which has nothing to
 // bind, appears as exactly one row: name, description, and runvil
 // read-only; one row for each top-level property
-// of the `args` schema, its control chosen by the property's type, with
+// of `inputSchema`, its control chosen by the property's type, with
 // the required marker and the default prefilled; model roles
 // read-only; max_tool_iterations numeric with the runtime-default
 // placeholder. No bind-time validation runs here - validation is the
@@ -158,8 +158,8 @@ export function renderContractRows(container: HTMLElement, contract: RunContract
     rows.appendChild(row("runvil", [readOnly(String(contract.runvil))]));
   }
 
-  const required = contract.args.required ?? [];
-  for (const [name, arg] of Object.entries(contract.args.properties ?? {})) {
+  const required = contract.inputSchema.required ?? [];
+  for (const [name, arg] of Object.entries(contract.inputSchema.properties ?? {})) {
     // The description is a visible second line under the label, not a tooltip.
     rows.appendChild(
       row(name, [argControl(name, arg)], {

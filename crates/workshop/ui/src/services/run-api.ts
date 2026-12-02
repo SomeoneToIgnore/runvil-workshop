@@ -26,8 +26,8 @@ export type RunContractSchemaType =
   | "object";
 
 /**
- * One node of the `args` declaration, a subset of JSON Schema. The root
- * is an object node whose properties are the prompt's arguments.
+ * One node of the `input_schema` declaration, a subset of JSON Schema. The
+ * root is an object node whose properties are the prompt's arguments.
  */
 export interface RunContractSchema {
   readonly type: RunContractSchemaType;
@@ -60,14 +60,19 @@ export interface RunContractModel {
 /** The Run-window contract: everything the panel renders. */
 export interface RunContract {
   readonly name: string;
+  readonly title: string | null;
   readonly description: string;
   /** The Engine major the `runvil:` key declares; null when absent. */
   readonly runvil: number | null;
   /** The declared tool-loop cap; null for the runtime default. */
   readonly maxToolIterations: number | null;
   readonly uses: readonly RunContractPack[];
-  /** The `args` declaration: an object node. */
-  readonly args: RunContractSchema;
+  /** The prompt's `input_schema` (`args` in frontmatter): an object node. */
+  readonly inputSchema: RunContractSchema;
+  readonly readOnlyHint: boolean | null;
+  readonly destructiveHint: boolean | null;
+  readonly idempotentHint: boolean | null;
+  readonly openWorldHint: boolean | null;
   readonly models: readonly RunContractModel[];
 }
 
@@ -198,12 +203,43 @@ function parseModel(value: unknown): RunContractModel | null {
   };
 }
 
+function isOptionalString(value: unknown): value is string | null | undefined {
+  return value === undefined || value === null || typeof value === "string";
+}
+
+function isOptionalBoolean(value: unknown): value is boolean | null | undefined {
+  return value === undefined || value === null || typeof value === "boolean";
+}
+
 function parseContract(body: unknown): RunContract | null {
   if (!isRecord(body)) {
     return null;
   }
-  const { name, description, runvil, max_tool_iterations, uses, models } = body;
+  const {
+    name,
+    title,
+    description,
+    runvil,
+    max_tool_iterations,
+    uses,
+    read_only_hint,
+    destructive_hint,
+    idempotent_hint,
+    open_world_hint,
+    models,
+  } = body;
   if (typeof name !== "string" || typeof description !== "string") {
+    return null;
+  }
+  if (!isOptionalString(title)) {
+    return null;
+  }
+  if (
+    !isOptionalBoolean(read_only_hint) ||
+    !isOptionalBoolean(destructive_hint) ||
+    !isOptionalBoolean(idempotent_hint) ||
+    !isOptionalBoolean(open_world_hint)
+  ) {
     return null;
   }
   if (runvil !== null && typeof runvil !== "number") {
@@ -224,8 +260,8 @@ function parseContract(body: unknown): RunContract | null {
     parsedPacks.push(parsed);
   }
   // The root of the declaration is an object node.
-  const args = parseSchema(body.args);
-  if (args === null || args.type !== "object") {
+  const inputSchema = parseSchema(body.input_schema);
+  if (inputSchema === null || inputSchema.type !== "object") {
     return null;
   }
   const parsedModels: RunContractModel[] = [];
@@ -238,11 +274,16 @@ function parseContract(body: unknown): RunContract | null {
   }
   return {
     name,
+    title: title ?? null,
     description,
     runvil: runvil ?? null,
     maxToolIterations: max_tool_iterations ?? null,
     uses: parsedPacks,
-    args,
+    inputSchema,
+    readOnlyHint: read_only_hint ?? null,
+    destructiveHint: destructive_hint ?? null,
+    idempotentHint: idempotent_hint ?? null,
+    openWorldHint: open_world_hint ?? null,
     models: parsedModels,
   };
 }

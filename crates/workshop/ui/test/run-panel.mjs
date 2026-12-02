@@ -128,7 +128,7 @@ function contractFor(name) {
     runvil: 1,
     max_tool_iterations: 12,
     uses: [{ id: "tools/web" }],
-    args: {
+    input_schema: {
       type: "object",
       properties: {
         deep: { type: "boolean", default: false },
@@ -509,11 +509,16 @@ check("the Run button does nothing when clicked", calls.length === fetchesBefore
 const noArgsRows = window.document.createElement("div");
 renderContractRows(noArgsRows, {
   name: "noargs",
+  title: null,
   description: "",
   runvil: null,
   maxToolIterations: null,
   uses: [],
-  args: { type: "object", properties: {}, additionalProperties: false },
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  readOnlyHint: null,
+  destructiveHint: null,
+  idempotentHint: null,
+  openWorldHint: null,
   models: [],
 });
 check(

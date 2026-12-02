@@ -35,11 +35,12 @@ function check(name, condition) {
 // The full-frontmatter contract, as POST /prompts/contract answers it.
 const CONTRACT = {
   name: "papergate",
+  title: "Paper Screener",
   description: "Screens papers",
   runvil: 1,
   max_tool_iterations: 12,
   uses: [{ id: "tools/web" }],
-  args: {
+  input_schema: {
     type: "object",
     properties: {
       deep: { type: "boolean", default: false },
@@ -56,6 +57,10 @@ const CONTRACT = {
     required: ["topic"],
     additionalProperties: false,
   },
+  read_only_hint: true,
+  destructive_hint: false,
+  idempotent_hint: true,
+  open_world_hint: false,
   models: [
     { label: "strong", min_context: 32000, thinking: true },
   ],
@@ -92,36 +97,41 @@ const json = (body, status = 200) => ({
   check(
     "scalars narrow",
     contract.name === "papergate" &&
+      contract.title === "Paper Screener" &&
       contract.description === "Screens papers" &&
       contract.runvil === 1 &&
-      contract.maxToolIterations === 12,
+      contract.maxToolIterations === 12 &&
+      contract.readOnlyHint === true &&
+      contract.destructiveHint === false &&
+      contract.idempotentHint === true &&
+      contract.openWorldHint === false,
   );
   check(
     "uses narrow",
     contract.uses.length === 1 && contract.uses[0].id === "tools/web",
   );
   check("a contract without tools narrows with no tools section", !("tools" in contract));
-  const { args } = contract;
+  const { inputSchema } = contract;
   check(
-    "the args root narrows as an object node with its required list",
-    args.type === "object" &&
-      args.additionalProperties === false &&
-      args.required?.join(",") === "topic",
+    "the inputSchema root narrows as an object node with its required list",
+    inputSchema.type === "object" &&
+      inputSchema.additionalProperties === false &&
+      inputSchema.required?.join(",") === "topic",
   );
   // The Run window draws one row per property, top to bottom, so the
   // narrowed properties must keep the order the server sends them.
   check(
     "the properties keep the order the server sends them",
-    Object.keys(args.properties ?? {}).join(",") === "deep,focus,limit,opts,tone,topic",
+    Object.keys(inputSchema.properties ?? {}).join(",") === "deep,focus,limit,opts,tone,topic",
   );
   check(
     "a property narrows with its type and default",
-    args.properties.topic.type === "string" &&
-      args.properties.topic.default === undefined &&
-      args.properties.deep.type === "boolean" &&
-      args.properties.deep.default === false &&
-      args.properties.limit.type === "integer" &&
-      args.properties.limit.default === 5,
+    inputSchema.properties.topic.type === "string" &&
+      inputSchema.properties.topic.default === undefined &&
+      inputSchema.properties.deep.type === "boolean" &&
+      inputSchema.properties.deep.default === false &&
+      inputSchema.properties.limit.type === "integer" &&
+      inputSchema.properties.limit.default === 5,
   );
   // The Run window shows a described arg's text as a second line under its
   // label and draws no line for an undescribed one, so the narrowed
@@ -129,28 +139,28 @@ const json = (body, status = 200) => ({
   // gives none.
   check(
     "an arg's description narrows to its text, or to nothing when the prompt gives none",
-    args.properties.topic.description === "the topic" &&
-      args.properties.deep.description === undefined &&
-      args.properties.limit.description === undefined,
+    inputSchema.properties.topic.description === "the topic" &&
+      inputSchema.properties.deep.description === undefined &&
+      inputSchema.properties.limit.description === undefined,
   );
   check(
     "an enum narrows to its allowed values, strings or integers",
-    args.properties.tone.enum?.join(",") === "formal,casual" &&
-      args.properties.opts.properties.depth.enum?.join(",") === "1,2" &&
-      args.properties.opts.properties.depth.enum?.[0] === 1,
+    inputSchema.properties.tone.enum?.join(",") === "formal,casual" &&
+      inputSchema.properties.opts.properties.depth.enum?.join(",") === "1,2" &&
+      inputSchema.properties.opts.properties.depth.enum?.[0] === 1,
   );
   check(
     "an array node narrows its items and keeps its default",
-    args.properties.focus.type === "array" &&
-      args.properties.focus.items?.type === "string" &&
-      JSON.stringify(args.properties.focus.default) === '["methods"]',
+    inputSchema.properties.focus.type === "array" &&
+      inputSchema.properties.focus.items?.type === "string" &&
+      JSON.stringify(inputSchema.properties.focus.default) === '["methods"]',
   );
   check(
     "a nested object node narrows its own properties",
-    args.properties.opts.type === "object" &&
-      args.properties.opts.additionalProperties === true &&
-      args.properties.opts.required === undefined &&
-      args.properties.opts.properties.depth.type === "integer",
+    inputSchema.properties.opts.type === "object" &&
+      inputSchema.properties.opts.additionalProperties === true &&
+      inputSchema.properties.opts.required === undefined &&
+      inputSchema.properties.opts.properties.depth.type === "integer",
   );
   check(
     "model roles narrow",
@@ -171,7 +181,7 @@ const json = (body, status = 200) => ({
       runvil: null,
       max_tool_iterations: null,
       uses: [],
-      args: {
+      input_schema: {
         type: "object",
         properties: {
           text: { type: "string", description: "Freeform text for this prompt" },
@@ -184,14 +194,62 @@ const json = (body, status = 200) => ({
   const contract = await fetchPromptContract("bare.md", "text");
   check(
     "absent sections narrow to null",
-    contract.runvil === null && contract.maxToolIterations === null,
+    contract.title === null &&
+      contract.runvil === null &&
+      contract.maxToolIterations === null &&
+      contract.readOnlyHint === null &&
+      contract.destructiveHint === null &&
+      contract.idempotentHint === null &&
+      contract.openWorldHint === null,
   );
   check(
     "the default declaration narrows to one optional string named text",
-    Object.keys(contract.args.properties ?? {}).join(",") === "text" &&
-      contract.args.properties.text.type === "string" &&
-      contract.args.properties.text.description === "Freeform text for this prompt" &&
-      contract.args.required === undefined,
+    Object.keys(contract.inputSchema.properties ?? {}).join(",") === "text" &&
+      contract.inputSchema.properties.text.type === "string" &&
+      contract.inputSchema.properties.text.description === "Freeform text for this prompt" &&
+      contract.inputSchema.required === undefined,
+  );
+}
+
+{
+  scriptFetch(() =>
+    json({
+      ...CONTRACT,
+      title: null,
+      read_only_hint: null,
+      destructive_hint: null,
+      idempotent_hint: null,
+      open_world_hint: null,
+    }),
+  );
+  const contract = await fetchPromptContract("null-hints.md", "text");
+  check(
+    "explicit null title and hints narrow to null",
+    contract.title === null &&
+      contract.readOnlyHint === null &&
+      contract.destructiveHint === null &&
+      contract.idempotentHint === null &&
+      contract.openWorldHint === null,
+  );
+}
+
+for (const [field, bad] of [
+  ["title", 42],
+  ["read_only_hint", "yes"],
+  ["destructive_hint", 1],
+  ["idempotent_hint", {}],
+  ["open_world_hint", []],
+]) {
+  scriptFetch(() => json({ ...CONTRACT, [field]: bad }));
+  let caught = null;
+  try {
+    await fetchPromptContract("p.md", "text");
+  } catch (error) {
+    caught = error;
+  }
+  check(
+    `an invalid ${field} type is a shape failure`,
+    caught !== null && caught.code === "unexpected_shape",
   );
 }
 
@@ -239,7 +297,7 @@ const json = (body, status = 200) => ({
   scriptFetch(() =>
     json({
       ...CONTRACT,
-      args: {
+      input_schema: {
         type: "object",
         properties: { when: { type: "date" } },
         additionalProperties: false,
@@ -262,7 +320,7 @@ const json = (body, status = 200) => ({
   scriptFetch(() =>
     json({
       ...CONTRACT,
-      args: {
+      input_schema: {
         type: "object",
         properties: { tags: { type: "array", items: { type: "date" } } },
         additionalProperties: false,
@@ -282,7 +340,7 @@ const json = (body, status = 200) => ({
 }
 
 {
-  scriptFetch(() => json({ ...CONTRACT, args: { type: "string" } }));
+  scriptFetch(() => json({ ...CONTRACT, input_schema: { type: "string" } }));
   let caught = null;
   try {
     await fetchPromptContract("p.md", "text");

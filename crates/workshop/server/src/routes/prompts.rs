@@ -3,11 +3,10 @@
 //!
 //! The parse route is pure - no state, no disk, no clock: it turns the
 //! posted markdown into the contract the Run window renders, or a `422`
-//! envelope naming the parse failure kind and line. The parser's own
-//! types are `Deserialize`-only, so the wire DTO is hand-written
-//! `Serialize` structs built from [`Frontmatter`] accessors. Its `args`
-//! field is the JSON Schema that
-//! [`ArgsSchema::as_json`](runvil::prompt::ArgsSchema::as_json) gives.
+//! envelope naming the parse failure kind and line. The wire DTO
+//! flattens [`Prompt::tool_info`] (`name`, `description`,
+//! `input_schema`, and any declared `title` or behavior hints) beside
+//! the execution declarations read from [`Prompt::frontmatter`].
 
 use std::num::NonZeroU32;
 
@@ -15,12 +14,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use runvil::Prompt;
 use runvil::model::ModelRole;
 use runvil::packs::{PackId, PackRef};
-use runvil::prompt::{Frontmatter, RoleRequirements};
+use runvil::prompt::RoleRequirements;
+use runvil::{Prompt, ToolInfo};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::error::AppError;
 
@@ -41,22 +39,19 @@ struct ContractRequest {
 }
 
 /// The Run-window contract: everything the panel renders, built from
-/// the parsed frontmatter.
+/// the parsed prompt.
 #[derive(Debug, Serialize)]
 struct ContractResponse<'a> {
-    /// The prompt's identifier.
-    name: &'a str,
-    /// The one-line description shown in listings.
-    description: &'a str,
+    /// The callable tool metadata built from the prompt's `name`,
+    /// `title`, `description`, `args`, and `annotations` declarations.
+    #[serde(flatten)]
+    tool: &'a ToolInfo,
     /// The Engine major the `runvil:` key declares; `null` when absent.
     runvil: Option<u32>,
     /// The declared tool-loop cap; `null` for the runtime default.
     max_tool_iterations: Option<u32>,
     /// The declared Packs, in declaration order.
     uses: Vec<PackDto<'a>>,
-    /// The `args` declaration as JSON Schema. The root is an object node,
-    /// and its `properties` are the prompt's arguments by name.
-    args: &'a Value,
     /// The declared model roles, sorted by label.
     models: Vec<ModelDto>,
 }
@@ -96,15 +91,14 @@ impl ModelDto {
     }
 }
 
-impl<'a> From<&'a Frontmatter> for ContractResponse<'a> {
-    fn from(frontmatter: &'a Frontmatter) -> Self {
+impl<'a> From<&'a Prompt> for ContractResponse<'a> {
+    fn from(prompt: &'a Prompt) -> Self {
+        let frontmatter = prompt.frontmatter();
         Self {
-            name: frontmatter.name(),
-            description: frontmatter.description(),
+            tool: prompt.tool_info().as_ref(),
             runvil: frontmatter.runvil(),
             max_tool_iterations: frontmatter.max_tool_iterations().map(NonZeroU32::get),
             uses: frontmatter.uses().iter().map(PackDto::from).collect(),
-            args: frontmatter.args().as_json(),
             models: ModelRole::ALL
                 .into_iter()
                 .filter_map(|role| {
@@ -126,11 +120,7 @@ impl<'a> From<&'a Frontmatter> for ContractResponse<'a> {
 /// prompt that is missing or malformed is not reported here.
 async fn contract(Json(body): Json<ContractRequest>) -> Response {
     match Prompt::parse(&|_: &str| Ok(body.text.clone()), &body.name) {
-        Ok(prompt) => (
-            StatusCode::OK,
-            Json(ContractResponse::from(prompt.frontmatter())),
-        )
-            .into_response(),
+        Ok(prompt) => (StatusCode::OK, Json(ContractResponse::from(&prompt))).into_response(),
         Err(error) => AppError::prompt_parse(&error).into_response(),
     }
 }

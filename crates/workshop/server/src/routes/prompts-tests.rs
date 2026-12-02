@@ -85,11 +85,11 @@ async fn a_full_frontmatter_prompt_answers_every_contract_section() {
             { "id": "poop" },
         ])
     );
-    // The declaration is sent as JSON Schema: every object node writes
-    // `additionalProperties`, and `required` lists the fields a caller
-    // must send.
+    // The declaration is sent as JSON Schema under `input_schema`: every
+    // object node writes `additionalProperties`, and `required` lists the
+    // fields a caller must send.
     assert_eq!(
-        json["args"],
+        json["input_schema"],
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -147,7 +147,7 @@ async fn a_prompt_without_args_yields_the_default_declaration() {
     let (status, json) = post_contract(body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        json["args"],
+        json["input_schema"],
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -208,4 +208,46 @@ async fn the_dto_serializes_absent_declarations_as_nulls() {
     // Absent declarations serialize as explicit nulls, not missing keys.
     assert!(json["max_tool_iterations"].is_null());
     assert!(json["runvil"].is_null());
+    // Optional ToolInfo fields that the prompt leaves out are omitted.
+    for omitted in [
+        "title",
+        "read_only_hint",
+        "destructive_hint",
+        "idempotent_hint",
+        "open_world_hint",
+    ] {
+        assert!(
+            json.get(omitted).is_none(),
+            "an unset {omitted} is omitted from the flattened ToolInfo: {json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn title_and_annotations_flatten_onto_the_contract_through_tool_info() {
+    let text = r"---
+name: annotated
+title: Paper Screener
+description: screens a submission
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+---
+
+## S
+
+p
+";
+    let body = serde_json::json!({ "name": "annotated", "text": text });
+    let (status, json) = post_contract(body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["name"], "annotated");
+    assert_eq!(json["title"], "Paper Screener");
+    assert_eq!(json["description"], "screens a submission");
+    assert_eq!(json["read_only_hint"], true);
+    assert_eq!(json["destructive_hint"], false);
+    assert_eq!(json["idempotent_hint"], true);
+    assert_eq!(json["open_world_hint"], false);
 }
