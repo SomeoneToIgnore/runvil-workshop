@@ -1,13 +1,13 @@
 // The floating action menu for the Workshop family's UIs: a list of
 // action buttons anchored below (or, at the viewport's bottom edge,
 // above) a trigger element, rendered on the `.menu` / `.menu-item`
-// surface from dropdown.css. The workshop's mode chip and model picker
-// use it.
+// surface from dropdown.css. The workshop's mode chip, model picker,
+// chat history, and the history's row menu use it.
 //
 // Ported from the vendored murm-ui dropdown, cut to what the consumers
-// use: no disabled items, no alignment or width options, and the
-// open-menu handle lives on an instance the owner disposes instead of
-// in module state.
+// use: no disabled items, only the placement options `placement`, `from`,
+// `inset`, `offsetX`, and `offsetY`, and the open-menu handle lives on an
+// instance the owner disposes instead of in module state.
 //
 // Derived from murm-ui 0.2.0 `components/dropdown.ts`, copyright (c) 2026
 // Lev Morozov, MIT License; the full notice is in THIRD_PARTY_NOTICES.md.
@@ -25,7 +25,12 @@ export interface DropdownItem {
   selected?: boolean;
   danger?: boolean;
   title?: string;
+  /**
+   * Identifies the row across an `update`, so the focus stays on it, and
+   * so does its element while its rendering is unchanged.
+   */
   key?: string;
+  /** Marks the row of the item the owner holds now. */
   current?: boolean;
   onClick: () => void;
   onContextMenu?: (row: HTMLElement, point: Readonly<{ x: number; y: number }>) => void;
@@ -44,22 +49,47 @@ export interface DropdownOptions {
   readonly className?: string;
   /** Which side of the trigger the menu opens on; default below, flipping above at the bottom edge. */
   readonly placement?: "above" | "below";
-  /** Pixels added to the trigger's left edge (negative moves left); default 0. */
+  /** Pixels added to the trigger's edge that `from` names, its left one by default (negative moves left); default 0. */
   readonly offsetX?: number;
+  /** Pixels between the trigger and the menu; default 4. */
   readonly offsetY?: number;
+  /** The trigger edge `offsetX` counts from; default left. */
   readonly from?: "left" | "right";
+  /**
+   * When set, the menu shifts along its row to stay this many pixels
+   * inside the window, instead of lining up with the trigger's right edge.
+   */
   readonly inset?: number;
+  /**
+   * Where Escape, and every other close that restores the focus, returns
+   * it instead of the trigger, as a menu a command opened returns it to
+   * where it was.
+   */
   readonly returnTo?: HTMLElement;
+  /** Runs each time the menu closes, however it closes. */
   readonly onClose?: () => void;
   readonly label?: string;
 }
 
 /**
  * Shows floating menus of action buttons. An instance owns at most one
- * open menu: showing another closes the first, and showing from the same
- * trigger toggles the open one closed. The menu closes on an outside
- * pointer press, Escape (restoring the trigger's focus), Tab, or an item
- * activation; ArrowUp/ArrowDown/Home/End move focus through the items.
+ * open menu: showing another closes the first, showing an anchored menu
+ * from the same trigger toggles it closed, and showing a point menu from
+ * the same trigger opens it anew at the new point; `update` replaces the
+ * open menu's rows in place, keeping the focused row by its `key` and the
+ * scroll, and holds a list that lands during a press on the menu or while
+ * a menu opened from one of its rows is open. The menu closes on an item
+ * activation, on Escape while it holds the focus (restoring the focus to
+ * `returnTo` when it can take it, else to the trigger), on a pointer press
+ * outside it, its trigger, and the menus opened from it, on the focus
+ * leaving it for outside it and those menus, and on a `focusin` outside
+ * them and its trigger. An outside press that closes a nested menu that
+ * held the focus gives the focus back to its trigger row. A row with
+ * `onContextMenu` ignores the pointer click that follows a context menu on
+ * it, as WebKit's Ctrl+click sends. A bare Tab is canceled, and Shift+Tab
+ * leaves the menu; ArrowUp/ArrowDown/Home/End move focus through the
+ * items. A menu opened at a point closes when the window resizes, giving
+ * the focus it held back as Escape does; an anchored one is placed again.
  */
 export class DropdownMenu {
   private readonly itemOf = new WeakMap<HTMLButtonElement, DropdownItem>();
@@ -124,7 +154,9 @@ export class DropdownMenu {
 
     // Fixed positioning against the viewport: below the trigger, flipped
     // above when the menu would overflow the bottom edge, right-aligned
-    // to the trigger when it would overflow the right edge.
+    // to the trigger when it would overflow the right edge, or shifted to
+    // stay `inset` px inside the window when the owner sets one, and
+    // placed again when the window resizes.
     const place = (): void => {
       const triggerRect = trigger.getBoundingClientRect();
       const menuWidth = menu.offsetWidth;
@@ -434,6 +466,21 @@ export class DropdownMenu {
     this.active = entry;
   }
 
+  /**
+   * Replaces the open menu's rows with `items`, keeping the element of
+   * each row whose key and rendering did not change, so a press, a key, or
+   * the focus on it survives, and never moving the row that holds the
+   * focus: the other rows move around it. The focus stays on the row with
+   * the focused row's key, else at its index, and the scroll is kept with
+   * the focused row brought into view. While a press on the menu lasts, or
+   * a menu opened from one of its rows is open (`aria-expanded`), the
+   * newest list is held and lands one task after that ends. A press lasts
+   * until its activation: the `pointerup` of a primary mouse press; the
+   * `click`, `contextmenu`, or `auxclick` after a touch, pen, or
+   * other-button press, or 500 ms after its release; the `keyup` of a
+   * Space press. A `pointermove` with no button before the release,
+   * `pointercancel`, or a window `blur` ends it too.
+   */
   update(items: readonly DropdownItem[]): void {
     this.active?.update(items);
   }

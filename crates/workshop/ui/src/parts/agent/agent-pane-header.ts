@@ -1,11 +1,13 @@
-// The chat pane's header: three round-cornered buttons at the right end of
-// the right zone's tab strip - New Agent (+), More Actions (...), and
-// Close (x). Dockview builds one header renderer per group, so every group
-// gets the element and the stylesheet shows it for the right zone's groups
-// only (the zone stamp on the group, zones.ts). The buttons run commands
-// through the command registry, so the keybindings, the palette, and the
-// header share one behavior:
+// The chat pane's header: four round-cornered buttons at the right end of
+// the right zone's tab strip - New Agent (+), Chat History (clock), More
+// Actions (...), and Close (x). Dockview builds one header renderer per
+// group, so every group gets the element and the stylesheet shows it for
+// the right zone's groups only (the zone stamp on the group, zones.ts).
+// The buttons run commands through the command registry, so the
+// keybindings, the palette, and the header share one behavior:
 // - + runs New Chat Tab, which reuses an empty chat.
+// - the clock opens Show Chat History's menu of the listed chats at the
+//   button, and a second press closes it.
 // - ... opens the pane menu (Toggle Chat Pane, then the three close rows)
 //   at the button, with the group's active chat as the rows' target.
 // - x runs Toggle Chat Pane, hiding the pane the header belongs to.

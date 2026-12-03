@@ -49,8 +49,12 @@
 //! run and a first message, and a `resume` frame reopens one under its id:
 //! the journal replays the run's records through the conversation, so a
 //! socket that attaches sees the transcript, and the run takes the
-//! operator's messages once the replay has settled. A journal no file of
-//! which changed for 30 days is removed when the list is read.
+//! operator's messages once the replay has settled. A read of the list
+//! removes a journal no file of which changed for 30 days, and an ended
+//! journal stays, unlisted, until then; it removes a journal whose
+//! unfinished run has no first message once none of its files changed
+//! for 24 hours, and side files with no database at once. It never
+//! removes the journal of a conversation that runs.
 //!
 //! **Registry carve-out.** Conversations survive socket disconnect and
 //! sockets attach and detach (`socket`), so the launcher keeps the
@@ -562,9 +566,10 @@ impl AgentSessions {
     /// Opens the conversation with this id again from the unfinished run
     /// of its journal and returns it with its channels, as a launch does;
     /// a conversation that runs is returned as it is, so the resume
-    /// attaches to it. Each replayed record reaches the conversation as a
-    /// live one does, so the socket that attaches sees the transcript from
-    /// the top.
+    /// attaches to it; one that is closing is waited for, up to
+    /// `STOP_WAIT`, and reopened once it ends, else refused as `Closing`.
+    /// Each replayed record reaches the conversation as a live one does,
+    /// so the socket that attaches sees the transcript from the top.
     async fn reopen(
         &self,
         id: &str,
@@ -664,9 +669,12 @@ impl AgentSessions {
     /// The conversations the agent list names, newest first: each one
     /// whose journal holds an unfinished run and a first message, those
     /// that run in this process included. A journal is read again only
-    /// when one of its files changed since the last read. The files of a
-    /// journal none of which changed for [`JOURNAL_RETENTION`] are removed
-    /// first, unless its conversation runs.
+    /// when one of its files changed since the last read. After the reads
+    /// it removes, unless the conversation runs, the files of each journal
+    /// none of which changed for [`JOURNAL_RETENTION`], ended or not, of
+    /// each journal whose unfinished run has no first message and none of
+    /// whose files changed for [`EMPTY_RETENTION`], and side files with no
+    /// database.
     async fn resumable(&self) -> Vec<ResumableConversation> {
         let directory = self.inner.journals.clone();
         let found = tokio::task::spawn_blocking(move || journal_files(&directory))
@@ -886,8 +894,9 @@ impl AgentSessions {
         self.inner.journals.join(format!("{id}.db"))
     }
 
-    /// The running conversation with this id, when one exists: how a
-    /// socket reattaches after a disconnect.
+    /// The running conversation with this id, when one exists: what an
+    /// `attach` frame and `run_id` read; a reconnect reattaches through
+    /// `resume`.
     fn get(&self, id: &str) -> Option<Conversation> {
         self.inner.conversations.get(&ConversationId::new(id))
     }

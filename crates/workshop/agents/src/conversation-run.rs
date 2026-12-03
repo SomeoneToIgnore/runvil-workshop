@@ -24,12 +24,14 @@ impl Conversation {
     }
 
     /// Makes the Harness `harness` resolves to and runs it, or reports
-    /// the message of a Harness that could not be made as a run failure.
-    /// The run takes the operator's messages once the future made beside
-    /// the Harness resolves `true`, and each message sent before that
-    /// waits for it; `false` drops them and refuses each later one. A
-    /// close drops both the making and the run, and the conversation ends
-    /// with no report.
+    /// the message of a Harness that could not be made as a run with no
+    /// recorded end (`FailureKind::Unrecorded`). The run takes the
+    /// operator's messages once the future made beside the Harness
+    /// resolves `true`, and each message sent before that waits for it,
+    /// but a fresh launch refuses each one sent before its Harness is
+    /// made; `false` drops them and refuses each later one. A close drops
+    /// both the making and the run, and the conversation ends with no
+    /// report.
     pub async fn run_harness<L: Future<Output = bool>>(
         &self,
         harness: impl Future<Output = Result<(Harness, L), String>>,

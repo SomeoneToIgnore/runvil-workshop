@@ -197,9 +197,10 @@ export interface AgentEvent {
 }
 
 /**
- * The agent list pushed when an /agents/ws socket connects, beside the
- * conversations a journal holds unfinished, newest first. Ephemeral:
- * every push is the complete list, resent on every connect; there is no
+ * The agent list pushed when an /agents/ws socket connects, after each
+ * delete, on a `list` request, when a chat takes its first message, and
+ * when a run ends, beside the conversations a journal holds unfinished,
+ * newest first. Ephemeral: every push is the complete list; there is no
  * incremental form to lose.
  */
 export interface AgentsFrame {
@@ -269,7 +270,10 @@ export interface LaunchFrame {
   agent: string;
 }
 
-/** The client frame reattaching to a running session after a disconnect. */
+/**
+ * The client frame joining a running session. A reconnect sends `resume`
+ * instead, and only the tests send this now.
+ */
 export interface AttachFrame {
   type: "attach";
   session: string;

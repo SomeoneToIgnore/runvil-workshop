@@ -35,7 +35,7 @@ impl SessionState {
 /// What kind of failure a conversation is reporting: the machine-readable
 /// fact a client classifies on. The first two are turn failures the
 /// program survived (the built-in chat pcalls `models.loop` and returns
-/// to waiting); the last two end the run. Deliberately not
+/// to waiting); the last three end the run. Deliberately not
 /// `#[non_exhaustive]`: a client that labels each kind matches on it
 /// exhaustively, so a new kind fails that client's build until it is
 /// labelled instead of silently falling into a wildcard.

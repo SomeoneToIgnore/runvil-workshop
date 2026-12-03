@@ -1,15 +1,19 @@
-// The agent-session socket: one WebSocket to /agents/ws serving one agent
-// session - agent windows are modal, so the socket's whole life is one
-// session plus the agent list that precedes it. The frame shapes live in
+// The agent-session socket: one WebSocket to /agents/ws serving the agent
+// list and one agent session at a time: the last chat tab's own delete
+// starts the next session on the same socket, and a renewed resume starts
+// a new life of the session it held. The frame shapes live in
 // protocol.ts; the Rust half of the routing is
 // crates/workshop/server/src/agents/socket.rs.
 //
 // Routing follows the SPA's delivery discipline, one class per frame:
 //
 // - The `agents` list is an ephemeral complete snapshot, resent by the
-//   server on every connect: the newest push supersedes every older one.
-// - `agent_session` is the durable direct reply to a launch or attach; the
-//   acknowledged session id is retained here so a reconnect reattaches.
+//   server on every connect, after each delete, on a `list` request, when
+//   a chat takes its first message, and when a run ends: the newest push
+//   supersedes every older one.
+// - `agent_session` is the durable direct reply to a launch, attach, or
+//   resume; the acknowledged session id is retained here so a reconnect
+//   reattaches with `resume`.
 // - `agent_event` frames are durable: the server drains them in log order,
 //   and an attach replays the log from index zero, so this socket keeps a
 //   per-session cursor and drops already-delivered indices - the client
@@ -54,11 +58,13 @@ function defaultUrl(): string {
 
 /**
  * The client of one /agents/ws socket. Sessions outlive sockets: after a
- * dropout the socket reconnects with backoff and, when a session was
- * acknowledged, reattaches to it - the server replays the event log from
- * index zero, deduplicated here by the event cursor. A reattach refused
- * because the session ended while disconnected surfaces as an `onError`
- * message, exactly as the server sent it.
+ * dropout the socket reconnects with backoff and, when an acknowledged
+ * session has not ended, reattaches to it with `resume`, which attaches
+ * to the running conversation or reopens it from its journal - the server
+ * replays the event log from index zero, deduplicated here by the event
+ * cursor. A reattach the server refuses surfaces as `onReattachRefused`
+ * with the server's message, and a send or a cancel made before the
+ * reattach's `resume` is answered reports false.
  */
 export class AgentSocket extends Disposable {
   private socket: WebSocket | null = null;
@@ -69,7 +75,7 @@ export class AgentSocket extends Disposable {
   private nextIndex = 0;
 
   private readonly _onAgents = this._register(new Emitter<string[]>());
-  /** Fires for every pushed agent list - a complete snapshot per connect. */
+  /** Fires for every pushed agent list - a complete snapshot per push. */
   readonly onAgents: Event<string[]> = this._onAgents.event;
 
   private readonly _onResumable = this._register(new Emitter<ResumableConversation[]>());
@@ -99,7 +105,7 @@ export class AgentSocket extends Disposable {
   readonly onDelta: Event<AgentDeltaFrame> = this._onDelta.event;
 
   private readonly _onError = this._register(new Emitter<string>());
-  /** Fires for every server error frame, message as sent. */
+  /** Fires for every server error frame but the one that refuses a reattach's `resume`, message as sent. */
   readonly onError: Event<string> = this._onError.event;
 
   private readonly _onDiscardRefused = this._register(
@@ -115,6 +121,11 @@ export class AgentSocket extends Disposable {
   private ended = false;
 
   private readonly _onReattachRefused = this._register(new Emitter<string>());
+  /**
+   * Fires with the server's message when it refuses a reattach's `resume`
+   * or sends `session_ended` for the acknowledged session, and for nothing
+   * else.
+   */
   readonly onReattachRefused: Event<string> = this._onReattachRefused.event;
 
   private readonly _onDisconnect = this._register(new Emitter<void>());
@@ -150,8 +161,9 @@ export class AgentSocket extends Disposable {
       this.connections += 1;
       this.backoff.reset();
       // Sessions outlive sockets: a fresh connection reattaches to the
-      // acknowledged session. The replay from index zero that follows is
-      // deduplicated by the event cursor.
+      // acknowledged session unless its run ended, a refusal or
+      // `session_ended` released it, or `forget` ended it. The replay from
+      // index zero that follows is deduplicated by the event cursor.
       this.reattaching = false;
       if (this.acknowledged && !this.ended) {
         this.reattaching = true;
@@ -184,6 +196,7 @@ export class AgentSocket extends Disposable {
   /**
    * Sends one `attach` frame joining the running session with this id.
    * The failure contract matches `launch`: false when the socket is down.
+   * A reconnect reattaches with `resume` instead; only the tests call this.
    */
   attach(session: string): boolean {
     return this.sendFrame({ type: "attach", session } satisfies AttachFrame);
@@ -192,7 +205,9 @@ export class AgentSocket extends Disposable {
   /**
    * Sends one `resume` frame reopening the listed conversation with this
    * id. The failure contract matches `launch`: false when the socket is
-   * down.
+   * down; a resume of the acknowledged session after it ended clears that
+   * end and starts the cursor over, so the next connection sends it again,
+   * and it is answered as a reattach.
    */
   resume(session: string): boolean {
     const renewing = this.ended && this.acknowledged?.session === session;
@@ -208,9 +223,9 @@ export class AgentSocket extends Disposable {
   }
 
   /**
-   * Sends the operator's message; false when the socket is not open. The
-   * text goes byte-exact, at any time: it answers the waiting agent or
-   * steers its running turn.
+   * Sends the operator's message; false when the socket is not open or a
+   * reattach's `resume` waits for its answer. The text goes byte-exact, at
+   * any time: it answers the waiting agent or steers its running turn.
    */
   respond(text: string): boolean {
     return (
@@ -222,7 +237,8 @@ export class AgentSocket extends Disposable {
   /**
    * Fires the session's turn-cancel. The server answers with nothing -
    * cancellation is a stop reason, not an error - so the caller settles
-   * its own view. False when the socket is down.
+   * its own view. False when the socket is down or a reattach's `resume`
+   * waits for its answer.
    */
   cancelTurn(): boolean {
     return !this.reattaching && this.sendFrame({ type: "cancel" } satisfies AgentCancelFrame);
@@ -245,6 +261,11 @@ export class AgentSocket extends Disposable {
     return this.sendFrame({ type: "list" } satisfies ListFrame);
   }
 
+  /**
+   * Ends the acknowledged session for this socket: a reconnect no longer
+   * reattaches to it, and the refusal of a reattach already sent is
+   * dropped.
+   */
   forget(): void {
     this.ended = true;
   }
@@ -293,7 +314,9 @@ export class AgentSocket extends Disposable {
         // resets with it - otherwise a launch after a refused reattach (the
         // session died while disconnected) would silently swallow the new
         // log's head. A reattach to the same session keeps the cursor: that
-        // dedup is the replay contract.
+        // dedup is the replay contract; a resume of a session that ended
+        // starts the cursor over in `resume`, so its replay rebuilds the
+        // transcript.
         if (this.acknowledged !== null && this.acknowledged.session !== frame.session) {
           this.nextIndex = 0;
         }

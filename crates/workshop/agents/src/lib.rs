@@ -9,8 +9,9 @@
 //! [`Conversation`] hands it, streams the run's own rounds into it
 //! through [`Conversation::publish_delta`], and hands it to
 //! [`Conversation::run_harness`], which makes the run's Harness and
-//! drives the run. An agent that fails to parse is reported as a failed
-//! run and records none. [`Conversation::send_input`] sends the
+//! drives the run. An agent that fails to parse records none and is
+//! reported as a run with no recorded end, which the agent socket sends
+//! as `session_ended`. [`Conversation::send_input`] sends the
 //! operator's message to the run's main chain. A stop drops the round in
 //! flight and keeps the run going; a close drops the run without ending
 //! it, and the conversation ends when the run is dropped.

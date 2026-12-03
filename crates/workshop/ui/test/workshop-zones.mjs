@@ -207,8 +207,8 @@ globalThis.window = window;
 globalThis.document = window.document;
 
 // The agent panel composes an AgentSocket on init; a scripted stand-in
-// that never opens keeps the panel inert - this test drives placement,
-// not the agent wire.
+// that the tests open and drive frame by frame keeps the panel inert
+// until then, so the placement checks run without the agent wire.
 const agentSockets = [];
 globalThis.WebSocket = class {
   static CONNECTING = 0;
@@ -313,7 +313,7 @@ check(
   treePanel.group.element.dataset.wsZone === "left",
 );
 
-// --- The right group's header: New Agent, More Actions, Close ----------------------
+// --- The right group's header: New Agent, Chat History, More Actions, Close --------
 
 const paneHeader = agentPanel.group.element.querySelector(".ws-pane-header");
 const headerButtons = [...(paneHeader?.querySelectorAll(".ws-pane-header__button") ?? [])];

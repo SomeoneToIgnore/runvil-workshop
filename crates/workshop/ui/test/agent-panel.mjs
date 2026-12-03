@@ -1,7 +1,9 @@
 // The agent panel (src/parts/agent/agent-panel.ts) in jsdom over a fake
-// WebSocket: a new panel launches once per agent list; a restored tab
-// resumes its listed conversation or launches; closing a tab ends its
-// conversation. Run: node test/agent-panel.mjs
+// WebSocket: a new panel launches once per socket connection; a restored
+// tab resumes its listed conversation or launches; closing a tab releases
+// its conversation; deleting the tab's own chat closes the tab or starts a
+// new chat in it; deleting a chat, its refusals, and fresh lists keep the
+// tab's chats in step. Run: node test/agent-panel.mjs
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";

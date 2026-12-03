@@ -2,7 +2,9 @@
 // delegate: discovered agents render as launch buttons; an empty
 // discovery shows the empty note; clicking launches through the
 // delegate and disables the buttons until an error frees them; a launch
-// while the socket is down shows the local failure note. Run: node test/agent-menu.mjs
+// while the socket is down shows the local failure note; a push that
+// changes the agents re-renders the list, and an identical one keeps the
+// buttons. Run: node test/agent-menu.mjs
 import { writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";

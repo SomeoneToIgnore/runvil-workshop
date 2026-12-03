@@ -1,5 +1,6 @@
-// The agent-session surface as a Dockview panel: one socket, one
-// session, one panel - the modal design. The panel composes the wire
+// The agent-session surface as a Dockview panel: one socket and one
+// panel, holding one session at a time: the last chat tab's own delete
+// starts the next session on the same socket. The panel composes the wire
 // (AgentSocket), the state (AgentSessionService), and the session view.
 
 import type { GroupPanelPartInitParameters } from "dockview";
