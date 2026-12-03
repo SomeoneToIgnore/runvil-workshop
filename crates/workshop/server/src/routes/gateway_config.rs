@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 
 use crate::app::AppState;
+use crate::cross_site::without_token;
 use crate::error::AppError;
 use workshop_gateway::ForwardedResponse;
 use workshop_support::{DEFAULT_DEADLINE, with_deadline};
@@ -157,9 +158,9 @@ async fn gateway_forward(
     if !forward_allowed(&method, &path) {
         return Err(AppError::ForwardDenied);
     }
-    let path_and_query = match query {
-        Some(query) => format!("{path}?{query}"),
-        None => path,
+    let path_and_query = match query.as_deref().map(without_token) {
+        Some(query) if !query.is_empty() => format!("{path}?{query}"),
+        _ => path,
     };
     // The axum and reqwest method types come from potentially different
     // `http` crate versions, so the conversion goes through the name; a

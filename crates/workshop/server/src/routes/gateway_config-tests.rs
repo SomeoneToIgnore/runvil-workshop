@@ -171,7 +171,9 @@ async fn the_proxy_forwards_the_query_string_and_a_json_body() {
     let gateway = axum::Router::new().route(
         "/admin/config",
         axum_put(
-            |headers: axum::http::HeaderMap, request: axum::extract::Request| async move {
+            |headers: axum::http::HeaderMap,
+             axum::extract::RawQuery(query): axum::extract::RawQuery,
+             request: axum::extract::Request| async move {
                 let declared_json = headers
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
@@ -182,7 +184,8 @@ async fn the_proxy_forwards_the_query_string_and_a_json_body() {
                 (
                     [(header::CONTENT_TYPE, "application/json")],
                     format!(
-                        r#"{{"declared_json":{declared_json},"echo":{}}}"#,
+                        r#"{{"declared_json":{declared_json},"query":{:?},"echo":{}}}"#,
+                        query.unwrap_or_default(),
                         String::from_utf8_lossy(&body)
                     ),
                 )
@@ -194,7 +197,7 @@ async fn the_proxy_forwards_the_query_string_and_a_json_body() {
     let (state, _state_dir) = state_for(&base_url);
     let request = Request::builder()
         .method("PUT")
-        .uri("/gateway/api/admin/config?source=panel")
+        .uri("/gateway/api/admin/config?source=panel&tkn=secret&b=2")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"active_profile":"beta"}"#))
         .expect("static request parts are valid");
@@ -206,6 +209,7 @@ async fn the_proxy_forwards_the_query_string_and_a_json_body() {
     let json: serde_json::Value =
         serde_json::from_slice(&body_bytes(response).await).expect("the body is JSON");
     assert_eq!(json["declared_json"], true, "the body forwards as JSON");
+    assert_eq!(json["query"], "source=panel&b=2");
     assert_eq!(
         json["echo"]["active_profile"], "beta",
         "the body forwards verbatim"

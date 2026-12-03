@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use workshop_support::{Config, ConfigError};
+use workshop_support::{Config, ConfigError, MountConfig};
 
 #[test]
 fn parses_fixture_and_interpolates_from_environment() {
@@ -282,5 +282,80 @@ fn an_absent_agents_plugins_setting_is_none() {
     assert_eq!(
         config.agents.plugins, None,
         "no setting means no Plugin directory"
+    );
+}
+
+#[test]
+fn the_agents_mounts_setting_parses_its_table() {
+    let source = std::env::temp_dir();
+    let raw = format!(
+        "[gateway]\nbase_url = \"http://x\"\napi_key = \"k\"\n\n\
+        [[agents.mounts]]\nsource = '{}'\nat = \"/~/Downloads\"\n",
+        source.to_str().expect("the temp directory is Unicode")
+    );
+    let config = Config::from_toml_str(&raw).expect("fixture parses");
+    let bare = Config::from_toml_str("[gateway]\nbase_url = \"http://x\"\napi_key = \"k\"\n")
+        .expect("fixture parses");
+    assert_eq!(
+        (config.agents.mounts, bare.agents.mounts),
+        (
+            Vec::from([MountConfig {
+                source,
+                at: "/~/Downloads".to_owned(),
+            }]),
+            Vec::new()
+        )
+    );
+}
+
+#[test]
+fn an_agents_mounts_entry_that_cannot_be_mounted_is_refused() {
+    let source = std::env::temp_dir();
+    let source = source.to_str().expect("the temp directory is Unicode");
+    let refused = |mounts: &str| {
+        let raw = format!("[gateway]\nbase_url = \"http://x\"\napi_key = \"k\"\n\n{mounts}");
+        match Config::from_toml_str(&raw) {
+            Err(error @ ConfigError::Mount { .. }) => error.to_string(),
+            Err(error @ ConfigError::Parse { .. }) => std::error::Error::source(&error)
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            other => format!("{other:?}"),
+        }
+    };
+    let found = [
+        refused("[[agents.mounts]]\nsource = \"~/Downloads\"\nat = \"/d\"\n"),
+        refused("[[agents.mounts]]\nsource = \"${RUNVIL_TEST_NEVER_SET}/\"\nat = \"/d\"\n"),
+        refused(&format!(
+            "[[agents.mounts]]\nsource = '{source}'\nat = \"${{RUNVIL_TEST_NEVER_SET}}/x\"\n"
+        )),
+        refused(&format!(
+            "[[agents.mounts]]\nsource = '{source}'\nat = '/a\\..'\n"
+        )),
+        refused(&format!(
+            "[[agents.mounts]]\nsource = '{source}'\nat = \"/x\"\n\n\
+            [[agents.mounts]]\nsource = '{source}'\nat = \"/x/\"\n"
+        )),
+        refused(&format!(
+            "[[agents.mounts]]\nsource = '{source}'\nat = \"/x\"\nwritable = true\n"
+        )),
+        refused(&format!(
+            "[[agents.mount]]\nsource = '{source}'\nat = \"/x\"\n"
+        )),
+    ];
+    assert_eq!(
+        found,
+        [
+            "agents.mounts: the source \"~/Downloads\" is not an absolute path".to_owned(),
+            "agents.mounts: the variable RUNVIL_TEST_NEVER_SET in `source` is not set or is empty"
+                .to_owned(),
+            "agents.mounts: the variable RUNVIL_TEST_NEVER_SET in `at` is not set or is empty"
+                .to_owned(),
+            "agents.mounts: the path \"/a\\..\" is not an absolute virtual path below the root"
+                .to_owned(),
+            "agents.mounts: two mounts share the path \"/x\"".to_owned(),
+            "unknown field `writable`, expected `source` or `at`\nin `agents.mounts`\n".to_owned(),
+            "unknown field `mount`, expected one of `path`, `mcp`, `plugins`, `mounts`\nin `agents`\n"
+                .to_owned(),
+        ]
     );
 }

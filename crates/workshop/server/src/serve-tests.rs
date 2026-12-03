@@ -14,6 +14,7 @@ fn test_config(bind: &str, state_dir: &Path) -> Config {
         server: ServerConfig {
             bind: bind.to_string(),
             state_dir: state_dir.to_path_buf(),
+            token: None,
         },
         agents: AgentsConfig::default(),
     }

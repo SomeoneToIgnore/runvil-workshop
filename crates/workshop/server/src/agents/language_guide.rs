@@ -59,7 +59,7 @@ pub(super) fn run_vfs() -> VfsRef {
 /// as it is and logs a warning, because a run without the mount still
 /// works. So a machine with no such directory, as one with no C drive,
 /// runs with the switch on as it does with it off.
-fn mount_at(base: VfsRef, mount: &str, source: &Path) -> VfsRef {
+pub(super) fn mount_at(base: VfsRef, mount: &str, source: &Path) -> VfsRef {
     match RealBackend::rooted(source) {
         Ok(backend) => base.overlay(mount, backend.with_writability(Writability::ReadOnly)),
         Err(error) => {

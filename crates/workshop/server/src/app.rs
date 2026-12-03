@@ -42,10 +42,11 @@ use crate::routes;
 /// gateway binding and health flag, the status, catalog, and menu buses,
 /// the agent-session registry - are fetched through the registry's state
 /// collection, where each subsystem self-registers them.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppState {
     backoff: ReconnectBackoff,
     registry: Registry,
+    token: Option<Arc<str>>,
     // Keeps the subsystems' self-registrations alive; dropping the last
     // state clone deregisters them.
     _registrations: Registrations,
@@ -76,6 +77,17 @@ impl fmt::Debug for Registrations {
             .debug_struct("Registrations")
             .field("held", &self.guards.len())
             .finish()
+    }
+}
+
+impl fmt::Debug for AppState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppState")
+            .field("backoff", &self.backoff)
+            .field("registry", &self.registry)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
     }
 }
 
@@ -358,6 +370,7 @@ pub enum StateError {
 /// none on the WebSocket upgrades.
 pub fn router(state: AppState) -> Router {
     let registry = state.registry().clone();
+    let token = state.token.clone();
     let mut api = Router::new()
         .merge(routes::realtime::routes(state.clone()))
         .merge(routes::gateway_config::routes(state))
@@ -367,11 +380,18 @@ pub fn router(state: AppState) -> Router {
     for registrar in registry.routes() {
         api = api.merge(registrar.routes());
     }
-    let api = api.layer(axum::middleware::from_fn(crate::cross_site::guard));
+    let api = api.layer(axum::middleware::from_fn_with_state(
+        token.clone(),
+        crate::cross_site::guard,
+    ));
     Router::new()
         .merge(with_deadline(routes::assets::routes(), DEFAULT_DEADLINE))
         .merge(with_deadline(routes::health::routes(), DEFAULT_DEADLINE))
         .merge(api)
+        .layer(axum::middleware::from_fn_with_state(
+            token,
+            crate::cross_site::remember,
+        ))
         // The outermost layer on the server's own routes: every response
         // is stamped with the CSP, error envelopes included, so the desktop app's
         // External-origin webview runs under the policy no matter which

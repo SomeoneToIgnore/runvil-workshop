@@ -91,6 +91,7 @@ use runvil::harness::{HostResources, PluginReport, RunId, insert_plugin_dir};
 use runvil::ids::{ChainId, TaskId};
 use runvil::packs::PackId;
 use runvil::plugin::{PackFactory, PackInfo, PackRegistry};
+use runvil::vfs::VfsRef;
 use runvil::{Error, ErrorCode, ErrorFact, Harness, PromptFinder, RunSetup};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
@@ -101,7 +102,7 @@ use workshop_agents::{
 };
 use workshop_gateway::GatewayHandles;
 use workshop_registry::Registry;
-use workshop_support::{Config, LEAK_DETAIL, ReconnectBackoff, render_message};
+use workshop_support::{Config, LEAK_DETAIL, MountConfig, ReconnectBackoff, render_message};
 
 use bindings::selected_model;
 use broker::WorkshopBroker;
@@ -442,6 +443,7 @@ struct Inner {
     backoff: ReconnectBackoff,
     /// The folder the launchable agents are discovered in.
     agents_path: PathBuf,
+    mounts: Vec<MountConfig>,
     /// The directory the conversations' journals sit in.
     journals: PathBuf,
     /// The inference broker every run's setup holds.
@@ -495,6 +497,7 @@ impl AgentSessions {
         Self {
             inner: Arc::new(Inner {
                 agents_path: config.agents.path.clone(),
+                mounts: config.agents.mounts.clone(),
                 journals: config
                     .server
                     .state_dir
@@ -858,7 +861,6 @@ impl AgentSessions {
             recorder: conversation.recorder(Arc::clone(&setup.recorder)),
             ..setup
         }
-        .vfs(language_guide::run_vfs())
         .has_user(true)
         .streaming(live_pieces(conversation.clone()));
         let packs = self
@@ -868,10 +870,14 @@ impl AgentSessions {
             .map_err(|error| error.located_message())?;
         let prompts = agent_finder(self.inner.agents_path.clone());
         let replayed = session.clone();
-        let harness = tokio::task::spawn_blocking(move || session.harness(packs, prompts, setup))
-            .await
-            .map_err(|join| format!("the agent could not be parsed: {join}"))?
-            .map_err(|error| error.located_message())?;
+        let mounts = self.inner.mounts.clone();
+        let harness = tokio::task::spawn_blocking(move || {
+            let setup = setup.vfs(mounted(language_guide::run_vfs(), &mounts));
+            session.harness(packs, prompts, setup)
+        })
+        .await
+        .map_err(|join| format!("the agent could not be parsed: {join}"))?
+        .map_err(|error| error.located_message())?;
         Ok((harness, async move { replayed.replayed().await }))
     }
 
@@ -1185,6 +1191,26 @@ fn remove_journals(unused: &[JournalFiles]) -> bool {
         }
     }
     databases_removed
+}
+
+fn mounted(mut vfs: VfsRef, mounts: &[MountConfig]) -> VfsRef {
+    let mut points = Vec::new();
+    for mount in mounts {
+        if let Some(point) = mount.mount_point().filter(|_| mount.source.is_absolute()) {
+            points.push((point, &mount.source));
+        } else {
+            tracing::warn!(
+                at = %mount.at,
+                source = ?mount.source,
+                "a mount's source is not an absolute path, or its path is not an absolute virtual path below the root, so runs start without it"
+            );
+        }
+    }
+    points.sort_by_key(|(point, _)| point.matches('/').count());
+    for (point, source) in points {
+        vfs = language_guide::mount_at(vfs, &point, source);
+    }
+    vfs
 }
 
 impl From<JournalError> for ResumeRefusal {

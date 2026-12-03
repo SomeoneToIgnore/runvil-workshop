@@ -24,6 +24,7 @@ use tauri::{
     Listener as _, LogicalPosition, LogicalSize, Manager as _, PhysicalPosition, PhysicalSize,
     WebviewWindow, WindowEvent,
 };
+use workshop_server_api::TOKEN_COOKIE;
 
 /// How long a burst of resize and move events must go quiet before the
 /// geometry is written. A drag fires dozens of events a second; one save
@@ -88,9 +89,16 @@ pub(crate) struct ServerClient {
 
 impl ServerClient {
     /// Builds a client against the server at `base_url`.
-    pub(crate) fn new(base_url: &url::Url) -> anyhow::Result<Self> {
+    pub(crate) fn new(base_url: &url::Url, token: &str) -> anyhow::Result<Self> {
+        let mut cookie = reqwest::header::HeaderValue::from_str(&format!("{TOKEN_COOKIE}={token}"))
+            .context("build the workshop token cookie")?;
+        cookie.set_sensitive(true);
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .default_headers(reqwest::header::HeaderMap::from_iter([(
+                reqwest::header::COOKIE,
+                cookie,
+            )]))
             .build()
             .context("build the window-state HTTP client")?;
         Ok(Self {

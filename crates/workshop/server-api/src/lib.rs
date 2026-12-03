@@ -18,8 +18,9 @@
 //!   item, and the desktop app's sole view of the server is this crate.
 
 pub use workshop_server::{
-    AgentsConfig, Config, GatewayConfig, GatewayPublicationError, GatewayUpdater, PluginListing,
-    ServerConfig, ServerHandle, SpawnError, Termination, discovery, list_plugin_dir, spawn,
+    AgentsConfig, Config, GatewayConfig, GatewayPublicationError, GatewayUpdater, MountConfig,
+    PluginListing, ServerConfig, ServerHandle, SpawnError, TOKEN_COOKIE, TOKEN_QUERY, Termination,
+    discovery, list_plugin_dir, spawn,
 };
 
 /// The server's integration-test seams, forwarded to the desktop app's tests.

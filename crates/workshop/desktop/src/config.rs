@@ -122,6 +122,7 @@ fn default_config(home: Option<&Path>) -> Config {
         server: workshop_server_api::ServerConfig {
             bind: DESKTOP_BIND.to_string(),
             state_dir: PathBuf::new(),
+            token: None,
         },
         agents: workshop_server_api::AgentsConfig::default(),
     };

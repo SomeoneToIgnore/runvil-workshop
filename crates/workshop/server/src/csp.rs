@@ -16,6 +16,8 @@ use axum::http::{HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
+use crate::cross_site::is_loopback_host;
+
 /// The policy value, one header for every response.
 ///
 /// `img-src` keeps `https:` so model-written markdown can still render
@@ -25,36 +27,61 @@ use axum::response::Response;
 /// emits inline `style` color attributes, which Chromium gates through
 /// the `style-src-attr` fallback to `style-src`. The directives that gate
 /// code execution and connections stay strict.
-const POLICY: &str = "default-src 'self'; script-src 'self'; \
-                      style-src 'self' 'unsafe-inline'; \
-                      connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:* \
-                      ws://localhost:* ws://[::1]:*; img-src 'self' data: blob: https:; \
-                      worker-src 'self'; object-src 'none'; base-uri 'none'; \
-                      frame-ancestors 'none'";
+const POLICY: [&str; 2] = [
+    "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; \
+     connect-src 'self' ipc: http://ipc.localhost",
+    "; img-src 'self' data: blob: https:; \
+     worker-src 'self'; object-src 'none'; base-uri 'none'; \
+     frame-ancestors 'none'",
+];
 
 /// The same policy with self-framing allowed, for the proxied config SPA
 /// only: the Gateway Config panel iframes `/gateway/config/` from the
 /// workshop window, and `frame-ancestors 'none'` makes Chromium refuse
 /// the frame outright ("refused to connect"). `'self'` admits the
 /// same-origin desktop app and still forbids every foreign framer.
-const POLICY_FRAMEABLE: &str = "default-src 'self'; script-src 'self'; \
-                      style-src 'self' 'unsafe-inline'; \
-                      connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:* \
-                      ws://localhost:* ws://[::1]:*; img-src 'self' data: blob: https:; \
-                      worker-src 'self'; object-src 'none'; base-uri 'none'; \
-                      frame-ancestors 'self'";
+const POLICY_FRAMEABLE: [&str; 2] = [
+    "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; \
+     connect-src 'self' ipc: http://ipc.localhost",
+    "; img-src 'self' data: blob: https:; \
+     worker-src 'self'; object-src 'none'; base-uri 'none'; \
+     frame-ancestors 'self'",
+];
 
 /// Middleware stamping `Content-Security-Policy` on every response,
 /// including error envelopes. The proxied config SPA (`/gateway/config/`)
 /// receives the self-frameable variant; everything else forbids framing.
 pub(crate) async fn header(request: Request, next: Next) -> Response {
-    let frameable = request.uri().path().starts_with("/gateway/config/");
+    let [before, after] = if request.uri().path().starts_with("/gateway/config/") {
+        POLICY_FRAMEABLE
+    } else {
+        POLICY
+    };
+    let socket = page_socket(&request).unwrap_or_default();
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(if frameable { POLICY_FRAMEABLE } else { POLICY }),
-    );
+    if let Ok(policy) = HeaderValue::from_str(&format!("{before}{socket}{after}")) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
     response
+}
+
+fn page_socket(request: &Request) -> Option<String> {
+    let authority = match request.uri().authority() {
+        Some(authority) => authority.as_str(),
+        None => request.headers().get(header::HOST)?.to_str().ok()?,
+    };
+    let url = url::Url::parse(&format!("ws://{authority}")).ok()?;
+    let host = url
+        .host()
+        .filter(|host| is_loopback_host(host) && !matches!(host, url::Host::Ipv6(_)))?;
+    Some(match url.port() {
+        Some(port) => format!(" ws://{host}:{port}"),
+        None => format!(" ws://{host}"),
+    })
 }
 
 #[cfg(test)]
@@ -62,7 +89,7 @@ mod tests {
     use super::*;
 
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::Request;
     use tower::ServiceExt;
 
     use crate::app::router;
@@ -93,7 +120,11 @@ mod tests {
                 .headers()
                 .get(header::CONTENT_SECURITY_POLICY)
                 .unwrap_or_else(|| panic!("{uri} is stamped with the policy"));
-            assert_eq!(value, POLICY, "{uri} is stamped with the exact policy");
+            assert_eq!(
+                value,
+                POLICY.concat().as_str(),
+                "{uri} is stamped with the exact policy"
+            );
         }
     }
 
@@ -110,28 +141,40 @@ mod tests {
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
             .expect("the proxied config route is stamped with the policy");
-        assert_eq!(value, POLICY_FRAMEABLE, "self-framing for the panel");
+        assert_eq!(
+            value,
+            POLICY_FRAMEABLE.concat().as_str(),
+            "self-framing for the panel"
+        );
     }
 
     #[tokio::test]
     async fn the_policy_admits_tauri_ipc_and_the_loopback_socket() {
-        let response = get("/health").await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let policy = response
-            .headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .expect("the policy header is present")
-            .to_str()
-            .expect("the policy is ASCII");
+        let mut found = Vec::new();
+        for host in [
+            "127.0.0.1:4100",
+            "localhost:4100",
+            "[::1]:4100",
+            "127.0.0.1",
+            "rebound.test:4100",
+            "127.0.0.1:4100/ *",
+        ] {
+            found.push(connect_src(host).await);
+        }
+
         // The break this pins: drop the IPC sources and the desktop app webview's
         // Tauri calls fail closed from the External origin.
-        assert!(
-            policy.contains("connect-src 'self' ipc: http://ipc.localhost"),
-            "connect-src admits the Tauri IPC endpoints: {policy}"
-        );
-        assert!(
-            policy.contains("ws://127.0.0.1:*"),
-            "connect-src admits the loopback WebSocket: {policy}"
+        assert_eq!(
+            found,
+            [
+                "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:4100",
+                "connect-src 'self' ipc: http://ipc.localhost ws://localhost:4100",
+                "connect-src 'self' ipc: http://ipc.localhost",
+                "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1",
+                "connect-src 'self' ipc: http://ipc.localhost",
+                "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:4100",
+            ]
+            .map(String::from)
         );
     }
 
@@ -153,5 +196,30 @@ mod tests {
             policy.contains("style-src 'self' 'unsafe-inline'"),
             "style-src admits the UI's runtime-injected styles: {policy}"
         );
+    }
+
+    async fn connect_src(host: &str) -> String {
+        let (state, _state_dir) = state_for("http://127.0.0.1:1");
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .expect("static request parts are valid"),
+            )
+            .await
+            .expect("the router is infallible");
+        response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|policy| policy.to_str().ok())
+            .and_then(|policy| {
+                policy
+                    .split("; ")
+                    .find(|directive| directive.starts_with("connect-src"))
+            })
+            .map(String::from)
+            .unwrap_or_default()
     }
 }

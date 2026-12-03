@@ -4712,7 +4712,7 @@ dependencies = [
 [[package]]
 name = "run-journal"
 version = "0.1.0"
-source = "git+https://github.com/SomeoneToIgnore/run-journal?branch=master#58f290ec752e40d9d8f0ec6f85c64b8161049a8f"
+source = "git+https://github.com/SomeoneToIgnore/run-journal?branch=master#d9100c9a1764d6ab91c130a72d072fda7463fad0"
 dependencies = [
  "runvil",
  "serde",
@@ -7938,6 +7938,7 @@ name = "workshop"
 version = "0.3.1"
 dependencies = [
  "anyhow",
+ "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",

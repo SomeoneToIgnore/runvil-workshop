@@ -11,6 +11,7 @@
 //! plainly), and an empty `gateway.api_key` omits the `Authorization`
 //! header.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -77,6 +78,7 @@ impl Config {
                 path: path.map(Path::to_path_buf),
                 source: Box::new(source),
             })?;
+        check_mount_variables(&document, &mut variable)?;
         interpolate_value(&mut document)?;
         let mut config: Self = document.try_into().map_err(|source| ConfigError::Parse {
             path: path.map(Path::to_path_buf),
@@ -92,6 +94,7 @@ impl Config {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         config.anchor_path_defaults(anchor);
+        check_mounts(&config.agents.mounts)?;
         Ok(config)
     }
 
@@ -134,7 +137,7 @@ impl fmt::Debug for GatewayConfig {
 }
 
 /// HTTP server settings.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     /// Address the workshop server binds to.
@@ -145,6 +148,10 @@ pub struct ServerConfig {
     /// Defaults to the config file's own directory (`Config::parse`
     /// anchors the empty default there).
     pub state_dir: PathBuf,
+    /// The secret every API request must carry, or `None` to admit every
+    /// loopback client.
+    #[serde(skip)]
+    pub token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -152,13 +159,24 @@ impl Default for ServerConfig {
         Self {
             bind: DEFAULT_ADDR.to_string(),
             state_dir: PathBuf::new(),
+            token: None,
         }
+    }
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind", &self.bind)
+            .field("state_dir", &self.state_dir)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
     }
 }
 
 /// Agent prompt discovery settings.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentsConfig {
     /// Directory whose `.md` files are the launchable agent prompts,
     /// discovered by file stem. A `chat.md` in the directory shadows the
@@ -183,6 +201,11 @@ pub struct AgentsConfig {
     /// as `mcp` is. The desktop app fills a setting left out with the
     /// `plugins` directory of its own installation.
     pub plugins: Option<PathBuf>,
+    /// Host directories every agent run sees, read-only. A model that reads
+    /// a mounted file sends its text to the model's provider, writes it into
+    /// the conversation's journal, and can pass it to any tool the run
+    /// holds, web fetch included.
+    pub mounts: Vec<MountConfig>,
 }
 
 impl Default for AgentsConfig {
@@ -191,7 +214,40 @@ impl Default for AgentsConfig {
             path: PathBuf::new(),
             mcp: None,
             plugins: None,
+            mounts: Vec::new(),
         }
+    }
+}
+
+/// A host directory an agent run sees, read-only, at a virtual path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountConfig {
+    /// The host directory.
+    pub source: PathBuf,
+    /// The absolute virtual path the run sees it at.
+    pub at: String,
+}
+
+impl MountConfig {
+    /// The mount point as a run's filesystem reads `at`, or `None` when it
+    /// is not absolute or does not resolve to a path below the root.
+    #[must_use]
+    pub fn mount_point(&self) -> Option<String> {
+        if !self.at.starts_with('/') {
+            return None;
+        }
+        let mut segments = Vec::new();
+        for segment in self.at.split(['/', '\\']) {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    segments.pop()?;
+                }
+                _ => segments.push(segment),
+            }
+        }
+        (!segments.is_empty()).then(|| format!("/{}", segments.join("/")))
     }
 }
 
@@ -240,6 +296,36 @@ pub enum ConfigError {
     #[non_exhaustive]
     #[error("interpolation: {0}")]
     Interpolation(String),
+
+    /// An entry of `agents.mounts` cannot be mounted.
+    #[non_exhaustive]
+    #[error("agents.mounts: {0}")]
+    Mount(String),
+}
+
+fn check_mounts(mounts: &[MountConfig]) -> Result<(), ConfigError> {
+    let mut points = HashSet::new();
+    for mount in mounts {
+        let source = &mount.source;
+        if !source.is_absolute() {
+            return Err(ConfigError::Mount(format!(
+                "the source \"{}\" is not an absolute path",
+                source.display()
+            )));
+        }
+        let at = &mount.at;
+        let Some(point) = mount.mount_point() else {
+            return Err(ConfigError::Mount(format!(
+                "the path \"{at}\" is not an absolute virtual path below the root"
+            )));
+        };
+        if !points.insert(point.clone()) {
+            return Err(ConfigError::Mount(format!(
+                "two mounts share the path {point:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Renders the optional parse-failure path as a ` (path)` suffix or empty.
@@ -252,6 +338,13 @@ fn parse_location(path: Option<&Path>) -> String {
 /// variable expands to the empty string; a variable whose value is not
 /// valid Unicode is an error.
 fn interpolate(input: &str) -> Result<String, ConfigError> {
+    expand(input, &mut variable)
+}
+
+fn expand(
+    input: &str,
+    lookup: &mut impl FnMut(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<String, ConfigError> {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -280,18 +373,53 @@ fn interpolate(input: &str) -> Result<String, ConfigError> {
                         "unclosed ${...} interpolation".to_string(),
                     ));
                 }
-                match std::env::var(&name) {
-                    Ok(value) => out.push_str(&value),
-                    Err(std::env::VarError::NotPresent) => {}
-                    Err(std::env::VarError::NotUnicode(_)) => {
-                        return Err(ConfigError::UnresolvedVar(name.clone()));
-                    }
+                if let Some(value) = lookup(&name)? {
+                    out.push_str(&value);
                 }
             }
             _ => out.push('$'),
         }
     }
     Ok(out)
+}
+
+fn variable(name: &str) -> Result<Option<String>, ConfigError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::UnresolvedVar(name.to_owned())),
+    }
+}
+
+fn check_mount_variables(
+    document: &toml::Value,
+    lookup: &mut impl FnMut(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<(), ConfigError> {
+    let mounts = document
+        .get("agents")
+        .and_then(|agents| agents.get("mounts"))
+        .and_then(toml::Value::as_array);
+    for mount in mounts.into_iter().flatten() {
+        for (field, value) in mount.as_table().into_iter().flatten() {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            let mut unset = None;
+            expand(text, &mut |name| {
+                let value = lookup(name)?;
+                if value.as_deref().is_none_or(str::is_empty) {
+                    unset.get_or_insert_with(|| name.to_owned());
+                }
+                Ok(value)
+            })?;
+            if let Some(name) = unset {
+                return Err(ConfigError::Mount(format!(
+                    "the variable {name} in `{field}` is not set or is empty"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Recursively interpolates `${VAR}` in every string leaf of a TOML value,
@@ -315,3 +443,7 @@ fn interpolate_value(value: &mut toml::Value) -> Result<(), ConfigError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "config-tests.rs"]
+mod tests;

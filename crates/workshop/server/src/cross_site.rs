@@ -22,12 +22,20 @@
 //! assets stay outside the guard so the desktop app probe and heartbeat keep
 //! working.
 
-use axum::extract::Request;
-use axum::http::{HeaderMap, Method, header};
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::AppError;
+
+/// The cookie that carries the workshop token.
+pub const TOKEN_COOKIE: &str = "workshop-token";
+
+/// The query parameter that carries the workshop token.
+pub const TOKEN_QUERY: &str = "tkn";
 
 /// Refuses cross-site requests, rebound hosts, and non-JSON bodies on the
 /// API router.
@@ -36,7 +44,16 @@ use crate::error::AppError;
 /// non-loopback `Host` answers 403; a POST, PUT, or PATCH whose
 /// `Content-Type` is not `application/json` answers 415. Everything else
 /// passes through.
-pub(crate) async fn guard(request: Request, next: Next) -> Response {
+pub(crate) async fn guard(
+    State(token): State<Option<Arc<str>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(token) = &token
+        && !carries(&request, token)
+    {
+        return AppError::Unauthorized.into_response();
+    }
     if request
         .headers()
         .get("sec-fetch-site")
@@ -52,6 +69,64 @@ pub(crate) async fn guard(request: Request, next: Next) -> Response {
         return AppError::NotJson.into_response();
     }
     next.run(request).await
+}
+
+pub(crate) async fn remember(
+    State(token): State<Option<Arc<str>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let offered = token
+        .as_deref()
+        .filter(|token| query_token(&request).is_some_and(|offered| same(offered, token)))
+        .and_then(|token| {
+            HeaderValue::from_str(&format!(
+                "{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"
+            ))
+            .ok()
+        });
+    let mut response = next.run(request).await;
+    if let Some(cookie) = offered {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+pub(crate) fn without_token(query: &str) -> String {
+    query
+        .split('&')
+        .filter(|pair| offered_in(pair).is_none())
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn carries(request: &Request, token: &str) -> bool {
+    query_token(request).is_some_and(|offered| same(offered, token))
+        || request
+            .headers()
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().strip_prefix(TOKEN_COOKIE)?.strip_prefix('='))
+            .any(|offered| same(offered, token))
+}
+
+fn query_token(request: &Request) -> Option<&str> {
+    request.uri().query()?.split('&').find_map(offered_in)
+}
+
+fn offered_in(pair: &str) -> Option<&str> {
+    pair.strip_prefix(TOKEN_QUERY)?.strip_prefix('=')
+}
+
+fn same(offered: &str, token: &str) -> bool {
+    offered.len() == token.len()
+        && offered
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |differs, (left, right)| differs | (left ^ right))
+            == 0
 }
 
 /// Whether the request's authority is loopback, closing DNS rebinding: a
@@ -95,21 +170,21 @@ pub(crate) fn origin_allowed(headers: &HeaderMap) -> bool {
     origin.to_str().is_ok_and(is_loopback_origin)
 }
 
+pub(crate) fn is_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
+}
+
 /// Whether `origin` parses as an http(s) URL whose host is loopback. The
 /// opaque `null` origin (sandboxed iframes) does not parse and is refused.
 fn is_loopback_origin(origin: &str) -> bool {
     let Ok(url) = url::Url::parse(origin) else {
         return false;
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    match url.host() {
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
+    matches!(url.scheme(), "http" | "https") && url.host().as_ref().is_some_and(is_loopback_host)
 }
 
 #[cfg(test)]
@@ -121,9 +196,10 @@ mod tests {
     use tokio_tungstenite::tungstenite;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tower::ServiceExt;
+    use workshop_gateway::ResolvedGateway;
 
-    use crate::app::router;
     use crate::app::test_helpers::{body_bytes, config_for, state_for};
+    use crate::app::{router, state_with_gateway};
 
     #[test]
     fn loopback_origins_are_allowed() {
@@ -286,6 +362,89 @@ mod tests {
             accepted.status(),
             StatusCode::OK,
             "a declared JSON body passes the guard, parameters and all"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_admits_only_the_requests_that_carry_it_and_its_entry_sets_the_cookie() {
+        let state_dir = tempfile::TempDir::new().expect("tempdir");
+        let mut config = config_for("http://127.0.0.1:1", state_dir.path());
+        config.server.token = Some("secret".to_owned());
+        let gateway = ResolvedGateway::from_config(&config.gateway);
+        let app = router(state_with_gateway(&config, &gateway).expect("state builds in tests"));
+        let send = |uri: &str, cookie: Option<&str>| {
+            let mut request = Request::builder().uri(uri);
+            if let Some(cookie) = cookie {
+                request = request.header("cookie", cookie);
+            }
+            app.clone().oneshot(
+                request
+                    .body(Body::empty())
+                    .expect("static request parts are valid"),
+            )
+        };
+        let mut statuses = Vec::new();
+        for (uri, cookie) in [
+            ("/workspace/tree", None),
+            ("/workspace/tree", Some("workshop-token=secret")),
+            ("/workspace/tree", Some("theme=dark; workshop-token=secret")),
+            ("/workspace/tree", Some("workshop-token=secreT")),
+            ("/workspace/tree", Some("other-workshop-token=secret")),
+            ("/workspace/tree", Some("workshop-token=")),
+            ("/workspace/tree?tkn=", None),
+            ("/workspace/tree?tkn=secret", None),
+            ("/agents/ws", None),
+            ("/health", None),
+        ] {
+            statuses.push(
+                send(uri, cookie)
+                    .await
+                    .expect("the router is infallible")
+                    .status(),
+            );
+        }
+        let cookie = |response: axum::response::Response| {
+            response
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned)
+        };
+        let entered = cookie(
+            send("/?tkn=secret", None)
+                .await
+                .expect("the router is infallible"),
+        );
+        let guessed = cookie(
+            send("/?tkn=guess", None)
+                .await
+                .expect("the router is infallible"),
+        );
+        let emptied = cookie(
+            send("/?tkn=", None)
+                .await
+                .expect("the router is infallible"),
+        );
+
+        assert_eq!(
+            (statuses, entered, guessed, emptied),
+            (
+                Vec::from([
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::OK,
+                    StatusCode::OK,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::OK,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::OK,
+                ]),
+                Some("workshop-token=secret; HttpOnly; SameSite=Strict; Path=/".to_owned()),
+                None,
+                None
+            )
         );
     }
 

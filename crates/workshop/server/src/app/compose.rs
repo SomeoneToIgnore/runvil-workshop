@@ -65,6 +65,7 @@ pub(super) fn compose(
     Ok(AppState {
         backoff,
         registry,
+        token: config.server.token.as_deref().map(Arc::from),
         _registrations: registrations,
     })
 }

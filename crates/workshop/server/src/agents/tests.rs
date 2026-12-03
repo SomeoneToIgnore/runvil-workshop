@@ -41,16 +41,17 @@ use runvil::effect::Round;
 use runvil::event::ReplyOrigin;
 use runvil::harness::{Delta, MemoryRecorder, OfflineBroker, PluginReport, PluginSource};
 use runvil::ids::RoundId;
-use runvil::vfs::{Origin, VfsRef};
+use runvil::vfs::{Origin, VfsError, VfsRef};
 use runvil::{Error, ErrorCode, ErrorFact, Harness, Host, PromptFinder, RunSetup};
 use serde_json::json;
 use workshop_agents::{ConversationId, Conversations, DeltaKind, SessionState, load_agent};
 use workshop_gateway::ResolvedGateway;
 use workshop_registry::Registry;
+use workshop_support::MountConfig;
 
 use super::{
     AgentSessions, JournalFiles, PluginListing, PluginPacks, SHIPPED_PACKS, UNHELD_GRACE,
-    agent_finder, group, journal_files, list_plugin_dir, live_pieces, read_mcp_servers,
+    agent_finder, group, journal_files, list_plugin_dir, live_pieces, mounted, read_mcp_servers,
     remove_journals, resources, with_plugins,
 };
 use crate::app::state_with_gateway;
@@ -995,6 +996,88 @@ fn journals_with_one_file_time_list_in_the_order_of_their_ids() {
         .collect::<Vec<_>>();
 
     assert_eq!(listed, ids);
+}
+
+#[test]
+fn a_configured_mount_is_seen_read_only_and_a_bad_mount_point_is_left_out() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("kept.txt"), "kept").expect("the host file is written");
+    let mount = |at: &str| MountConfig {
+        source: dir.path().to_path_buf(),
+        at: at.to_owned(),
+    };
+    let vfs = mounted(
+        VfsRef::default(),
+        &[
+            mount("/~/Downloads"),
+            mount("relative"),
+            mount("/"),
+            mount("/a/.."),
+            mount("/a/../.."),
+            mount("/../a"),
+            mount("/a\\.."),
+            MountConfig {
+                source: PathBuf::from("."),
+                at: "/relative".to_owned(),
+            },
+        ],
+    );
+    let access = vfs
+        .acquire(Origin::new("mounts"))
+        .expect("the filesystem is acquired");
+    let names = |path: &str| {
+        access
+            .list(path)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| entry.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| error.to_string())
+    };
+
+    assert_eq!(
+        (
+            names("/"),
+            names("/~/Downloads"),
+            access.write("/~/Downloads/new.txt", b"x")
+        ),
+        (
+            Ok(Vec::from(["~".to_owned()])),
+            Ok(Vec::from(["kept.txt".to_owned()])),
+            Err(VfsError::ReadOnly {
+                path: "/~/Downloads/new.txt".to_owned()
+            })
+        )
+    );
+}
+
+#[test]
+fn configured_mounts_nest_whatever_their_order() {
+    let outer = tempfile::TempDir::new().expect("tempdir");
+    let inner = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(outer.path().join("outer.txt"), "outer").expect("the outer file is written");
+    std::fs::write(inner.path().join("inner.txt"), "inner").expect("the inner file is written");
+    let mount = |source: &Path, at: &str| MountConfig {
+        source: source.to_path_buf(),
+        at: at.to_owned(),
+    };
+    let read = |mounts: &[MountConfig]| {
+        let access = mounted(VfsRef::default(), mounts)
+            .acquire(Origin::new("nested"))
+            .expect("the filesystem is acquired");
+        (access.read("/a/outer.txt"), access.read("/a/b/inner.txt"))
+    };
+    let expected = (Ok(b"outer".to_vec()), Ok(b"inner".to_vec()));
+
+    assert_eq!(
+        (
+            read(&[mount(inner.path(), "/a/b"), mount(outer.path(), "/a")]),
+            read(&[mount(outer.path(), "/a"), mount(inner.path(), "/a/b")])
+        ),
+        (expected.clone(), expected)
+    );
 }
 
 #[tokio::test]

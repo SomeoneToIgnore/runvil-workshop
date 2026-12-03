@@ -29,7 +29,7 @@ pub use backoff::ReconnectBackoff;
 pub use bus::{RetainedBus, recv_or_pending};
 pub use config::{
     AgentsConfig, Config, ConfigError, DEFAULT_ADDR, DEFAULT_CONFIG_PATH, GatewayConfig,
-    ServerConfig,
+    MountConfig, ServerConfig,
 };
 pub use deadline::{
     DEADLINE_ELAPSED_CODE, DEFAULT_DEADLINE, RELAY_DEADLINE, deadline_elapsed_message,
