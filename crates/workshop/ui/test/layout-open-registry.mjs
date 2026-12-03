@@ -413,6 +413,20 @@ check(
   zoneOfPanel(restored.getPanel("probe")) === "right" && restored.panels.length === 2,
 );
 
+restored.removePanel(restored.getPanel("probe"));
+openInZone("probe", { instance: "kept" });
+const instanceOnly = JSON.parse(JSON.stringify(buildLayoutEnvelope(restored)));
+const reopened = createDock(window.document.createElement("div"));
+initZones(reopened);
+applyLayoutOrDefault(reopened, instanceOnly);
+await flush();
+check(
+  "a restored layout that holds the right anchor's type only as an instance opens no bare anchor beside it",
+  reopened.getPanel("probe") === undefined &&
+    zoneOfPanel(reopened.getPanel("probe:kept")) === "right" &&
+    reopened.panels.length === 2,
+);
+
 // The Secondary Side Bar toggle on a dock whose right zone was never
 // built opens the policy's right-zone anchors, and only those.
 const bare = createDock(window.document.createElement("div"));

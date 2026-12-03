@@ -380,6 +380,11 @@ function panelTypeFromId(id: string): PanelType | null {
   return isPanelType(name) ? name : null;
 }
 
+/** Whether any panel of `type` is open, its bare panel or an instance. */
+export function isPanelTypeOpen(type: PanelType): boolean {
+  return dock?.panels.some((panel) => panelTypeFromId(panel.id) === type) ?? false;
+}
+
 /** The zone a panel currently lives in, by reverse group lookup. */
 export function zoneOfPanel(panel: IDockviewPanel): ZoneName | undefined {
   return zoneState().zoneForGroupId(panel.group.id);
