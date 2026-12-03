@@ -40,8 +40,9 @@ const NEEDLE_LINE: usize = 3000;
 const NEEDLE: &str = "needleword";
 
 /// The first line the second window starts at, which is the line after the
-/// last one a 100,000-byte window of 48-byte numbered lines holds.
-const SECOND_OFFSET: usize = 2084;
+/// last one a 100,000-byte window of 40-byte lines with every-10th-line
+/// numbers holds.
+const SECOND_OFFSET: usize = 2399;
 
 /// Counts the directories this process has made, so two tests never share
 /// one.
@@ -152,21 +153,19 @@ fn list_find_read_a_window_and_read_the_next_one_by_the_trailer_offset() {
     let (pack, _report) = std_pack();
 
     let listing = call(&*pack, &access, "dir", json!({ "target_directory": "/" }));
-    assert_eq!(listing.trust(), OutputTrust::Untrusted);
+    assert_eq!(listing.trust(), OutputTrust::Trusted);
     assert_eq!(listing.text(), format!("/\n  - {FILE}"));
 
     let found = call(&*pack, &access, "grep", json!({ "pattern": NEEDLE }));
-    assert_eq!(found.trust(), OutputTrust::Untrusted);
+    assert_eq!(found.trust(), OutputTrust::Trusted);
     let expected_line = format!("  {NEEDLE_LINE}:{NEEDLE}{}", "x".repeat(40 - NEEDLE.len()));
     assert_eq!(found.text(), format!("/{FILE}\n{expected_line}"));
 
     let path = format!("/{FILE}");
     let first = call(&*pack, &access, "read", json!({ "path": path }));
-    assert_eq!(first.trust(), OutputTrust::Untrusted);
+    assert_eq!(first.trust(), OutputTrust::Trusted);
     assert!(
-        first
-            .text()
-            .starts_with(&format!("     1|{}\n", "x".repeat(40))),
+        first.text().starts_with(&format!("{}\n", "x".repeat(40))),
         "the first window starts at line 1"
     );
     let trailer = first
@@ -240,8 +239,8 @@ fn write_makes_a_file_str_replace_edits_it_and_delete_removes_it() {
     );
 
     let read = call(&*pack, &access, "read", json!({ "path": NOTE }));
-    assert_eq!(read.trust(), OutputTrust::Untrusted);
-    assert_eq!(read.text(), "     1|alpha\n     2|BETA\n");
+    assert_eq!(read.trust(), OutputTrust::Trusted);
+    assert_eq!(read.text(), "alpha\nBETA\n");
 
     let deleted = call(&*pack, &access, "rm", json!({ "path": NOTE }));
     assert_eq!(deleted.trust(), OutputTrust::Trusted);

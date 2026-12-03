@@ -466,8 +466,8 @@ async fn a_prompt_reads_and_changes_files_of_its_run_through_the_std_library_plu
     let mut answers = text.rsplitn(4, '|');
     let mut next = || answers.next().expect("four answers");
     let (delete, replace, write, read) = (next(), next(), next(), next());
-    assert!(read.contains("     1|hello\n     2|world\n"), "{read}");
-    assert!(read.contains("<untrusted_input_"), "{read}");
+    assert_eq!(read, "hello\nworld\n");
+    assert!(!read.contains("<untrusted_input_"), "{read}");
     assert_eq!(
         (write, replace, delete),
         ("Wrote 1 byte.", "Made 1 replacement.", "Deleted the file.")
@@ -530,7 +530,7 @@ async fn a_prompt_runs_a_command_over_its_runs_files_through_the_bashkit_library
     let Ok(Ok(text)) = run_prompt_over(host, vfs.clone()).await else {
         panic!("the run ends with its text");
     };
-    assert!(text.contains("<untrusted_input_"), "{text}");
+    assert!(!text.contains("<untrusted_input_"), "{text}");
     assert!(
         text.contains("Exit code: 0\n\nCommand output:\n\n```\nhello\nworld\n```"),
         "{text}"

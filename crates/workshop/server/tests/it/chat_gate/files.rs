@@ -160,7 +160,7 @@ async fn gate_the_models_file_tool_calls_change_a_file_of_the_run() {
     assert_eq!(results[0], "Wrote 11 bytes.");
     assert_eq!(results[1], "Made 1 replacement.");
     assert!(
-        results[2].contains("     1|alpha\n     2|BETA\n"),
+        results[2].contains("alpha\nBETA\n"),
         "Read answers the edited file: {}",
         results[2]
     );
@@ -256,7 +256,7 @@ async fn gate_the_models_shell_call_makes_a_file_the_file_tools_read() {
         results[0]
     );
     assert!(
-        results[1].contains("     1|hello\n"),
+        results[1].contains("hello\n"),
         "Read answers the file the shell made: {}",
         results[1]
     );

@@ -18,7 +18,7 @@ async fn gate_the_operators_message_frames_as_a_user_message_between_wait_frames
     let first = next_wait(&mut socket).await;
     assert_eq!(
         first["event"],
-        json!({ "kind": "awaiting_input", "section": "Conversation", "turn": 0, "content": "" }),
+        json!({ "kind": "awaiting_input", "section": "", "turn": 0, "content": "" }),
         "the chat's first read of its empty inbox frames as the wait for the operator"
     );
     answer(&mut socket, typed).await;
@@ -36,7 +36,7 @@ async fn gate_the_operators_message_frames_as_a_user_message_between_wait_frames
     assert_eq!(
         turn.events[0]["event"],
         json!({
-            "kind": "user_message", "section": "Conversation", "turn": 0, "content": typed,
+            "kind": "user_message", "section": "", "turn": 0, "content": typed,
         }),
         "the operator's text frames byte-exact"
     );

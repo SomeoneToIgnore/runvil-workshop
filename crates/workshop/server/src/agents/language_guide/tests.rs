@@ -190,7 +190,7 @@ async fn a_prompt_sees_the_directory_mapped_under_the_runvil_mount() -> Outcome 
     .await?;
     assert!(final_text.contains("  - test/"), "{final_text}");
     assert!(
-        final_text.contains("     1|# Hello from a local page"),
+        final_text.contains("# Hello from a local page"),
         "{final_text}"
     );
     Ok(())

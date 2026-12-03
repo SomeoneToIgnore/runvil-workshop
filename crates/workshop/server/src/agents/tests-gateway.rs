@@ -194,7 +194,7 @@ async fn a_prompts_web_search_asks_the_gateway_registered_when_the_search_starts
          and its results reach the script: {answer}"
     );
     assert!(
-        answer.contains("<untrusted_input_"),
-        "search results reach the script marked as untrusted: {answer}"
+        !answer.contains("<untrusted_input_"),
+        "search results reach the script as trusted output: {answer}"
     );
 }
