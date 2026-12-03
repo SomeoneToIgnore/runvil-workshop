@@ -6,11 +6,17 @@
 // closes the menu, and restores the trigger's prior aria attributes; a
 // danger item has the modifier class and an iconHtml renders inside
 // the item; Escape closes and returns focus to the trigger; an outside
-// pointer press closes while an inside press does not; showing from the
-// same trigger toggles the menu closed and showing from another trigger
-// swaps menus; ArrowDown/ArrowUp/Home/End move focus through the items
-// with wrapping; dispose() closes an open menu so a disposed owner leaves
-// no orphan in the DOM.
+// pointer press closes while an inside press does not; showing an
+// anchored menu from the same trigger toggles it closed, showing a point
+// menu from it opens it anew at the new point, and showing from another
+// trigger swaps menus; an update replaces the rows in place and keeps the
+// element of each unchanged row by its key, and an update that reorders
+// the rows around the focused row keeps the menu open and the focus on
+// that row; a menu opened from inside another closes alone;
+// ArrowDown/ArrowUp/Home/End move focus through the items with wrapping;
+// a menu that would overflow the right edge lines up with the trigger's
+// right edge or keeps its inset; dispose() closes an open menu so a
+// disposed owner leaves no orphan in the DOM.
 // Run: node test/workshop-dropdown.mjs (from crates/workshop/look).
 import path from "node:path";
 import { fileURLToPath } from "node:url";

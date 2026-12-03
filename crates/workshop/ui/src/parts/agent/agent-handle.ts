@@ -28,15 +28,22 @@ export interface AgentPanelHandle {
   openModeMenu(): void;
   /** Opens the model menu. */
   openModelMenu(): void;
+  /** The conversation the panel holds or resumes, a refused resume's included; null when it has none or was released. */
   sessionId(): string | null;
+  /** The session the panel last had acknowledged, also once it was released, or null before one. */
   lastSession(): string | null;
   retry(): void;
+  /** Releases the conversation the panel holds, as closing its tab does; sends nothing when it holds none. */
   closeConversation(): void;
   chats(): readonly ResumableConversation[];
+  /** Asks for a fresh list and resolves with its chats, less those being deleted, or with the last list after 2 s. */
   listChats(): Promise<readonly ResumableConversation[]>;
+  /** Calls `listener` with the chats of each agent list the tab receives, until the returned handle is disposed. */
   watchChats(listener: (chats: readonly ResumableConversation[]) => void): { dispose(): void };
+  /** Asks the server to delete this chat, left out of the chats meanwhile; false when the socket is down. */
   discardChat(session: string): boolean;
   isListed(session: string): boolean;
+  /** Asks the server to delete the panel's own chat, also once released; false with none or the socket down. */
   deleteConversation(): boolean;
 }
 

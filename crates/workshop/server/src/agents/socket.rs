@@ -14,8 +14,12 @@
 //! is only the wakeup, so a lagged receiver loses nothing), ephemeral
 //! `agent_delta` frames from the conversation's delta channel (drops
 //! repair via the superseding event), and ephemeral `error` frames
-//! reporting a failed model round the program survived or a run that
-//! ended in error. `{"type":"input_response","text":"..."}` sends the
+//! reporting a failed model round or tool dispatch the program survived
+//! or a run that ended in error with its end recorded; a run with no
+//! recorded end goes out as
+//! `{"type":"session_ended","session":"...","message":"..."}` after the
+//! transcript, and the socket lets the conversation go.
+//! `{"type":"input_response","text":"..."}` sends the
 //! operator's message to the run whenever the operator sends it: an
 //! accepted message dispatches the turn (the Thinking status push), and a
 //! refused one is answered with an error frame saying whether the run has
@@ -27,6 +31,13 @@
 //! own. `{"type":"close"}` releases this socket's hold on the attached
 //! conversation, which ends in this process once no other socket holds
 //! it, and its run stays open in its journal.
+//! `{"type":"discard","session":"..."}` deletes a conversation that no
+//! other socket holds, and every agent socket then gets the list again;
+//! a refused one is answered with
+//! `{"type":"discard_refused","session":"...","message":"...","released":false}`,
+//! `released` true when the discard stopped this socket's own
+//! conversation before it was refused, so the socket no longer serves
+//! it. `{"type":"list"}` asks for the list again.
 //!
 //! One task owns the socket: a single `select!` loop reads and writes
 //! the same handle, per the server's socket rule; the conversation table
@@ -119,8 +130,9 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
     let mut lists = state.agents().map(|agents| agents.subscribe_lists());
     // The list is discovered per connect: the frame is a complete
     // snapshot, so a directory edited between connects is picked up by
-    // the next window with no push machinery. An unregistered sessions
-    // handle degrades the discovery to the empty list.
+    // the next window and each later list push through `subscribe_lists`.
+    // An unregistered sessions handle degrades the discovery to the empty
+    // list.
     if !send_agents(&state, &mut socket).await {
         return;
     }
@@ -138,10 +150,11 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
             // causally ahead of the wait that follows a failed round, so
             // the error frame precedes the next `awaiting_input` on the
             // wire; inbound next keeps the socket read at all times, so a
-            // cancel lands while a stream runs hot; deltas before the
-            // event drain, so when a whole round sits queued the chunks
-            // flush before the durable event that supersedes them; the
-            // event drain last loses nothing, because the cursor
+            // cancel lands while a stream runs hot, except while a discard
+            // or a resume waits for a closing run, at most 5 s; deltas
+            // before the event drain, so when a whole round sits queued
+            // the chunks flush before the durable event that supersedes
+            // them; the event drain last loses nothing, because the cursor
             // delivers everything past it whenever it runs.
             biased;
             received = recv_or_pending(&mut errors_rx) => match (received, attached.as_mut()) {

@@ -1,6 +1,7 @@
 // The agent pane's commands, as plain functions over the dock: open or hide
 // the chat, start a chat (reusing an empty one), stop the running turn,
-// close and cycle the chat tabs, rename one, and open the composer's menus.
+// close and cycle the chat tabs, rename one, show the chat history and
+// delete a chat from it, and open the composer's menus.
 // agent.contribution.ts registers them as actions with their keybindings;
 // the pane header's buttons and its "..." menu run the same actions.
 //

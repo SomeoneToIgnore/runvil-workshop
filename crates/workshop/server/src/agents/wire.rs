@@ -11,14 +11,17 @@
 //! frame holding its log index, replayed from the top on attach - and
 //! [`AgentDeltaFrame`]s, the ephemeral live chunks, each stamped with the
 //! `reply` id of its round. The event log says when the agent waits on
-//! its empty inbox for the operator (`awaiting_input`), holds each
-//! message the operator sent (`user_message`), and closes with
-//! `run_ended` once the run ends, after which the run takes no more
-//! messages. `{"type":"cancel"}` fires the session's turn-cancel:
-//! cancellation is a stop reason, never an error - no error frame
-//! follows, and the agent's chat loop returns to its inbox, where it goes
-//! on with a message already queued and otherwise waits.
-//! `{"type":"close"}` releases the socket's hold on the attached
+//! its empty inbox for the operator
+//! (`awaiting_input`), holds each message the operator sent
+//! (`user_message`), and closes with `run_ended` once the run ends, after
+//! which the run takes no more messages; when the run ends with no end in
+//! its journal, the socket instead sends
+//! `{"type":"session_ended","session":"...","message":"..."}` after the
+//! transcript and lets the conversation go. `{"type":"cancel"}` fires the
+//! session's turn-cancel: cancellation is a stop reason, never an error -
+//! no error frame follows, and the agent's chat loop returns to its
+//! inbox, where it goes on with a message already queued and otherwise
+//! waits. `{"type":"close"}` releases the socket's hold on the attached
 //! conversation, as closing its tab does, and the conversation ends in
 //! this process once no socket holds it: its run stays open in its
 //! journal, so the conversation is listed and resumes later.
@@ -52,6 +55,8 @@ use runvil::metrics::{CallMetrics, ToolCallEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A session request the client sends: `launch`, `attach`, `resume`,
+/// `cancel`, `close`, `discard`, or `list`.
 /// Fields beyond the ones a variant names are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -79,9 +84,14 @@ pub(super) enum SessionRequest {
     /// conversation, which ends in this process once no socket holds it;
     /// its run stays open in its journal.
     Close,
+    /// `{"type":"discard","session":"..."}` deletes a conversation that no
+    /// other socket holds.
     Discard {
+        /// The id an [`AgentSessionFrame`] or a [`ResumableConversation`]
+        /// named.
         session: String,
     },
+    /// `{"type":"list"}` asks for the agents frame again.
     List,
 }
 
@@ -99,6 +109,7 @@ pub(super) enum RequestRefusal {
     /// A `resume` frame whose `session` is absent or not a string.
     #[error("resume frame without a session id")]
     ResumeWithoutSession,
+    /// A `discard` frame whose `session` is absent or not a string.
     #[error("discard frame without a session id")]
     DiscardWithoutSession,
     /// A frame whose `type` names no request. The socket routes
@@ -129,13 +140,16 @@ impl SessionRequest {
     }
 }
 
-/// The agent list pushed when an `/agents/ws` socket connects:
+/// The agent list, pushed when an `/agents/ws` socket connects, to every
+/// agent socket after each delete, when a conversation takes its first
+/// message since it was launched or reopened, and when one ends, and sent
+/// in answer to a `list` request:
 /// `{"type":"agents","agents":["chat","research"],"resumable":[...]}`, each
 /// resumable conversation with its `session`, `agent`, and `title`, the
 /// operator's first message, newest first.
 ///
-/// Delivery: ephemeral - every push is the complete discovered list,
-/// resent on every connect; there is no incremental form to lose.
+/// Delivery: ephemeral - every push is the complete discovered list;
+/// there is no incremental form to lose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct AgentsFrame {
     #[serde(rename = "type")]
@@ -183,6 +197,10 @@ impl ResumableConversation {
     }
 }
 
+/// The answer to a refused `discard`:
+/// `{"type":"discard_refused","session":"...","message":"...","released":false}`;
+/// `released` is true when the discard stopped the socket's own
+/// conversation before it was refused, so the socket no longer serves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct DiscardRefusedFrame {
     #[serde(rename = "type")]

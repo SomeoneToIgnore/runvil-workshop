@@ -24,6 +24,8 @@
 // - Ctrl+Shift+L and Ctrl+Shift+I, New Chat: reuse an empty chat or open one.
 // - Ctrl+T while a chat is active, and Ctrl+N while one is active and the
 //   editor text is not focused: New Chat Tab, which reuses an empty chat too.
+// - Ctrl+Alt+', Show Chat History: the menu of the listed chats at the pane
+//   header's clock, while the pane shows.
 // - Ctrl+Shift+Backspace while a chat is active: composer.cancelComposerStep,
 //   the stop behavior. Escape is never bound to stop.
 // - Ctrl+Shift+Space while a chat is active: Voice Input, the mic's press.

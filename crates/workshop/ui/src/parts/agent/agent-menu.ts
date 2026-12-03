@@ -1,12 +1,16 @@
 // The agent menu: the list of discovered agents an operator launches a
 // session from. It has no lead text: the empty state is the launcher's list
 // alone, with nothing above the composer the session view puts at the
-// bottom. Renders from the delegate's agent list and disables
-// its buttons after a launch goes out - the session acknowledgment hides
-// the whole menu, and an error frame (a refused launch) re-enables it
-// with the server's message shown. The one locally-authored message is
-// for the failure the server can never report: the socket is down and
-// the launch never left.
+// bottom. Renders from the delegate's agent list, re-renders when a push
+// changes the agents it shows or frees the buttons a lost launch disabled,
+// and disables its buttons after a launch goes out - the session
+// acknowledgment hides the whole menu, and an error frame (a refused
+// launch) re-enables it with the server's message shown; the agent list of
+// a later connection re-enables it too, since a launch a socket drop lost
+// gets no answer. The panel shows a refused resume, reconnect, or delete
+// on the error line when it shows the menu, which frees it too. The one
+// locally-authored message is for the failure the server can never
+// report: the socket is down and the launch never left.
 
 import "./agent-session.css";
 
@@ -23,6 +27,7 @@ export interface AgentMenuDelegate {
   readonly onDidChangeAgents: Event<readonly string[]>;
   /** Fires with every error the session surface folded, message as shown. */
   readonly onError: Event<string>;
+  /** The count of connections the socket has opened, so the menu knows a later one. */
   readonly connection: number;
   /** Asks the server to launch the agent; false when the socket is down. */
   launch(agent: string): boolean;
@@ -34,7 +39,11 @@ export class AgentMenu extends Disposable {
   private readonly list: HTMLUListElement;
   private readonly empty: HTMLParagraphElement;
   private readonly errorLine: HTMLParagraphElement;
-  /** True from a sent launch until an error frame frees the menu. */
+  /**
+   * True from a sent launch until an error frame, a refused resume,
+   * reconnect, or delete the panel shows, or a later connection's agent
+   * list frees the menu.
+   */
   private launching = false;
   private launchedOn = 0;
   private launched: string | null = null;

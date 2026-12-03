@@ -86,12 +86,14 @@ struct Core {
 
 /// Where the operator's messages go, as the run stands.
 enum Input {
-    /// The run has no Harness yet, or it ended before it took a message:
-    /// a message is refused.
+    /// A fresh launch before its run has its Harness, and a run whose
+    /// replay failed or that ended: a message is refused.
     Waiting,
-    /// The run replays its journal: each message waits here, in order,
-    /// for the run to take messages, since one delivered now would land
-    /// among the recorded messages the replay delivers.
+    /// A reopened conversation from its start, and every run from the
+    /// time it has its Harness, until the run takes messages: each
+    /// message waits here, in order, and so does a stop, since one
+    /// delivered during the replay would land among the recorded
+    /// messages the replay delivers.
     Held {
         messages: Vec<String>,
         stopped: bool,
@@ -112,8 +114,9 @@ impl Input {
     }
 
     /// Opens the run to the operator's messages through `control`, after
-    /// it takes each held message in the order they were sent, or, with no
-    /// `control`, drops the held messages and refuses each later one.
+    /// it takes a held stop and then each held message in the order they
+    /// were sent, or, with no `control`, drops the held messages and
+    /// refuses each later one. Returns how many held messages it dropped.
     fn open(&mut self, control: Option<RunControl>) -> usize {
         let (held, stopped) = match std::mem::replace(self, Input::Waiting) {
             Input::Held { messages, stopped } => (messages, stopped),
@@ -133,7 +136,7 @@ impl Input {
     }
 
     /// Refuses each later message when the run ended while its messages
-    /// were held.
+    /// were held. Returns how many held messages it dropped.
     fn drop_held(&mut self) -> usize {
         let Input::Held { messages, .. } = &*self else {
             return 0;
@@ -247,10 +250,11 @@ impl Conversation {
     }
 
     /// Sends the operator's `text` to the run and returns true, or returns
-    /// false, dropping the text, before the run is handed its Harness and
-    /// once the run has ended. While a resumed run replays its journal,
-    /// the text waits, in order with the others sent then, until the run
-    /// takes messages.
+    /// false, dropping the text, before a fresh launch's run is handed its
+    /// Harness, after a failed replay, and once the run has ended. A
+    /// reopened conversation holds the text from its start, in order with
+    /// the others sent then, until the run takes messages, and drops what
+    /// it holds when the replay fails or the conversation ends first.
     ///
     /// The text goes to the run's main-chain inbox: it answers the agent
     /// waiting on its inbox, or steers the turn the agent is working on.
@@ -277,7 +281,9 @@ impl Conversation {
     /// Stops the round in flight: the run drops every effect in flight
     /// and goes on. A message already sent stays queued for the agent's
     /// next read of its inbox. While a replay holds the run's input, the
-    /// stop waits and goes out before the messages held with it.
+    /// stop waits and goes out before the messages held with it. A stop
+    /// before a fresh launch's run is handed its Harness, after a failed
+    /// replay, or after the run ended, is dropped.
     pub fn stop_round(&self) {
         match &mut *lock(&self.core.input) {
             Input::Open(control) => control.stop_round(),
@@ -322,10 +328,14 @@ impl Conversation {
     }
 
     /// Makes the Harness `harness` resolves to and runs it, or reports
-    /// the message of a Harness that could not be made as a run failure.
-    /// The run takes the operator's messages once the future made beside
-    /// the Harness resolves `true`. A close drops both the making and the
-    /// run, and the conversation ends with no report.
+    /// the message of a Harness that could not be made as a run with no
+    /// recorded end (`FailureKind::Unrecorded`). The run takes the
+    /// operator's messages once the future made beside the Harness
+    /// resolves `true`, and each message sent before that waits for it,
+    /// but a fresh launch refuses each one sent before its Harness is
+    /// made; `false` drops them and refuses each later one. A close drops
+    /// both the making and the run, and the conversation ends with no
+    /// report.
     pub async fn run_harness<L: Future<Output = bool>>(
         &self,
         harness: impl Future<Output = Result<(Harness, L), String>>,

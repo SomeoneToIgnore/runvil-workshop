@@ -65,6 +65,7 @@ export interface AgentSessionWire {
   closeSession(): boolean;
   discard(session: string): boolean;
   list(): boolean;
+  /** Ends the acknowledged session on the wire: a reconnect no longer reattaches to it. */
   forget(): void;
 }
 
@@ -273,7 +274,7 @@ export class AgentSessionService extends Disposable {
   private runEnded = false;
 
   private readonly _onDidChangeAgents = this._register(new Emitter<readonly string[]>());
-  /** Fires with every pushed agent list - a complete snapshot per connect. */
+  /** Fires with every pushed agent list - a complete snapshot per push. */
   readonly onDidChangeAgents: Event<readonly string[]> = this._onDidChangeAgents.event;
 
   private readonly _onDidChangeResumable = this._register(
@@ -281,8 +282,8 @@ export class AgentSessionService extends Disposable {
   );
   /**
    * Fires with every pushed list of resumable conversations, apart from
-   * the agent list, so a panel that launches on an agent push launches
-   * once per push.
+   * the agent list; a panel that launches on the resumable push launches
+   * once per connection.
    */
   readonly onDidChangeResumable: Event<readonly ResumableConversation[]> =
     this._onDidChangeResumable.event;
@@ -380,8 +381,9 @@ export class AgentSessionService extends Disposable {
    * True once the acknowledged session's run has reported anything - a
    * durable event or a live chunk - so the agent has first waited on its
    * inbox or worked, and its run takes the operator's messages. Off until
-   * then, from `run_ended` on, since an ended run takes no more messages,
-   * and again when a new session is acknowledged.
+   * then, from `run_ended`, a refused reattach, `session_ended`, a released
+   * `discard_refused`, or `forget` on, since an ended run takes no more
+   * messages, and again when a new session is acknowledged.
    */
   get started(): boolean {
     return this.begun;
@@ -435,6 +437,7 @@ export class AgentSessionService extends Disposable {
     return this.wire.list();
   }
 
+  /** Ends the session on the wire and settles the transcript as the run's end does. */
   forget(): void {
     this.wire.forget();
     this.endRun();
@@ -444,6 +447,10 @@ export class AgentSessionService extends Disposable {
     return this.wire.onDiscardRefused;
   }
 
+  /**
+   * Fires when the server refuses a reattach's resume or sends
+   * `session_ended`, after the refusal is folded into the transcript.
+   */
   get onReattachRefused(): Event<string> {
     return this._onReattachRefused.event;
   }
@@ -520,11 +527,12 @@ export class AgentSessionService extends Disposable {
    * different event log replaying from index zero, so the transcript
    * resets with it and the new session has not started; a same-session
    * reattach keeps the transcript (the socket's cursor already
-   * deduplicates the replay). When the last send has no `user_message`
-   * echo yet, a same-session reattach returns to the working state the
-   * last durable event left: the drop may have lost the message, and an
-   * echo the replay brings turns working on again. The acknowledgment
-   * also ends a reconnect.
+   * deduplicates the replay). An acknowledgment that follows the run's end
+   * starts the transcript over, as a new session's does. When the last
+   * send has no `user_message` echo yet, a same-session reattach returns
+   * to the working state the last durable event left: the drop may have
+   * lost the message, and an echo the replay brings turns working on
+   * again. The acknowledgment also ends a reconnect.
    */
   private acknowledge(frame: AgentSessionFrame): void {
     const changedSession =
