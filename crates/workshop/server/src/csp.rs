@@ -6,10 +6,10 @@
 //! scripts and workers from this origin only - while `connect-src` admits
 //! the two IPC endpoints Tauri calls from an External origin (`ipc:` on
 //! the custom-protocol platforms, `http://ipc.localhost` under WebView2)
-//! and the loopback WebSocket spellings. WebKit does not treat
-//! `connect-src 'self'` as covering WebSockets, so the `ws://` sources
-//! are spelled out for WebKitGTK and WKWebView; the port wildcard covers
-//! the desktop app's OS-assigned bind.
+//! and one `ws://` source naming the loopback authority the request came
+//! to, for WebKit releases that do not count WebSockets under `'self'`; a
+//! non-loopback or IPv6 authority gets none, so a page's sockets reach only
+//! its own server and the token cookie reaches no other loopback listener.
 
 use axum::extract::Request;
 use axum::http::{HeaderValue, header};
@@ -18,7 +18,8 @@ use axum::response::Response;
 
 use crate::cross_site::is_loopback_host;
 
-/// The policy value, one header for every response.
+/// The policy's two halves, around the `ws://` source that [`header()`]
+/// names for the request's own loopback authority.
 ///
 /// `img-src` keeps `https:` so model-written markdown can still render
 /// remote images. `style-src` keeps `'unsafe-inline'` because the UI's
@@ -164,6 +165,8 @@ mod tests {
 
         // The break this pins: drop the IPC sources and the desktop app webview's
         // Tauri calls fail closed from the External origin.
+        // Echo the raw `Host`, or name a socket for a rebound or IPv6 authority,
+        // and the policy carries injected text or a source no engine parses.
         assert_eq!(
             found,
             [

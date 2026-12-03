@@ -10,8 +10,9 @@
 //! [`C_DRIVE`] mounts this machine's whole C drive at [`C_DRIVE_MOUNT`],
 //! so the shell and the file tools can be tried on real files.
 //!
-//! Both are hacks, and both are all here. With both switches off, a run
-//! has its plain in-memory root.
+//! Both are hacks, and both are all here; `mount_at`, which the configured
+//! mounts use too, is the one piece they share. With both switches off, a
+//! run has its plain in-memory root.
 
 use std::path::Path;
 

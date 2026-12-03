@@ -18,8 +18,14 @@
 //! browser tab on the workshop's address, and refuses every foreign site.
 //! The `/v1/realtime` handler is stricter: a browser `Origin` must match
 //! the request's own authority, host and port. A request with no `Origin`
-//! is a native client, not a browser, and passes. `/health` and the UI
-//! assets stay outside the guard so the desktop app probe and heartbeat keep
+//! is a native client, not a browser, and passes. A fourth layer, when the
+//! server has a token (`ServerConfig::token`, which the desktop app makes
+//! per start), refuses every API request and WebSocket upgrade that carries
+//! neither the `workshop-token` cookie nor the `tkn` query parameter with
+//! it, so another local account cannot reach the API; [`remember`] sets the
+//! cookie on the response to a request that brings the right `tkn`, which
+//! is how the desktop app's window gets it. `/health` and the UI assets
+//! stay outside the guard so the desktop app probe and heartbeat keep
 //! working.
 
 use std::sync::Arc;
@@ -42,8 +48,9 @@ pub const TOKEN_QUERY: &str = "tkn";
 ///
 /// A request with `Sec-Fetch-Site: cross-site` or naming a
 /// non-loopback `Host` answers 403; a POST, PUT, or PATCH whose
-/// `Content-Type` is not `application/json` answers 415. Everything else
-/// passes through.
+/// `Content-Type` is not `application/json` answers 415. When the server
+/// has a token, a request that carries neither the token cookie nor `tkn`
+/// answers 401 first. Everything else passes through.
 pub(crate) async fn guard(
     State(token): State<Option<Arc<str>>>,
     request: Request,

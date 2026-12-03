@@ -31,8 +31,8 @@
 //! pick. Each
 //! run's filesystem is an in-memory root, with a read-only mount beside it
 //! for each of two demos whose switch is on: the language guide, and the
-//! machine's C drive (`language_guide`). Both switches are committed as
-//! off. The filesystem has no policy of its own, so the default one,
+//! machine's C drive (`language_guide`), and one for each entry of
+//! `agents.mounts`. Both switches are committed as off. The filesystem has no policy of its own, so the default one,
 //! `AllowAll`, admits every operation: the file tools and the shell change
 //! the files of the in-memory root, which end with the run, and a
 //! read-only mount refuses each change. A launched run binds the menu's
