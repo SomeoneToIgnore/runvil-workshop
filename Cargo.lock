@@ -2267,7 +2267,7 @@ dependencies = [
 [[package]]
 name = "harness-gateway-client"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "gateway-client",
  "runvil",
@@ -2278,7 +2278,7 @@ dependencies = [
 [[package]]
 name = "harness-plugin-loader"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "libloading 0.8.9",
  "runvil-plugin",
@@ -2289,7 +2289,7 @@ dependencies = [
 [[package]]
 name = "harness-runner"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "futures-util",
  "gateway-types",
@@ -4054,7 +4054,7 @@ dependencies = [
 [[package]]
 name = "plugin-bashkit"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-bashkit?rev=04e0c869bd7bc7f7234edfa623d112c89cfaff4c#04e0c869bd7bc7f7234edfa623d112c89cfaff4c"
+source = "git+https://github.com/cppalliance/runvil-plugin-bashkit?rev=5dc451f6239daeca060602e09f42faa9efed89bc#5dc451f6239daeca060602e09f42faa9efed89bc"
 dependencies = [
  "bashkit",
  "runvil-plugin-sdk",
@@ -4066,7 +4066,7 @@ dependencies = [
 [[package]]
 name = "plugin-mcp"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -4080,7 +4080,7 @@ dependencies = [
 [[package]]
 name = "plugin-std"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=d7c795f51fd3bfa40d892218367be97c6a2572bc#d7c795f51fd3bfa40d892218367be97c6a2572bc"
+source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=badf32c91d9c16694758cc3cc847b2e2878d0a82#badf32c91d9c16694758cc3cc847b2e2878d0a82"
 dependencies = [
  "regex",
  "runvil-plugin-sdk",
@@ -4100,7 +4100,7 @@ dependencies = [
 [[package]]
 name = "plugin-web"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=9409b2c8070fc43883c8b286a56015eb4747fa20#9409b2c8070fc43883c8b286a56015eb4747fa20"
+source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=bab5f78202091389812e75958baf21acfeea311a#bab5f78202091389812e75958baf21acfeea311a"
 dependencies = [
  "encoding_rs",
  "htmd",
@@ -4745,7 +4745,7 @@ dependencies = [
 [[package]]
 name = "runvil"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "harness-plugin-loader",
  "harness-runner",
@@ -4756,7 +4756,7 @@ dependencies = [
 [[package]]
 name = "runvil-engine"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "gateway-types",
  "runvil-lua",
@@ -4769,7 +4769,7 @@ dependencies = [
 [[package]]
 name = "runvil-lua"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "gateway-types",
  "mlua",
@@ -4783,7 +4783,7 @@ dependencies = [
 [[package]]
 name = "runvil-markdown"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -4794,7 +4794,7 @@ dependencies = [
 [[package]]
 name = "runvil-plugin"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "runvil-lua",
  "runvil-types",
@@ -4820,7 +4820,7 @@ source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=626bd548706a1
 [[package]]
 name = "runvil-prompt"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "pulldown-cmark",
  "runvil-lua",
@@ -4833,7 +4833,7 @@ dependencies = [
 [[package]]
 name = "runvil-runtime"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "gateway-types",
  "mlua",
@@ -4851,7 +4851,7 @@ dependencies = [
 [[package]]
 name = "runvil-types"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 dependencies = [
  "gateway-types",
  "serde",
@@ -4862,7 +4862,7 @@ dependencies = [
 [[package]]
 name = "runvil-vfs"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-harness?rev=ff54bceebe8912009b55961ab1acaabafd85991b#ff54bceebe8912009b55961ab1acaabafd85991b"
+source = "git+https://github.com/cppalliance/runvil-harness?rev=af9eb141d238f8f120c5bd1cfac7a82ca877e9ac#af9eb141d238f8f120c5bd1cfac7a82ca877e9ac"
 
 [[package]]
 name = "rust-embed"
