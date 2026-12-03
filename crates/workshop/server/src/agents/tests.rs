@@ -36,6 +36,7 @@ static PLUGIN_DIRS: AtomicUsize = AtomicUsize::new(0);
 pub(super) const STD_LIBRARY: &str = "plugin_std";
 pub(super) const BASHKIT_LIBRARY: &str = "plugin_bashkit";
 const WEB_LIBRARY: &str = "plugin_web";
+const URLS_LIBRARY: &str = "plugin_urls";
 
 fn requiring(pack: &str) -> String {
     format!(
@@ -171,6 +172,7 @@ async fn every_run_holds_the_packs_the_three_plugins_add_and_the_builtins() {
 async fn prompts_declaring_available_packs_prepare_and_run() {
     const CASES: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         ("library-web", "web", Some(WEB_LIBRARY), Some("web")),
+        ("library-urls", "urls", Some(URLS_LIBRARY), Some("urls")),
         ("library-std", "std", Some(STD_LIBRARY), Some("std")),
         (
             "library-bash",
@@ -422,6 +424,7 @@ fn only_a_plugin_directory_with_a_shipped_library_gives_the_host_its_pack() {
         (STD_LIBRARY, "runvil/std"),
         (BASHKIT_LIBRARY, "runvil/bash"),
         (WEB_LIBRARY, "runvil/web"),
+        (URLS_LIBRARY, "runvil/urls"),
     ] {
         assert!(SHIPPED_PACKS.contains(&pack), "{pack}");
         let (dir, _library) = plugin_dir_of("holds-a-shipped-pack", library);
@@ -611,4 +614,36 @@ fn the_streaming_callback_publishes_each_piece_into_its_conversation_under_the_r
         (DeltaKind::Reasoning, "hmm", 3)
     );
     assert!(deltas.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn the_urls_plugin_native_prelude_runs_in_a_section_vm() {
+    let source = "---\nname: browses\ndescription: exercises urls native prelude\nrunvil: 0\n\
+        uses:\n  - urls\n---\n\n\
+        ## Only\n\n```lua\n\
+        local u = urls.parse('https://alice%3A1:p:ss@example.com:8443/a/b%2Fc?k+1=v%2B1&flag#sec%201')\n\
+        assert(u.scheme == 'https' and u.username == 'alice:1' and u.password == 'p:ss')\n\
+        assert(u.host == 'example.com' and u.port == 8443 and u.path_absolute == true)\n\
+        assert(#u.segments == 2 and u.segments[1] == 'a' and u.segments[2] == 'b/c')\n\
+        assert(#u.params == 2 and u.params[1].key == 'k 1' and u.params[1].value == 'v+1')\n\
+        assert(u.params[2].key == 'flag' and u.params[2].value == nil)\n\
+        assert(u.fragment == 'sec 1')\n\
+        local rt = urls.serialize(u)\n\
+        local bad, err = urls.parse('http://[::1')\n\
+        assert(bad == nil and type(err) == 'string')\n\
+        assert(urls.validate('/a/b?c=1') == true)\n\
+        local norm = urls.normalize('HTTP://ExAmPlE.com:80/a/../b')\n\
+        local res = urls.resolve('http://a/b/c/d?q#f', '../g')\n\
+        return rt .. '|' .. norm .. '|' .. res\n\
+        ```\n";
+    let (dir, _library) = plugin_dir_of("urls-prelude", URLS_LIBRARY);
+    let host = server_host(serving(source), &Registry::new(), None, Some(dir.path()));
+    assert_no_failures(&host);
+    assert_eq!(
+        run_prompt(host).await,
+        Ok(Ok(
+            "https://alice%3A1:p:ss@example.com:8443/a/b%2Fc?k+1=v%2B1&flag#sec%201|http://example.com:80/b|http://a/b/g"
+                .to_owned()
+        ))
+    );
 }

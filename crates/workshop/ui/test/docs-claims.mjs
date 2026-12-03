@@ -115,6 +115,7 @@ const PLUGIN_DOC_DIRS = [
   "crates/workshop/plugin-std",
   "crates/workshop/plugin-bashkit",
   "crates/workshop/plugin-web",
+  "crates/workshop/plugin-urls",
 ];
 
 test("the root AGENTS.md and the Pack-facing crates' comments never describe Pack activation", async () => {

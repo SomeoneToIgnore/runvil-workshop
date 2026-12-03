@@ -35,6 +35,9 @@ workshop-plugin-bashkit.workspace = true
 # The web Plugin's dynamic library, which holds the web Pack
 # `runvil/web`. Like std's, it is here only so that Cargo builds it.
 workshop-plugin-web.workspace = true
+# The urls Plugin's dynamic library, which holds the urls Pack
+# `runvil/urls`. Like std's, it is here only so that Cargo builds it.
+workshop-plugin-urls.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true

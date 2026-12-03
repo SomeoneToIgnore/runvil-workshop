@@ -267,6 +267,7 @@ fn tier_table_grants_each_tier_only_lower_tiers() {
         "workshop-plugin-std",
         "workshop-plugin-bashkit",
         "workshop-plugin-web",
+        "workshop-plugin-urls",
     ] {
         assert_eq!(
             allowed_dependencies(plugin),

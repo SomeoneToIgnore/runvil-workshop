@@ -31,10 +31,12 @@ pub(crate) const APPIMAGE_PLUGIN_PARENT: &str = "usr/lib/runvil";
 
 /// The library of each Plugin Workshop ships, as its `workshop-plugin-*`
 /// crate names it: the std Plugin's, which holds the file tools, the
-/// bashkit Plugin's, which holds the shell, and the web Plugin's, which
-/// holds the web tools. `installer.nsi` and the install tests in
-/// `cppalliance/runvil` name the same three.
-pub(crate) const LIBRARIES: [&str; 3] = ["plugin_std", "plugin_bashkit", "plugin_web"];
+/// bashkit Plugin's, which holds the shell, the web Plugin's, which holds
+/// the web tools, and the urls Plugin's, which holds the `urls` native
+/// prelude. `installer.nsi` and the install tests in `cppalliance/runvil`
+/// name the same four.
+pub(crate) const LIBRARIES: [&str; 4] =
+    ["plugin_std", "plugin_bashkit", "plugin_web", "plugin_urls"];
 
 /// The file name Cargo gives each shipped library for `target`, in the
 /// order of [`LIBRARIES`].

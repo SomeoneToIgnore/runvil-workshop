@@ -36,8 +36,9 @@ use workshop_server::{
 pub(crate) const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The name of each library Plugin Workshop ships, as Cargo names its
-/// library: the std Plugin's, the bashkit Plugin's, and the web Plugin's.
-const PLUGIN_LIBRARIES: [&str; 3] = ["plugin_std", "plugin_bashkit", "plugin_web"];
+/// library: the std Plugin's, the bashkit Plugin's, the web Plugin's, and
+/// the urls Plugin's.
+const PLUGIN_LIBRARIES: [&str; 4] = ["plugin_std", "plugin_bashkit", "plugin_web", "plugin_urls"];
 
 /// A Plugin directory that holds the library of each Plugin Workshop
 /// ships and nothing else, for a server whose agents declare `std`,

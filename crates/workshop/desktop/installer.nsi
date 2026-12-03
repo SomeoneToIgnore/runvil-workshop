@@ -65,6 +65,7 @@ ${StrLoc}
 !searchreplace STDPLUGINSRCPATH "${MAINBINARYSRCPATH}" "${MAINBINARYNAME}.exe" "deps\plugin_std.dll"
 !searchreplace BASHKITPLUGINSRCPATH "${MAINBINARYSRCPATH}" "${MAINBINARYNAME}.exe" "deps\plugin_bashkit.dll"
 !searchreplace WEBPLUGINSRCPATH "${MAINBINARYSRCPATH}" "${MAINBINARYNAME}.exe" "deps\plugin_web.dll"
+!searchreplace URLSPLUGINSRCPATH "${MAINBINARYSRCPATH}" "${MAINBINARYNAME}.exe" "deps\plugin_urls.dll"
 ; A main executable under another name would leave the path unchanged, and
 ; the setup would install the executable as each Plugin.
 !if "${STDPLUGINSRCPATH}" == "${MAINBINARYSRCPATH}"
@@ -753,6 +754,7 @@ Section "Runvil Workshop" SecWorkshop
  File "/oname=plugins\plugin_std.dll" "${STDPLUGINSRCPATH}"
  File "/oname=plugins\plugin_bashkit.dll" "${BASHKITPLUGINSRCPATH}"
  File "/oname=plugins\plugin_web.dll" "${WEBPLUGINSRCPATH}"
+ File "/oname=plugins\plugin_urls.dll" "${URLSPLUGINSRCPATH}"
 
  ; Copy resources
  {{#each resources_dirs}}
@@ -907,6 +909,7 @@ Section "-Finalize"
  !insertmacro DeleteComponentPayloadIfDeclined ${SecWorkshop} $INSTDIR\plugins\plugin_std.dll
  !insertmacro DeleteComponentPayloadIfDeclined ${SecWorkshop} $INSTDIR\plugins\plugin_bashkit.dll
  !insertmacro DeleteComponentPayloadIfDeclined ${SecWorkshop} $INSTDIR\plugins\plugin_web.dll
+ !insertmacro DeleteComponentPayloadIfDeclined ${SecWorkshop} $INSTDIR\plugins\plugin_urls.dll
  ; Without /r, RMDir removes the Plugin directory only when it is empty,
  ; which it is only after the lines above deleted the three libraries in it.
  RMDir "$INSTDIR\plugins"
@@ -993,6 +996,7 @@ Section "un.Workshop"
  Delete "$INSTDIR\plugins\plugin_std.dll"
  Delete "$INSTDIR\plugins\plugin_bashkit.dll"
  Delete "$INSTDIR\plugins\plugin_web.dll"
+ Delete "$INSTDIR\plugins\plugin_urls.dll"
  RMDir "$INSTDIR\plugins"
 
  ; Delete resources

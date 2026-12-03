@@ -73,6 +73,7 @@ pub(super) fn bundled_plugins(environment: &BuildEnvironment, target: &str) -> V
                 "libplugin_std.dylib",
                 "libplugin_bashkit.dylib",
                 "libplugin_web.dylib",
+                "libplugin_urls.dylib",
             ],
         )
     } else {
@@ -87,6 +88,7 @@ pub(super) fn bundled_plugins(environment: &BuildEnvironment, target: &str) -> V
                 "libplugin_std.so",
                 "libplugin_bashkit.so",
                 "libplugin_web.so",
+                "libplugin_urls.so",
             ],
         )
     };
@@ -104,6 +106,7 @@ fn plugin_config(environment: &BuildEnvironment, target: &str) -> Option<String>
                 "Resources/plugins/libplugin_bashkit.dylib":
                     deps.join("libplugin_bashkit.dylib"),
                 "Resources/plugins/libplugin_web.dylib": deps.join("libplugin_web.dylib"),
+                "Resources/plugins/libplugin_urls.dylib": deps.join("libplugin_urls.dylib"),
             } } }
         })
     } else if target.contains("linux") {
@@ -113,6 +116,7 @@ fn plugin_config(environment: &BuildEnvironment, target: &str) -> Option<String>
                 "/usr/lib/runvil/plugins/libplugin_bashkit.so":
                     deps.join("libplugin_bashkit.so"),
                 "/usr/lib/runvil/plugins/libplugin_web.so": deps.join("libplugin_web.so"),
+                "/usr/lib/runvil/plugins/libplugin_urls.so": deps.join("libplugin_urls.so"),
             } } } }
         })
     } else {

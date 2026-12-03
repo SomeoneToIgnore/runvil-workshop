@@ -476,9 +476,10 @@ fn with_plugins(
 }
 
 /// The Packs that only a library Plugin Workshop ships inserts: the file
-/// tools, from the std Plugin, the shell, from the bashkit Plugin, and the
-/// web tools, from the web Plugin.
-const SHIPPED_PACKS: [&str; 3] = ["runvil/std", "runvil/bash", "runvil/web"];
+/// tools, from the std Plugin, the shell, from the bashkit Plugin, the web
+/// tools, from the web Plugin, and the `urls` native prelude, from the urls
+/// Plugin.
+const SHIPPED_PACKS: [&str; 4] = ["runvil/std", "runvil/bash", "runvil/web", "runvil/urls"];
 
 /// Whether `host` has the Pack named `pack`, a vendor and a Pack id.
 fn holds(host: &Host, pack: &str) -> bool {

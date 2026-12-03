@@ -614,6 +614,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "borrow-or-share"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
+
+[[package]]
 name = "branches"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1706,6 +1712,17 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+]
+
+[[package]]
+name = "fluent-uri"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc74ac4d8359ae70623506d512209619e5cf8f347124910440dbc221714b328e"
+dependencies = [
+ "borrow-or-share",
+ "ref-cast",
+ "serde",
 ]
 
 [[package]]
@@ -4069,6 +4086,15 @@ dependencies = [
  "runvil-plugin-sdk",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "plugin-urls"
+version = "0.1.0"
+source = "git+https://github.com/cppalliance/runvil-plugin-urls?rev=5133069dc11ee99fdc10b4568388d8252d43dab4#5133069dc11ee99fdc10b4568388d8252d43dab4"
+dependencies = [
+ "fluent-uri",
+ "runvil-plugin-sdk",
 ]
 
 [[package]]
@@ -8026,6 +8052,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "workshop-plugin-urls"
+version = "0.3.1"
+dependencies = [
+ "plugin-urls",
+ "runvil-plugin-sdk",
+]
+
+[[package]]
 name = "workshop-plugin-web"
 version = "0.3.1"
 dependencies = [
@@ -8090,6 +8124,7 @@ dependencies = [
  "workshop-menu",
  "workshop-plugin-bashkit",
  "workshop-plugin-std",
+ "workshop-plugin-urls",
  "workshop-plugin-web",
  "workshop-protocol",
  "workshop-registry",
