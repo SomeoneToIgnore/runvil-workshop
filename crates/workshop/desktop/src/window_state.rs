@@ -80,7 +80,8 @@ struct SavedResponse {
 
 /// The desktop app's minimal client for the in-process server's workspace-file
 /// routes. The server admits it as a native client: no `Origin`, a
-/// loopback `Host`, and `application/json` on the body it sends.
+/// loopback `Host`, and `application/json` on the body it sends, with the
+/// server's token in the `workshop-token` cookie of every request.
 #[derive(Debug, Clone)]
 struct ServerClient {
     /// The server's bound URL, the same one the window loads.

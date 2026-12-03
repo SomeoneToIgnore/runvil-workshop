@@ -4,9 +4,9 @@
 //! The desktop app (`workshop`) depends on this crate and never on
 //! `workshop-server`, so server internals do not resolve in the desktop app at
 //! all. The surface is the configuration types, the in-process server
-//! lifecycle, the Gateway publication seam, and the listing of a Plugin
-//! directory; the `test-fixtures` feature forwards the server's
-//! integration-test seams.
+//! lifecycle, the Gateway publication seam, the listing of a Plugin
+//! directory, and the token's cookie and query names; the `test-fixtures`
+//! feature forwards the server's integration-test seams.
 //!
 //! ## Invariants
 //!

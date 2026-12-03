@@ -9,7 +9,8 @@
 //! empty string: an empty `gateway.base_url` leaves the endpoint to
 //! resolution (it attaches through the gateway discovery file or fails
 //! plainly), and an empty `gateway.api_key` omits the `Authorization`
-//! header.
+//! header. In `agents.mounts`, an unset or empty variable fails the load
+//! instead.
 
 use std::collections::HashSet;
 use std::env::{self, VarError};
@@ -50,8 +51,10 @@ impl Config {
     /// [`ConfigError::Read`] if `path` exists but cannot be read,
     /// [`ConfigError::Parse`] if the contents do not match the workshop
     /// schema, [`ConfigError::UnresolvedVar`] if a `${VAR}` names a variable
-    /// whose value is not valid Unicode, and [`ConfigError::Interpolation`]
-    /// if a `${...}` is malformed.
+    /// whose value is not valid Unicode, [`ConfigError::Interpolation`] if a
+    /// `${...}` is malformed, and [`ConfigError::Mount`] if an entry of
+    /// `agents.mounts` has a relative source, a path that is not an absolute
+    /// virtual path below the root, or a path another entry has.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
@@ -73,8 +76,11 @@ impl Config {
     /// # Errors
     /// Returns [`ConfigError::Parse`] if `raw` is not valid TOML or does not
     /// match the workshop schema, [`ConfigError::UnresolvedVar`] if a
-    /// `${VAR}` names a variable whose value is not valid Unicode, and
-    /// [`ConfigError::Interpolation`] if a `${...}` is malformed.
+    /// `${VAR}` names a variable whose value is not valid Unicode,
+    /// [`ConfigError::Interpolation`] if a `${...}` is malformed, and
+    /// [`ConfigError::Mount`] if an entry of `agents.mounts` has a relative
+    /// source, a path that is not an absolute virtual path below the root,
+    /// or a path another entry has.
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
         Self::parse(raw, None)
     }
@@ -207,10 +213,11 @@ pub struct AgentsConfig {
     /// as `mcp` is. The desktop app fills a setting left out with the
     /// `plugins` directory of its own installation.
     pub plugins: Option<PathBuf>,
-    /// Host directories every agent run sees, read-only. A model that reads
-    /// a mounted file sends its text to the model's provider, writes it into
-    /// the run log, and can pass it to any tool the run
-    /// holds, web fetch included.
+    /// Host directories every agent run sees, read-only, each at its `at`
+    /// path; a mount nests under a shallower one whatever their order. A
+    /// model that reads a mounted file sends its text to the model's
+    /// provider, writes it into the run log, and can pass it
+    /// to any tool the run holds, web fetch included.
     pub mounts: Vec<MountConfig>,
 }
 
@@ -229,9 +236,11 @@ impl Default for AgentsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MountConfig {
-    /// The host directory.
+    /// The host directory: an absolute path, `${VAR}` interpolated, with no
+    /// `~` expansion; one that cannot be opened when a run starts is skipped.
     pub source: PathBuf,
-    /// The absolute virtual path the run sees it at.
+    /// The absolute virtual path the run sees it at; `\` counts as `/`, `.`
+    /// and `..` are resolved, and the root is refused.
     pub at: String,
 }
 
@@ -292,8 +301,8 @@ pub enum ConfigError {
     },
 
     /// A `${VAR}` named an environment variable whose value is not valid
-    /// Unicode. An unset variable is not an error; it interpolates to the
-    /// empty string.
+    /// Unicode. An unset variable is not an error (outside `agents.mounts`);
+    /// it interpolates to the empty string.
     #[non_exhaustive]
     #[error("environment variable {0} is not valid Unicode")]
     UnresolvedVar(String),

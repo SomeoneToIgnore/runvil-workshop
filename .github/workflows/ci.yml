@@ -520,7 +520,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libssl-dev librsvg2-dev \
-            webkit2gtk-driver xvfb xauth dbus lsof
+            webkit2gtk-driver xvfb xauth dbus
 
       - uses: actions/setup-node@v4
         with:

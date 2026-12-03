@@ -1,12 +1,15 @@
 //! The Workshop program started beside a running Gateway: it finds that
-//! Gateway through the Gateway's discovery file, reports its address, and
-//! a chat with the built-in agent gets a reply.
+//! Gateway through the Gateway's discovery file, reports its address,
+//! refuses a request without its token, and a chat with the built-in agent
+//! gets a reply.
 //!
-//! The one test here starts the program itself, on a display of its own
-//! and a message bus of its own, so that no window opens on the person's
-//! screen and the program cannot hand over to a Workshop the person has
-//! open. It needs `setsid`, `xvfb-run`, `dbus-run-session` and `lsof`, so
-//! it runs on Linux only. It is ignored unless asked for:
+//! The one test here opens the program's window through `tauri-driver`, as
+//! `live_window` does, on a display of its own and a message bus of its
+//! own, so that no window opens on the person's screen and the program
+//! cannot hand over to a Workshop the person has open. It reads the
+//! server's token from the window's address. It needs `setsid`,
+//! `xvfb-run`, `dbus-run-session`, `tauri-driver` and `WebKitWebDriver`,
+//! so it runs on Linux only. It is ignored unless asked for:
 //!
 //! ```text
 //! RUNVIL_E2E_GATEWAY=http://127.0.0.1:8189/v1 \
