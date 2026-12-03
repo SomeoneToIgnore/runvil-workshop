@@ -19,6 +19,7 @@ anyhow.workspace = true
 # window at it. Never depend on `workshop-server` directly: the facade is
 # the desktop app's sole view of the server.
 workshop-server-api.workspace = true
+rand.workspace = true
 # Window geometry lives in the workspace file (src/window_state.rs): the
 # desktop app reads and writes it over the server's loopback HTTP API with the
 # workspace's reqwest feature set (json, rustls), the same set the

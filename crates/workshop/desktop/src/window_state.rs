@@ -26,6 +26,7 @@ use tauri::{
     WebviewWindow, WindowEvent,
 };
 use url::Url;
+use workshop_server_api::TOKEN_COOKIE;
 
 /// How long a burst of resize and move events must go quiet before the
 /// geometry is written. A drag fires dozens of events a second; one save
@@ -89,6 +90,24 @@ struct ServerClient {
 }
 
 impl ServerClient {
+    pub(crate) fn new(base_url: &Url, token: &str) -> anyhow::Result<Self> {
+        let mut cookie = reqwest::header::HeaderValue::from_str(&format!("{TOKEN_COOKIE}={token}"))
+            .context("build the workshop token cookie")?;
+        cookie.set_sensitive(true);
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .default_headers(reqwest::header::HeaderMap::from_iter([(
+                reqwest::header::COOKIE,
+                cookie,
+            )]))
+            .build()
+            .context("build the window-state HTTP client")?;
+        Ok(Self {
+            base_url: base_url.clone(),
+            http,
+        })
+    }
+
     fn endpoint(&self, path: &str) -> anyhow::Result<Url> {
         self.base_url
             .join(path)
@@ -212,19 +231,14 @@ type LastGeometry = Arc<Mutex<Option<WindowState>>>;
 /// flashes) and installs the debounced resize/move saver, close save, and
 /// workspace-switch listener. Failures are reported and leave the window at
 /// its defaults.
-pub(crate) fn attach(window: &WebviewWindow, base_url: Url) {
-    let http = match reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .context("build the window-state HTTP client")
-    {
-        Ok(http) => http,
+pub(crate) fn attach(window: &WebviewWindow, base_url: &Url, token: &str) {
+    let client = match ServerClient::new(base_url, token) {
+        Ok(client) => client,
         Err(error) => {
             eprintln!("window geometry will not be restored or saved: {error:#}");
             return;
         }
     };
-    let client = ServerClient { base_url, http };
 
     let restored = match tauri::async_runtime::block_on(client.current()) {
         Ok(Some(state)) => apply(window, state),

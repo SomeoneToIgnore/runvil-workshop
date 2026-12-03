@@ -26,6 +26,7 @@ fn the_desktop_app_facing_surface_names_every_re_export() {
     assert_eq!(short_name::<AgentsConfig>(), "AgentsConfig");
     assert_eq!(short_name::<Config>(), "Config");
     assert_eq!(short_name::<GatewayConfig>(), "GatewayConfig");
+    assert_eq!(short_name::<MountConfig>(), "MountConfig");
     assert_eq!(short_name::<ServerConfig>(), "ServerConfig");
     // The in-process server lifecycle.
     spawn_signature(spawn);
@@ -41,6 +42,7 @@ fn the_desktop_app_facing_surface_names_every_re_export() {
     // The listing of a Plugin directory.
     list_signature(list_plugin_dir);
     assert_eq!(short_name::<PluginListing>(), "PluginListing");
+    assert_eq!((TOKEN_COOKIE, TOKEN_QUERY), ("workshop-token", "tkn"));
 }
 
 #[test]

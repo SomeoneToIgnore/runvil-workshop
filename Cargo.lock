@@ -7959,6 +7959,7 @@ name = "workshop"
 version = "0.3.1"
 dependencies = [
  "anyhow",
+ "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",

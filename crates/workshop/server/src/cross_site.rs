@@ -36,8 +36,9 @@
 //! app's OS-assigned bind.
 
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::middleware::Next;
@@ -46,53 +47,63 @@ use url::{Host, Url};
 
 use crate::error::AppError;
 
-/// Shares the common Content-Security-Policy directive prefix across the
-/// strict and self-frameable variants.
-macro_rules! csp_policy {
-    ($frame_ancestors:literal) => {
-        concat!(
-            "default-src 'self'; script-src 'self'; ",
-            "style-src 'self' 'unsafe-inline'; ",
-            "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:* ",
-            "ws://localhost:* ws://[::1]:*; img-src 'self' data: blob: https:; ",
-            "worker-src 'self'; object-src 'none'; base-uri 'none'; ",
-            "frame-ancestors ",
-            $frame_ancestors,
-        )
-    };
-}
+const POLICY: [&str; 2] = [
+    "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; \
+     connect-src 'self' ipc: http://ipc.localhost",
+    "; img-src 'self' data: blob: https:; \
+     worker-src 'self'; object-src 'none'; base-uri 'none'; \
+     frame-ancestors 'none'",
+];
 
-/// The policy value, one header for every response.
-///
-/// `img-src` keeps `https:` so model-written markdown can still render
-/// remote images. `style-src` keeps `'unsafe-inline'` because the UI's
-/// styling is partly runtime-injected and cannot be nonced: CodeMirror 6
-/// mounts its modules as `<style>` elements through style-mod, and Shiki
-/// emits inline `style` color attributes, which Chromium gates through
-/// the `style-src-attr` fallback to `style-src`. The directives that gate
-/// code execution and connections stay strict.
-const POLICY: &str = csp_policy!("'none'");
-
-/// The same policy with self-framing allowed, for the proxied config SPA
-/// only: the Gateway Config panel iframes `/gateway/config/` from the
-/// workshop window, and `frame-ancestors 'none'` makes Chromium refuse
-/// the frame outright ("refused to connect"). `'self'` admits the
-/// same-origin desktop app and still forbids every foreign framer.
-const POLICY_FRAMEABLE: &str = csp_policy!("'self'");
+const POLICY_FRAMEABLE: [&str; 2] = [
+    "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; \
+     connect-src 'self' ipc: http://ipc.localhost",
+    "; img-src 'self' data: blob: https:; \
+     worker-src 'self'; object-src 'none'; base-uri 'none'; \
+     frame-ancestors 'self'",
+];
 
 /// Middleware stamping `Content-Security-Policy` on every response,
 /// including error envelopes. The proxied config SPA (`/gateway/config/`)
 /// receives the self-frameable variant; everything else forbids framing.
 pub(crate) async fn csp_header(request: Request, next: Next) -> Response {
-    let frameable = request.uri().path().starts_with("/gateway/config/");
+    let [before, after] = if request.uri().path().starts_with("/gateway/config/") {
+        POLICY_FRAMEABLE
+    } else {
+        POLICY
+    };
+    let socket = page_socket(&request).unwrap_or_default();
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(if frameable { POLICY_FRAMEABLE } else { POLICY }),
-    );
+    if let Ok(policy) = HeaderValue::from_str(&format!("{before}{socket}{after}")) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
     response
 }
 
+fn page_socket(request: &Request) -> Option<String> {
+    let authority = match request.uri().authority() {
+        Some(authority) => authority.as_str(),
+        None => request.headers().get(header::HOST)?.to_str().ok()?,
+    };
+    let url = Url::parse(&format!("ws://{authority}")).ok()?;
+    let host = url
+        .host()
+        .filter(|host| is_loopback_host(host) && !matches!(host, Host::Ipv6(_)))?;
+    Some(match url.port() {
+        Some(port) => format!(" ws://{host}:{port}"),
+        None => format!(" ws://{host}"),
+    })
+}
+
+/// The cookie that carries the workshop token.
+pub const TOKEN_COOKIE: &str = "workshop-token";
+
+/// The query parameter that carries the workshop token.
+pub const TOKEN_QUERY: &str = "tkn";
 /// Refuses cross-site requests, rebound hosts, and non-JSON bodies on the
 /// API router.
 ///
@@ -100,7 +111,16 @@ pub(crate) async fn csp_header(request: Request, next: Next) -> Response {
 /// non-loopback `Host` answers 403; a POST, PUT, or PATCH whose
 /// `Content-Type` is not `application/json` answers 415. Everything else
 /// passes through.
-pub(crate) async fn guard(request: Request, next: Next) -> Response {
+pub(crate) async fn guard(
+    State(token): State<Option<Arc<str>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(token) = &token
+        && !carries(&request, token)
+    {
+        return AppError::Unauthorized.into_response();
+    }
     if request
         .headers()
         .get("sec-fetch-site")
@@ -116,6 +136,64 @@ pub(crate) async fn guard(request: Request, next: Next) -> Response {
         return AppError::NotJson.into_response();
     }
     next.run(request).await
+}
+
+pub(crate) async fn remember(
+    State(token): State<Option<Arc<str>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let offered = token
+        .as_deref()
+        .filter(|token| query_token(&request).is_some_and(|offered| same(offered, token)))
+        .and_then(|token| {
+            HeaderValue::from_str(&format!(
+                "{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"
+            ))
+            .ok()
+        });
+    let mut response = next.run(request).await;
+    if let Some(cookie) = offered {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+pub(crate) fn without_token(query: &str) -> String {
+    query
+        .split('&')
+        .filter(|pair| offered_in(pair).is_none())
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn carries(request: &Request, token: &str) -> bool {
+    query_token(request).is_some_and(|offered| same(offered, token))
+        || request
+            .headers()
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().strip_prefix(TOKEN_COOKIE)?.strip_prefix('='))
+            .any(|offered| same(offered, token))
+}
+
+fn query_token(request: &Request) -> Option<&str> {
+    request.uri().query()?.split('&').find_map(offered_in)
+}
+
+fn offered_in(pair: &str) -> Option<&str> {
+    pair.strip_prefix(TOKEN_QUERY)?.strip_prefix('=')
+}
+
+fn same(offered: &str, token: &str) -> bool {
+    offered.len() == token.len()
+        && offered
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |differs, (left, right)| differs | (left ^ right))
+            == 0
 }
 
 /// Whether the request's authority is loopback, closing DNS rebinding: a
@@ -177,21 +255,21 @@ pub(crate) fn origin_allowed(headers: &HeaderMap) -> bool {
     origin.to_str().is_ok_and(is_loopback_origin)
 }
 
+pub(crate) fn is_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
+}
+
 /// Whether `origin` parses as an http(s) URL whose host is loopback. The
 /// opaque `null` origin (sandboxed iframes) does not parse and is refused.
 fn is_loopback_origin(origin: &str) -> bool {
     let Ok(url) = Url::parse(origin) else {
         return false;
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    match url.host() {
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
+    matches!(url.scheme(), "http" | "https") && url.host().as_ref().is_some_and(is_loopback_host)
 }
 
 #[cfg(test)]
@@ -201,10 +279,11 @@ mod tests {
     use tokio_tungstenite::tungstenite;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tower::ServiceExt;
+    use workshop_gateway::ResolvedGateway;
 
     use super::*;
-    use crate::app::router;
     use crate::app::test_helpers::{body_bytes, config_for, state_for};
+    use crate::app::{router, state_with_gateway};
 
     const LOOPBACK_ORIGINS: &[&str] = &[
         "http://127.0.0.1:7910",
@@ -388,6 +467,89 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_token_admits_only_the_requests_that_carry_it_and_its_entry_sets_the_cookie() {
+        let state_dir = tempfile::TempDir::new().expect("tempdir");
+        let mut config = config_for("http://127.0.0.1:1", state_dir.path());
+        config.server.token = Some("secret".to_owned());
+        let gateway = ResolvedGateway::from_config(&config.gateway);
+        let app = router(state_with_gateway(&config, &gateway).expect("state builds in tests"));
+        let send = |uri: &str, cookie: Option<&str>| {
+            let mut request = Request::builder().uri(uri);
+            if let Some(cookie) = cookie {
+                request = request.header("cookie", cookie);
+            }
+            app.clone().oneshot(
+                request
+                    .body(Body::empty())
+                    .expect("static request parts are valid"),
+            )
+        };
+        let mut statuses = Vec::new();
+        for (uri, cookie) in [
+            ("/workspace/tree", None),
+            ("/workspace/tree", Some("workshop-token=secret")),
+            ("/workspace/tree", Some("theme=dark; workshop-token=secret")),
+            ("/workspace/tree", Some("workshop-token=secreT")),
+            ("/workspace/tree", Some("other-workshop-token=secret")),
+            ("/workspace/tree", Some("workshop-token=")),
+            ("/workspace/tree?tkn=", None),
+            ("/workspace/tree?tkn=secret", None),
+            ("/agents/ws", None),
+            ("/health", None),
+        ] {
+            statuses.push(
+                send(uri, cookie)
+                    .await
+                    .expect("the router is infallible")
+                    .status(),
+            );
+        }
+        let cookie = |response: axum::response::Response| {
+            response
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned)
+        };
+        let entered = cookie(
+            send("/?tkn=secret", None)
+                .await
+                .expect("the router is infallible"),
+        );
+        let guessed = cookie(
+            send("/?tkn=guess", None)
+                .await
+                .expect("the router is infallible"),
+        );
+        let emptied = cookie(
+            send("/?tkn=", None)
+                .await
+                .expect("the router is infallible"),
+        );
+
+        assert_eq!(
+            (statuses, entered, guessed, emptied),
+            (
+                Vec::from([
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::OK,
+                    StatusCode::OK,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::OK,
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::OK,
+                ]),
+                Some("workshop-token=secret; HttpOnly; SameSite=Strict; Path=/".to_owned()),
+                None,
+                None
+            )
+        );
+    }
+
     /// Connects a WebSocket to `path` on the live server with an optional
     /// `Origin` header, returning the handshake outcome.
     async fn ws_connect(
@@ -448,7 +610,11 @@ mod tests {
                 .headers()
                 .get(header::CONTENT_SECURITY_POLICY)
                 .unwrap_or_else(|| panic!("{uri} is stamped with the policy"));
-            assert_eq!(value, POLICY, "{uri} is stamped with the exact policy");
+            assert_eq!(
+                value,
+                POLICY.concat().as_str(),
+                "{uri} is stamped with the exact policy"
+            );
         }
     }
 
@@ -465,28 +631,40 @@ mod tests {
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
             .expect("the proxied config route is stamped with the policy");
-        assert_eq!(value, POLICY_FRAMEABLE, "self-framing for the panel");
+        assert_eq!(
+            value,
+            POLICY_FRAMEABLE.concat().as_str(),
+            "self-framing for the panel"
+        );
     }
 
     #[tokio::test]
     async fn the_policy_admits_tauri_ipc_and_the_loopback_socket() {
-        let response = get("/health").await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let policy = response
-            .headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .expect("the policy header is present")
-            .to_str()
-            .expect("the policy is ASCII");
+        let mut found = Vec::new();
+        for host in [
+            "127.0.0.1:4100",
+            "localhost:4100",
+            "[::1]:4100",
+            "127.0.0.1",
+            "rebound.test:4100",
+            "127.0.0.1:4100/ *",
+        ] {
+            found.push(connect_src(host).await);
+        }
+
         // The break this pins: drop the IPC sources and the desktop app webview's
         // Tauri calls fail closed from the External origin.
-        assert!(
-            policy.contains("connect-src 'self' ipc: http://ipc.localhost"),
-            "connect-src admits the Tauri IPC endpoints: {policy}"
-        );
-        assert!(
-            policy.contains("ws://127.0.0.1:*"),
-            "connect-src admits the loopback WebSocket: {policy}"
+        assert_eq!(
+            found,
+            [
+                "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:4100",
+                "connect-src 'self' ipc: http://ipc.localhost ws://localhost:4100",
+                "connect-src 'self' ipc: http://ipc.localhost",
+                "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1",
+                "connect-src 'self' ipc: http://ipc.localhost",
+                "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:4100",
+            ]
+            .map(String::from)
         );
     }
 
@@ -508,5 +686,30 @@ mod tests {
             policy.contains("style-src 'self' 'unsafe-inline'"),
             "style-src admits the UI's runtime-injected styles: {policy}"
         );
+    }
+
+    async fn connect_src(host: &str) -> String {
+        let (state, _state_dir) = state_for("http://127.0.0.1:1");
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .expect("static request parts are valid"),
+            )
+            .await
+            .expect("the router is infallible");
+        response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|policy| policy.to_str().ok())
+            .and_then(|policy| {
+                policy
+                    .split("; ")
+                    .find(|directive| directive.starts_with("connect-src"))
+            })
+            .map(String::from)
+            .unwrap_or_default()
     }
 }

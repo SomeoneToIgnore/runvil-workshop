@@ -142,6 +142,7 @@ impl TestServer {
             server: ServerConfig {
                 bind: "127.0.0.1:0".to_string(),
                 state_dir: state_dir.path().to_path_buf(),
+                token: None,
             },
             agents: AgentsConfig::default(),
         };

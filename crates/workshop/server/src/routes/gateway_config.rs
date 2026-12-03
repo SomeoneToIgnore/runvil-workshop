@@ -22,6 +22,7 @@ use workshop_gateway::ForwardedResponse;
 use workshop_support::{DEFAULT_DEADLINE, with_deadline};
 
 use crate::app::AppState;
+use crate::cross_site::without_token;
 use crate::error::AppError;
 
 /// The gateway-config panel routes. The origin probe is local and
@@ -160,7 +161,9 @@ async fn gateway_forward(
     if !forward_allowed(&method, &path_and_query) {
         return Err(AppError::ForwardDenied);
     }
-    if let Some(query) = query {
+    if let Some(query) = query.as_deref().map(without_token)
+        && !query.is_empty()
+    {
         path_and_query.push('?');
         path_and_query.push_str(&query);
     }

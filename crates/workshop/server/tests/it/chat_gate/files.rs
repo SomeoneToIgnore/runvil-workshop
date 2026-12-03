@@ -56,7 +56,7 @@ fn scripted_completions(captured: &CapturedRequests, calls: &[Call], body: &str)
 
 /// Spawns the gate server over the scripted mock, with `test-model` in
 /// the retained catalog and selected in the menu.
-async fn spawn_scripted_server(calls: Vec<Call>) -> GateServer {
+async fn spawn_scripted_server(calls: Vec<Call>, mounts: Vec<MountConfig>) -> GateServer {
     let captured = CapturedRequests::default();
     let mock = Arc::clone(&captured);
     let calls = Arc::new(calls);
@@ -72,7 +72,14 @@ async fn spawn_scripted_server(calls: Vec<Call>) -> GateServer {
             .route("/v1/models", typed_catalog(&["test-model"])),
     )
     .await;
-    spawn_over_gateway(&gateway_url, captured, &["test-model"], Some("test-model")).await
+    spawn_over_gateway(
+        &gateway_url,
+        captured,
+        &["test-model"],
+        Some("test-model"),
+        mounts,
+    )
+    .await
 }
 
 /// What each tool call of `turn` answered, in order: the content of each
@@ -141,16 +148,19 @@ async fn run_turn(server: &GateServer, socket: &mut JsonSocket, text: &str) -> (
 async fn gate_the_models_file_tool_calls_change_a_file_of_the_run() {
     const NOTE: &str = "/notes/todo.md";
     const TEXT: &str = "alpha\nbeta\n";
-    let server = spawn_scripted_server(vec![
-        ("Write", json!({ "path": NOTE, "contents": TEXT })),
-        (
-            "StrReplace",
-            json!({ "path": NOTE, "old_string": "beta", "new_string": "BETA" }),
-        ),
-        ("Read", json!({ "path": NOTE })),
-        ("Delete", json!({ "path": NOTE })),
-        ("ListDir", json!({ "target_directory": "/notes" })),
-    ])
+    let server = spawn_scripted_server(
+        vec![
+            ("Write", json!({ "path": NOTE, "contents": TEXT })),
+            (
+                "StrReplace",
+                json!({ "path": NOTE, "old_string": "beta", "new_string": "BETA" }),
+            ),
+            ("Read", json!({ "path": NOTE })),
+            ("Delete", json!({ "path": NOTE })),
+            ("ListDir", json!({ "target_directory": "/notes" })),
+        ],
+        Vec::new(),
+    )
     .await;
     let mut socket = connect_chat(&server.ws_base).await;
     let (session, turn) = run_turn(&server, &mut socket, "keep a note").await;
@@ -237,13 +247,16 @@ async fn gate_the_models_file_tool_calls_change_a_file_of_the_run() {
 #[tokio::test]
 async fn gate_the_models_shell_call_makes_a_file_the_file_tools_read() {
     const FILE: &str = "/work/a.txt";
-    let server = spawn_scripted_server(vec![
-        (
-            "Shell",
-            json!({ "command": format!("echo hello > {FILE}; cat {FILE}") }),
-        ),
-        ("Read", json!({ "path": FILE })),
-    ])
+    let server = spawn_scripted_server(
+        vec![
+            (
+                "Shell",
+                json!({ "command": format!("echo hello > {FILE}; cat {FILE}") }),
+            ),
+            ("Read", json!({ "path": FILE })),
+        ],
+        Vec::new(),
+    )
     .await;
     let mut socket = connect_chat(&server.ws_base).await;
     let (_session, turn) = run_turn(&server, &mut socket, "make a file").await;
@@ -259,6 +272,31 @@ async fn gate_the_models_shell_call_makes_a_file_the_file_tools_read() {
         results[1].contains("hello\n"),
         "Read answers the file the shell made: {}",
         results[1]
+    );
+    socket.close().await;
+}
+
+#[tokio::test]
+async fn gate_the_models_file_tools_see_a_configured_mount() {
+    let downloads = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(downloads.path().join("report.pdf"), "pdf").expect("the host file is written");
+    let server = spawn_scripted_server(
+        vec![("ListDir", json!({ "target_directory": "/~/Downloads" }))],
+        Vec::from([MountConfig {
+            source: downloads.path().to_path_buf(),
+            at: "/~/Downloads".to_owned(),
+        }]),
+    )
+    .await;
+    let mut socket = connect_chat(&server.ws_base).await;
+    let (_session, turn) = run_turn(&server, &mut socket, "list my downloads").await;
+
+    let results = tool_results(&turn);
+    assert_eq!(results.len(), 1, "one answer for the call: {results:?}");
+    assert!(
+        results[0].contains("report.pdf"),
+        "ListDir lists the mounted directory: {}",
+        results[0]
     );
     socket.close().await;
 }

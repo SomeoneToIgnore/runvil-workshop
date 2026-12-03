@@ -2,7 +2,7 @@
 //! `mcp.json` reading, prompt finder, VFS tools, and delta streaming.
 
 use std::env::consts::{DLL_EXTENSION, DLL_PREFIX, DLL_SUFFIX};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -12,14 +12,15 @@ use runvil::effect::Round;
 use runvil::event::ReplyOrigin;
 use runvil::harness::{Delta, MemoryRecorder, OfflineBroker, PluginReport, PluginSource};
 use runvil::ids::RoundId;
-use runvil::vfs::{Origin, VfsRef};
+use runvil::vfs::{Origin, VfsError, VfsRef};
 use runvil::{Error, ErrorCode, ErrorFact, Host, PromptFinder, RunSetup};
 use serde_json::json;
 use workshop_agents::{Conversations, DeltaKind, SessionState, load_agent};
 use workshop_registry::Registry;
+use workshop_support::MountConfig;
 
 use super::{
-    PluginListing, SHIPPED_PACKS, agent_finder, holds, list_plugin_dir, live_pieces,
+    PluginListing, SHIPPED_PACKS, agent_finder, holds, list_plugin_dir, live_pieces, mounted,
     read_mcp_servers, resources, server_host, with_plugins,
 };
 
@@ -645,5 +646,87 @@ async fn the_urls_plugin_native_prelude_runs_in_a_section_vm() {
             "https://alice%3A1:p:ss@example.com:8443/a/b%2Fc?k+1=v%2B1&flag#sec%201|http://example.com:80/b|http://a/b/g"
                 .to_owned()
         ))
+    );
+}
+
+#[test]
+fn a_configured_mount_is_seen_read_only_and_a_bad_mount_point_is_left_out() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("kept.txt"), "kept").expect("the host file is written");
+    let mount = |at: &str| MountConfig {
+        source: dir.path().to_path_buf(),
+        at: at.to_owned(),
+    };
+    let vfs = mounted(
+        VfsRef::default(),
+        &[
+            mount("/~/Downloads"),
+            mount("relative"),
+            mount("/"),
+            mount("/a/.."),
+            mount("/a/../.."),
+            mount("/../a"),
+            mount("/a\\.."),
+            MountConfig {
+                source: PathBuf::from("."),
+                at: "/relative".to_owned(),
+            },
+        ],
+    );
+    let access = vfs
+        .acquire(Origin::new("mounts"))
+        .expect("the filesystem is acquired");
+    let names = |path: &str| {
+        access
+            .list(path)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| entry.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| error.to_string())
+    };
+
+    assert_eq!(
+        (
+            names("/"),
+            names("/~/Downloads"),
+            access.write("/~/Downloads/new.txt", b"x")
+        ),
+        (
+            Ok(Vec::from(["~".to_owned()])),
+            Ok(Vec::from(["kept.txt".to_owned()])),
+            Err(VfsError::ReadOnly {
+                path: "/~/Downloads/new.txt".to_owned()
+            })
+        )
+    );
+}
+
+#[test]
+fn configured_mounts_nest_whatever_their_order() {
+    let outer = tempfile::TempDir::new().expect("tempdir");
+    let inner = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(outer.path().join("outer.txt"), "outer").expect("the outer file is written");
+    std::fs::write(inner.path().join("inner.txt"), "inner").expect("the inner file is written");
+    let mount = |source: &Path, at: &str| MountConfig {
+        source: source.to_path_buf(),
+        at: at.to_owned(),
+    };
+    let read = |mounts: &[MountConfig]| {
+        let access = mounted(VfsRef::default(), mounts)
+            .acquire(Origin::new("nested"))
+            .expect("the filesystem is acquired");
+        (access.read("/a/outer.txt"), access.read("/a/b/inner.txt"))
+    };
+    let expected = (Ok(b"outer".to_vec()), Ok(b"inner".to_vec()));
+
+    assert_eq!(
+        (
+            read(&[mount(inner.path(), "/a/b"), mount(outer.path(), "/a")]),
+            read(&[mount(outer.path(), "/a"), mount(inner.path(), "/a/b")])
+        ),
+        (expected.clone(), expected)
     );
 }

@@ -32,9 +32,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use workshop_server::TOKEN_QUERY;
 
 use crate::common::{JsonSocket, plugin_dir};
 use crate::live::STEP;
+use crate::live_window::Window;
 
 /// A program this suite started, in a session of its own with every
 /// process it starts. All of them are killed when the value is dropped.
@@ -55,24 +57,6 @@ impl OwnSession {
         String::from_utf8_lossy(&listed.stdout)
             .split_whitespace()
             .map(str::to_owned)
-            .collect()
-    }
-
-    /// The loopback ports any of the program's processes listens on.
-    fn loopback_ports(&self) -> Vec<u16> {
-        let processes = self.processes();
-        if processes.is_empty() {
-            return Vec::new();
-        }
-        let listed = Command::new("lsof")
-            .args(["-nP", "-a", "-p", &processes.join(",")])
-            .args(["-iTCP", "-sTCP:LISTEN", "-Fn"])
-            .output()
-            .expect("lsof runs");
-        String::from_utf8_lossy(&listed.stdout)
-            .lines()
-            .filter_map(|line| line.strip_prefix("n127.0.0.1:"))
-            .filter_map(|port| port.parse().ok())
             .collect()
     }
 }
@@ -162,33 +146,8 @@ pub(crate) fn workshop_program() -> String {
     program
 }
 
-/// The loopback port on which the program serves Workshop's page.
-async fn served_port(workshop: &OwnSession) -> u16 {
-    let client = reqwest::Client::new();
-    tokio::time::timeout(STEP, async {
-        loop {
-            for port in workshop.loopback_ports() {
-                let page = client
-                    .get(format!("http://127.0.0.1:{port}/"))
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await;
-                if let Ok(page) = page
-                    && let Ok(text) = page.text().await
-                    && text.contains("<title>Runvil</title>")
-                {
-                    return port;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    })
-    .await
-    .expect("the program serves Workshop's page on a loopback port within the deadline")
-}
-
 #[tokio::test]
-#[ignore = "starts the Workshop program; needs a running Gateway; set RUNVIL_E2E_GATEWAY, RUNVIL_E2E_GATEWAY_HOME and RUNVIL_E2E_WORKSHOP_BIN"]
+#[ignore = "drives the Workshop window; needs a running Gateway, tauri-driver and WebKitWebDriver; set RUNVIL_E2E_GATEWAY, RUNVIL_E2E_GATEWAY_HOME and RUNVIL_E2E_WORKSHOP_BIN"]
 async fn the_workshop_program_reports_the_running_gateways_address_and_its_chat_replies() {
     let root = std::env::var("RUNVIL_E2E_GATEWAY").expect("RUNVIL_E2E_GATEWAY is the API root");
     let gateway = root
@@ -207,14 +166,30 @@ async fn the_workshop_program_reports_the_running_gateways_address_and_its_chat_
         "a Gateway must be running at {gateway} before this test starts"
     );
 
-    let folder = settings_folder();
-    let workshop = own_session(folder.path(), &home, &[&workshop_program()]);
-    let port = served_port(&workshop).await;
+    let window = Window::open(&home).await;
+    let token = window
+        .when(&format!(
+            "return new URLSearchParams(location.search).get({TOKEN_QUERY:?});"
+        ))
+        .await;
+    let token = token
+        .as_str()
+        .expect("the window's address carries the token");
+    let workshop = window.script("return location.host;").await;
+    let workshop = workshop.as_str().expect("the window's page has a host");
+    let tokenless = client
+        .get(format!("http://{workshop}/gateway/origin"))
+        .send()
+        .await
+        .expect("Workshop answers a request without the token");
+    assert_eq!(tokenless.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let reported = tokio::time::timeout(STEP, async {
         loop {
             let origin = client
-                .get(format!("http://127.0.0.1:{port}/gateway/origin"))
+                .get(format!(
+                    "http://{workshop}/gateway/origin?{TOKEN_QUERY}={token}"
+                ))
                 .send()
                 .await;
             if let Ok(origin) = origin
@@ -230,7 +205,8 @@ async fn the_workshop_program_reports_the_running_gateways_address_and_its_chat_
     .expect("Workshop reports the running Gateway's address within the deadline");
     assert_eq!(reported["origin"], gateway.as_str());
 
-    let mut socket = JsonSocket::connect(&format!("ws://127.0.0.1:{port}/agents/ws")).await;
+    let mut socket =
+        JsonSocket::connect(&format!("ws://{workshop}/agents/ws?{TOKEN_QUERY}={token}")).await;
     assert_eq!(socket.recv_json().await["type"], "agents");
     socket
         .send_json(&json!({ "type": "launch", "agent": "chat" }))

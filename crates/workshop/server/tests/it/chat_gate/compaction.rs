@@ -92,7 +92,14 @@ async fn spawn_compacting_server() -> GateServer {
             .route("/v1/models", typed_catalog(&["test-model"])),
     )
     .await;
-    spawn_over_gateway(&gateway_url, captured, &["test-model"], Some("test-model")).await
+    spawn_over_gateway(
+        &gateway_url,
+        captured,
+        &["test-model"],
+        Some("test-model"),
+        Vec::new(),
+    )
+    .await
 }
 
 /// Collects frames until the `agent_message` event holding `reply`

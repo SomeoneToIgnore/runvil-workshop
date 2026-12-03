@@ -50,6 +50,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use rand::Rng as _;
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
 use tauri::ipc::CapabilityBuilder;
@@ -59,7 +60,7 @@ use tauri::{DragDropEvent, WindowEvent};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt as _;
 use url::Url;
-use workshop_server_api::{ServerHandle, Termination};
+use workshop_server_api::{ServerConfig, ServerHandle, TOKEN_QUERY, Termination};
 
 use crate::gateway::{GatewaySupervisor, SupervisorShutdown};
 use crate::navigation::Navigation;
@@ -253,7 +254,8 @@ fn report_supervisor_shutdown(supervisor: Option<SupervisorShutdown>) {
 /// the event loop.
 fn boot_and_open(app: &mut App) -> Result<(), Box<dyn Error>> {
     let booted = (|| -> anyhow::Result<_> {
-        let config = config::load().context("load the workshop configuration")?;
+        let mut config = config::load().context("load the workshop configuration")?;
+        let token = require_token(&mut config.server);
         let sidecar = gateway::ensure_gateway(&config).context("connect to the gateway")?;
         let server =
             workshop_server_api::spawn(config).context("start the in-process workshop server")?;
@@ -267,7 +269,7 @@ fn boot_and_open(app: &mut App) -> Result<(), Box<dyn Error>> {
             Ok((url, supervisor))
         })();
         match ready {
-            Ok((url, supervisor)) => Ok((server, url, sidecar, supervisor)),
+            Ok((url, supervisor)) => Ok((server, url, token, sidecar, supervisor)),
             Err(error) => {
                 if let Err(shutdown_error) = server.shutdown() {
                     eprintln!("{shutdown_error:?}");
@@ -277,7 +279,7 @@ fn boot_and_open(app: &mut App) -> Result<(), Box<dyn Error>> {
         }
     })();
 
-    let (server, url, sidecar, supervisor) = match booted {
+    let (server, url, token, sidecar, supervisor) = match booted {
         Ok(booted) => booted,
         Err(error) => {
             eprintln!("{error:?}");
@@ -312,7 +314,7 @@ fn boot_and_open(app: &mut App) -> Result<(), Box<dyn Error>> {
     // before the show, so the first layout pass is saved.
     let server_origin = url.origin();
     let opener = app.handle().clone();
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.clone()))
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(entry(&url, &token)))
         .title("Runvil")
         .inner_size(1024.0, 768.0)
         .visible(false)
@@ -364,7 +366,7 @@ fn boot_and_open(app: &mut App) -> Result<(), Box<dyn Error>> {
     // server is healthy by now (boot waited on it), so the fetch is a
     // loopback round trip; a failure leaves the default geometry and is
     // reported, never fatal.
-    window_state::attach(&window, url);
+    window_state::attach(&window, &url, &token);
     window.show()?;
     Ok(())
 }
@@ -385,12 +387,45 @@ fn window_capability(url: &Url) -> CapabilityBuilder {
         .fold(builder, CapabilityBuilder::permission)
 }
 
+fn require_token(server: &mut ServerConfig) -> String {
+    let mut rng = rand::rng();
+    let token = format!("{:016x}{:016x}", rng.random::<u64>(), rng.random::<u64>());
+    server.token = Some(token.clone());
+    token
+}
+
+fn entry(url: &Url, token: &str) -> Url {
+    let mut entry = url.clone();
+    entry.query_pairs_mut().append_pair(TOKEN_QUERY, token);
+    entry
+}
 #[cfg(test)]
 mod tests {
     use tauri::ipc::RuntimeCapability as _;
     use tauri::utils::acl::capability::CapabilityFile;
 
     use super::*;
+
+    #[test]
+    fn a_fresh_token_goes_to_the_server_config_and_the_window_enters_with_it() {
+        let url = url::Url::parse("http://127.0.0.1:49152/").expect("the URL parses");
+        let mut server = ServerConfig::default();
+        let token = require_token(&mut server);
+
+        assert_eq!(
+            (
+                u128::from_str_radix(&token, 16).map(|value| format!("{value:032x}")),
+                server.token.as_deref(),
+                entry(&url, &token).to_string(),
+            ),
+            (
+                Ok(token.clone()),
+                Some(token.as_str()),
+                format!("http://127.0.0.1:49152/?tkn={token}"),
+            )
+        );
+        assert_ne!(require_token(&mut ServerConfig::default()), token);
+    }
 
     #[test]
     fn crate_is_named_workshop() {

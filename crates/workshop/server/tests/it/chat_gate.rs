@@ -29,7 +29,7 @@ use serde_json::json;
 
 use workshop_run_log::{RunId, RunLog};
 use workshop_server::fixtures::{gateway_updater, replace_gateway};
-use workshop_server::{AgentsConfig, AppState, Config};
+use workshop_server::{AgentsConfig, AppState, Config, MountConfig};
 
 use crate::agents::{answer, collect_turn, delta_text, is_awaiting, next_wait};
 use crate::common::{
@@ -126,7 +126,7 @@ async fn spawn_chat_server_with_selection(models: &[&str], selected: Option<&str
             .route("/v1/models", typed_catalog(GATE_MODELS)),
     )
     .await;
-    spawn_over_gateway(&gateway_url, captured, models, selected).await
+    spawn_over_gateway(&gateway_url, captured, models, selected, Vec::new()).await
 }
 
 /// Spawns the gate server over the gateway at `gateway_url`, whose mock
@@ -137,12 +137,14 @@ async fn spawn_over_gateway(
     captured: CapturedRequests,
     models: &[&str],
     selected: Option<&str>,
+    mounts: Vec<MountConfig>,
 ) -> GateServer {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let config = Config {
         agents: AgentsConfig {
             path: dir.path().join("missing-agents"),
             plugins: Some(plugin_dir()),
+            mounts,
             ..AgentsConfig::default()
         },
         ..test_config(gateway_url, dir.path())

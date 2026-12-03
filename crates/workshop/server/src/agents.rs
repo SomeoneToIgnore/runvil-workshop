@@ -83,7 +83,7 @@ use workshop_menu::MenuHandles;
 use workshop_protocol::Activity;
 use workshop_registry::{Push, Registration, Registry, RouteRegistrarAdapter};
 use workshop_run_log::TursoRecorder;
-use workshop_support::{Config, RELAY_DEADLINE, ReconnectBackoff, with_deadline};
+use workshop_support::{Config, MountConfig, RELAY_DEADLINE, ReconnectBackoff, with_deadline};
 
 use self::broker::WorkshopBroker;
 use self::socket::Receivers;
@@ -611,6 +611,7 @@ struct Inner {
     backoff: ReconnectBackoff,
     /// The folder the launchable agents are discovered in.
     agents_path: PathBuf,
+    mounts: Vec<MountConfig>,
     /// The run log every run is recorded in, through a handle naming its
     /// agent behind each run's tee.
     recorder: Arc<TursoRecorder>,
@@ -657,6 +658,7 @@ impl AgentSessions {
         Self {
             inner: Arc::new(Inner {
                 agents_path,
+                mounts: config.agents.mounts.clone(),
                 recorder: Arc::new(TursoRecorder::new(
                     config.server.state_dir.join(HARNESS_STATE_DIR),
                 )),
@@ -724,8 +726,12 @@ impl AgentSessions {
             }
             let recorder = run_conversation
                 .recorder(sessions.inner.recorder.for_agent(run_conversation.agent()));
+            let mounts = sessions.inner.mounts.clone();
+            let vfs = tokio::task::spawn_blocking(move || mounted(run_vfs(), &mounts))
+                .await
+                .unwrap_or_else(|_| run_vfs());
             let setup = RunSetup::new(recorder, sessions.inner.broker.clone(), TokioTimer)
-                .vfs(run_vfs())
+                .vfs(vfs)
                 .has_user(true)
                 .streaming(live_pieces(run_conversation.clone()));
             let setup = with_host_state(&sessions.inner.registry, setup);
@@ -787,6 +793,26 @@ enum LaunchRefusal {
     /// The agent was refused.
     #[error(transparent)]
     Refused(#[from] LaunchError),
+}
+
+fn mounted(mut vfs: VfsRef, mounts: &[MountConfig]) -> VfsRef {
+    let mut points = Vec::new();
+    for mount in mounts {
+        if let Some(point) = mount.mount_point().filter(|_| mount.source.is_absolute()) {
+            points.push((point, &mount.source));
+        } else {
+            tracing::warn!(
+                at = %mount.at,
+                source = ?mount.source,
+                "a mount's source is not an absolute path, or its path is not an absolute virtual path below the root, so runs start without it"
+            );
+        }
+    }
+    points.sort_by_key(|(point, _)| point.matches('/').count());
+    for (point, source) in points {
+        vfs = mount_at(vfs, &point, source);
+    }
+    vfs
 }
 
 #[cfg(test)]

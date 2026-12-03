@@ -78,6 +78,7 @@ fn load_in(exe_dir: &Path, cwd: &Path, home: Option<&Path>) -> anyhow::Result<Co
         server: ServerConfig {
             bind: DESKTOP_BIND.to_owned(),
             state_dir: PathBuf::new(),
+            token: None,
         },
         agents: AgentsConfig::default(),
     };

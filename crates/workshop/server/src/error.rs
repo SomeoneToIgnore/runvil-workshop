@@ -46,6 +46,9 @@ pub(crate) enum AppError {
     #[error("request body is not application/json")]
     NotJson,
 
+    #[error("the request carries no valid workshop token")]
+    Unauthorized,
+
     /// The config-panel proxy refused to forward a path outside its
     /// allowlist (see [`crate::routes::gateway_config`]).
     #[error("path is not forwardable to the gateway")]
@@ -98,6 +101,7 @@ impl AppError {
             Self::Gateway(_) => StatusCode::BAD_GATEWAY,
             Self::CrossSite | Self::ForwardDenied => StatusCode::FORBIDDEN,
             Self::NotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::PromptParse { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::AssetMissing(_) => StatusCode::NOT_FOUND,
         }
@@ -110,6 +114,7 @@ impl AppError {
             Self::Gateway(_) => Some("gateway_unreachable"),
             Self::CrossSite => Some("cross_site"),
             Self::NotJson => Some("not_json"),
+            Self::Unauthorized => Some("unauthorized"),
             Self::ForwardDenied => Some("forward_denied"),
             Self::PromptParse { code, .. } => Some(code),
             Self::AssetMissing(_) => None,
