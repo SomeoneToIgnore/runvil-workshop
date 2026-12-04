@@ -501,12 +501,12 @@ await assertNoLeaks(lifecycle, async () => {
     wire.fire.delta("reasoning", "pondering", 3);
     let thinking = steps().find((step) => step.classList.contains("ws-thinking-line"));
     check(
-      "a streaming thinking step in a group is open by default",
-      thinking !== undefined && isOpen(thinking) && actionOf(thinking) === "Thinking",
+      "a streaming thinking step in a group is collapsed by default",
+      thinking !== undefined && !isOpen(thinking) && actionOf(thinking) === "Thinking",
     );
     wire.fire.event("agent_thought", "pondering", { reply: 3 });
     check(
-      "the same thinking step closes once settled",
+      "the same thinking step stays collapsed once settled",
       steps().find((step) => step.classList.contains("ws-thinking-line")) === thinking && !isOpen(thinking),
     );
     headerOf(thinking)?.click();
@@ -516,9 +516,9 @@ await assertNoLeaks(lifecycle, async () => {
     wire.fire.delta("reasoning", "again", 5);
     thinking = steps().filter((step) => step.classList.contains("ws-thinking-line")).at(-1);
     headerOf(thinking)?.click();
-    check("the operator closes a streaming thinking step", !isOpen(thinking));
+    check("the operator opens a streaming thinking step on click", isOpen(thinking));
     wire.fire.event("agent_thought", "again", { reply: 5 });
-    check("a thinking step the operator closed stays closed through the settle", !isOpen(thinking));
+    check("a thinking step the operator opened stays open through the settle", isOpen(thinking));
 
     wire.fire.event("agent_message", "done", { reply: 6 });
     wire.fire.awaiting();

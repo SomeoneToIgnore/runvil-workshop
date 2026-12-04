@@ -40,6 +40,8 @@ import type { TranscriptModel, TranscriptTurn } from "./transcript-model";
 export interface TranscriptHost {
   /** A turn's Copy landed: raise the confirmation. */
   copied(): void;
+  /** Opens a file in the editor at the 1-based `line`. */
+  openFile?(path: string, line: number): void;
 }
 
 /** One turn: its wrapper, its rows, and its footer. */
@@ -177,7 +179,9 @@ export class TranscriptView implements IDisposable {
   }
 
   private makeRow(row: TranscriptTurn["rows"][number]): RowComponent & KeyedComponent {
-    const component = createRowComponent(row, this.animateIn);
+    const component = createRowComponent(row, this.animateIn, (path, line) => {
+      this.host.openFile?.(path, line);
+    });
     this.rowByElement.set(component.element, component);
     return component;
   }

@@ -9,7 +9,8 @@
 
 import "./editor-panel.css";
 
-import type { GroupPanelPartInitParameters } from "dockview";
+import type { GroupPanelPartInitParameters, PanelUpdateEvent } from "dockview";
+import { EditorSelection } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
 import { Emitter } from "@workshop/platform/event";
@@ -60,6 +61,12 @@ function untitledSerialParam(params: Record<string, unknown>): number | null {
   return typeof untitled === "number" && Number.isInteger(untitled) && untitled > 0 ? untitled : null;
 }
 
+/** Reads an optional 1-based target line number out of panel params. */
+function lineParam(params: Record<string, unknown>): number | null {
+  const line = params.line;
+  return typeof line === "number" && Number.isInteger(line) && line > 0 ? line : null;
+}
+
 const SAVE_TIMEOUT_MESSAGE = "The save timed out; the file may or may not have been written.";
 
 const didInitEmitter = new Emitter<EditorPanel>();
@@ -86,6 +93,10 @@ export class EditorPanel extends WorkshopPart {
   private saving = false;
   /** True from the unsaved-changes prompt opening until it answers. */
   private closePending = false;
+  /** True once `load` has opened the document in the surface. */
+  private loaded = false;
+  /** 1-based line to jump to once `load` finishes. */
+  private pendingLine: number | null = null;
 
   constructor(private readonly deps: EditorPanelDeps = {}) {
     super();
@@ -125,9 +136,15 @@ export class EditorPanel extends WorkshopPart {
     if (path !== null) {
       this.path = path;
       this.title = baseName(path);
+      this.pendingLine = lineParam(parameters.params);
       this.updateTitle();
       void this.load(path)
         .then(() => {
+          this.loaded = true;
+          if (this.pendingLine !== null) {
+            this.revealLine(this.pendingLine);
+            this.pendingLine = null;
+          }
           // Every opened path feeds File > Open Recent and quick open.
           getServiceOrNull(RECENT_FILES_STORE)?.add(path);
         })
@@ -203,6 +220,35 @@ export class EditorPanel extends WorkshopPart {
 
   focus(): void {
     this.surface.focus();
+  }
+
+  /** Handles parameter updates on an already-open tab, jumping to `line` when present. */
+  update(event: PanelUpdateEvent): void {
+    const line = lineParam(event.params);
+    if (line === null) {
+      return;
+    }
+    if (this.loaded) {
+      this.revealLine(line);
+    } else {
+      this.pendingLine = line;
+    }
+  }
+
+  /** Moves the cursor to the 1-based `line`, clamped into the document, and focuses the view. */
+  revealLine(line: number): void {
+    const view = this.surface.editorView();
+    if (view === null) {
+      return;
+    }
+    const clamped = Math.max(1, Math.min(line, view.state.doc.lines));
+    const docLine = view.state.doc.line(clamped);
+    view.dispatch({
+      selection: EditorSelection.cursor(docLine.from),
+      scrollIntoView: true,
+      userEvent: "select",
+    });
+    view.focus();
   }
 
   /**

@@ -12,6 +12,7 @@ import type {
   GroupPanelPartInitParameters,
   IContentRenderer,
   ITabRenderer,
+  PanelUpdateEvent,
 } from "dockview";
 
 import { Disposable } from "@workshop/platform/lifecycle";
@@ -44,6 +45,7 @@ class LazyPanel extends Disposable implements IContentRenderer {
   readonly element = document.createElement("div");
   private inner: (IContentRenderer & { dispose?: () => void }) | null = null;
   private dimension: readonly [width: number, height: number] | null = null;
+  private pendingUpdate: PanelUpdateEvent | null = null;
   private unloaded = false;
 
   constructor(private readonly type: string) {
@@ -69,6 +71,10 @@ class LazyPanel extends Disposable implements IContentRenderer {
         if (this.dimension !== null) {
           renderer.layout?.(...this.dimension);
         }
+        if (this.pendingUpdate !== null) {
+          renderer.update?.(this.pendingUpdate);
+          this.pendingUpdate = null;
+        }
       })
       .catch((error: unknown) => {
         if (!this.unloaded) {
@@ -80,6 +86,15 @@ class LazyPanel extends Disposable implements IContentRenderer {
   /** The real panel once the feature chunk has resolved; null before. */
   get resolvedPanel(): IContentRenderer | null {
     return this.inner;
+  }
+
+  /** Forwards parameter updates to the real panel, replaying the latest once loaded. */
+  update(event: PanelUpdateEvent): void {
+    if (this.inner !== null) {
+      this.inner.update?.(event);
+    } else {
+      this.pendingUpdate = event;
+    }
   }
 
   /**

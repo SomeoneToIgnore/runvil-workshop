@@ -1,8 +1,11 @@
-// A tool call as the transcript shows it: one line, "Ran read in fs" or
-// "Searched web <query>", used both as a standalone tool row and as a
-// step inside a group. The verb and details come from the model's tool
-// label; the line adds the behavior.
+// A tool call as the transcript shows it: one line, "Read read.rs L1-122",
+// "Ran read in fs", or "Searched web <query>", used both as a standalone
+// tool row and as a step inside a group. The verb and details come from
+// the model's tool label; the line adds the behavior.
 //
+// - A successful `Read` line opens the file in the editor at the starting
+//   line when clicked. A failed `Read attempted` line expands into its
+//   arguments and error text so everything remains inspectable.
 // - Search and fetch lines are not expandable. They open a hover card
 //   (web-hover-card.ts) listing the result titles and URLs, disabled
 //   while the call is loading.
@@ -19,6 +22,7 @@ import "./tool-line.css";
 
 import type { IDisposable } from "@workshop/platform/lifecycle";
 import { Collapsible } from "./collapsible";
+import { readTarget, type ReadTarget } from "./tool-labels";
 import type { ToolStep } from "./transcript-model";
 import { WebHoverCard, webCardEntries } from "./web-hover-card";
 
@@ -55,10 +59,26 @@ export class ToolLine implements IDisposable {
   private readonly collapsible: Collapsible;
   private readonly pre: HTMLPreElement;
   private readonly card: WebHoverCard;
+  private readonly onOpenFile: ((path: string, line: number) => void) | undefined;
+  private target: ReadTarget | null = null;
   private text = "";
   private label = "";
 
-  constructor() {
+  private readonly onHeaderClick = (): void => {
+    if (this.target !== null) {
+      this.onOpenFile?.(this.target.path, this.target.line);
+    }
+  };
+
+  private readonly onHeaderKeydown = (event: KeyboardEvent): void => {
+    if (this.target !== null && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      this.onOpenFile?.(this.target.path, this.target.line);
+    }
+  };
+
+  constructor(onOpenFile?: (path: string, line: number) => void) {
+    this.onOpenFile = onOpenFile;
     this.collapsible = new Collapsible();
     this.element = this.collapsible.element;
     this.element.classList.add("ws-tool-line");
@@ -69,6 +89,9 @@ export class ToolLine implements IDisposable {
     this.pre.className = "ws-tool-block__pre";
     block.appendChild(this.pre);
     this.collapsible.body.appendChild(block);
+
+    this.collapsible.header.addEventListener("click", this.onHeaderClick);
+    this.collapsible.header.addEventListener("keydown", this.onHeaderKeydown);
 
     // The card hangs off the header line, not the whole element, so an
     // opened block never keeps it alive.
@@ -86,6 +109,36 @@ export class ToolLine implements IDisposable {
     this.element.dataset["toolKind"] = step.toolKind;
     this.element.dataset["loading"] = String(step.loading);
     this.label = `${step.label.action} ${step.label.details}`.trim();
+
+    if (step.toolKind === "read") {
+      const target = step.loading ? null : readTarget(step.call, step.result);
+      this.target = target;
+      this.card.setEntries(null);
+      if (target !== null) {
+        this.text = "";
+        this.pre.textContent = "";
+        this.collapsible.setExpandable(false);
+        this.setClickable(true);
+        return;
+      }
+      this.setClickable(false);
+      if (!step.loading && step.result !== null) {
+        const text = toolBlockText(step);
+        if (text !== this.text) {
+          this.text = text;
+          this.pre.textContent = text;
+        }
+        this.collapsible.setExpandable(text !== "");
+        return;
+      }
+      this.text = "";
+      this.pre.textContent = "";
+      this.collapsible.setExpandable(false);
+      return;
+    }
+
+    this.target = null;
+    this.setClickable(false);
 
     if (step.toolKind === "other") {
       const text = toolBlockText(step);
@@ -109,6 +162,14 @@ export class ToolLine implements IDisposable {
     }
   }
 
+  private setClickable(clickable: boolean): void {
+    this.element.dataset["clickable"] = String(clickable);
+    if (clickable) {
+      this.collapsible.header.setAttribute("role", "button");
+      this.collapsible.header.tabIndex = 0;
+    }
+  }
+
   /** The operator's own open or closed choice for the block, or null while they've made none. */
   get operatorChoice(): boolean | null {
     return this.collapsible.operatorChoice;
@@ -125,6 +186,8 @@ export class ToolLine implements IDisposable {
   }
 
   dispose(): void {
+    this.collapsible.header.removeEventListener("click", this.onHeaderClick);
+    this.collapsible.header.removeEventListener("keydown", this.onHeaderKeydown);
     this.card.dispose();
   }
 }

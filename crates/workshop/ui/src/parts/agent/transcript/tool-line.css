@@ -6,6 +6,10 @@
   user-select: none;
 }
 
+.ws-tool-line[data-clickable="true"] > .ws-collapsible__header {
+  cursor: pointer;
+}
+
 /* The verb reads in the secondary tier and the details in the tertiary
    one; a muted scope (a group's steps) shifts both down a tier, which
    gives the verb 60% and the details 36%. */

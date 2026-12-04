@@ -191,9 +191,10 @@ export class ToolRowView implements IDisposable {
   readonly kind = "tool";
   readonly element: HTMLElement;
 
-  private readonly line = new ToolLine();
+  private readonly line: ToolLine;
 
-  constructor() {
+  constructor(onOpenFile?: (path: string, line: number) => void) {
+    this.line = new ToolLine(onOpenFile);
     this.element = this.line.element;
   }
 
@@ -217,12 +218,12 @@ export class ToolRowView implements IDisposable {
 
 // --- Group ----------------------------------------------------------------------------
 
-/** A group's thinking step: an inner thinking line that opens while it streams. */
+/** A group's thinking step: collapsed by default until clicked. */
 class ThinkingStepView implements KeyedComponent {
   readonly kind = "thought";
   readonly element: HTMLElement;
 
-  private readonly line = new ThinkingLine(true, "ws-thinking-line");
+  private readonly line = new ThinkingLine(false, "ws-thinking-line");
 
   constructor() {
     this.element = this.line.element;
@@ -246,9 +247,10 @@ class ToolStepView implements KeyedComponent {
   readonly kind = "tool";
   readonly element: HTMLElement;
 
-  private readonly line = new ToolLine();
+  private readonly line: ToolLine;
 
-  constructor() {
+  constructor(onOpenFile?: (path: string, line: number) => void) {
+    this.line = new ToolLine(onOpenFile);
     this.element = this.line.element;
   }
 
@@ -283,9 +285,11 @@ export class GroupRowView implements IDisposable {
   private readonly collapsible = new Collapsible();
   private readonly steps = new Map<string, StepComponent>();
   private readonly list: HTMLDivElement;
+  private readonly onOpenFile: ((path: string, line: number) => void) | undefined;
   private text = "";
 
-  constructor() {
+  constructor(onOpenFile?: (path: string, line: number) => void) {
+    this.onOpenFile = onOpenFile;
     this.element = document.createElement("div");
     this.element.className = "ws-group-row";
     this.element.appendChild(this.collapsible.element);
@@ -305,7 +309,7 @@ export class GroupRowView implements IDisposable {
       this.list,
       this.steps,
       entries,
-      (entry) => (entry.kind === "tool" ? new ToolStepView() : new ThinkingStepView()),
+      (entry) => (entry.kind === "tool" ? new ToolStepView(this.onOpenFile) : new ThinkingStepView()),
       (component, entry) => {
         if (component.kind === "tool" && entry.step.step === "tool") {
           component.update(entry.step);
@@ -363,7 +367,11 @@ export type RowComponent =
   | ToolRowView;
 
 /** Builds the component for a row's kind. */
-export function createRowComponent(row: TranscriptRow, animateIn: boolean): RowComponent {
+export function createRowComponent(
+  row: TranscriptRow,
+  animateIn: boolean,
+  onOpenFile?: (path: string, line: number) => void,
+): RowComponent {
   let component: RowComponent;
   switch (row.kind) {
     case "human":
@@ -376,10 +384,10 @@ export function createRowComponent(row: TranscriptRow, animateIn: boolean): RowC
       component = new ThoughtRowView();
       break;
     case "group":
-      component = new GroupRowView();
+      component = new GroupRowView(onOpenFile);
       break;
     case "tool":
-      component = new ToolRowView();
+      component = new ToolRowView(onOpenFile);
       break;
   }
   component.element.classList.add("ws-transcript-row");

@@ -823,6 +823,80 @@ const keysOf = (model, turn = 0) => rowsOf(model, turn).map((row) => row.key);
   );
 }
 
+// --- Read tool labels and file-count summaries -----------------------------------------
+
+{
+  const readCall = (id, args) => call(id, "Read", "std/read", args);
+  check("runvil/std/read maps to toolKind read", toolKind("runvil/std/read") === "read");
+  same(
+    "loading Read shows Reading <basename>",
+    toolLabel(readCall("r1", { path: "/a/b/read.rs" }), true, null),
+    { action: "Reading", details: "read.rs", callName: null },
+  );
+  same(
+    "full Read shows L1-N including trailing newline line",
+    toolLabel(readCall("r1", { path: "/a/read.json" }), false, "a\nb\n"),
+    { action: "Read", details: "read.json L1-3", callName: null },
+  );
+  same(
+    "windowed Read shows L<first>-<last> from omitted markers",
+    toolLabel(
+      readCall("r1", { path: "/a/read.json", offset: 2, limit: 2 }),
+      false,
+      "... 1 line not shown ...\nb\nc\n... 5 lines not shown ...",
+    ),
+    { action: "Read", details: "read.json L2-3", callName: null },
+  );
+  same(
+    "single-line Read shows L<n>-<n>",
+    toolLabel(
+      readCall("r1", { path: "/a/read.json", offset: 22, limit: 1 }),
+      false,
+      "... 21 lines not shown ...\n}\n... 1 line not shown ...",
+    ),
+    { action: "Read", details: "read.json L22-22", callName: null },
+  );
+  same(
+    "empty file Read shows basename without range",
+    toolLabel(readCall("r1", { path: "/a/validate.d.ts" }), false, "File is empty."),
+    { action: "Read", details: "validate.d.ts", callName: null },
+  );
+  same(
+    "failed Read shows Read attempted",
+    toolLabel(readCall("r1", { path: "/missing.md" }), false, "Error: File not found"),
+    { action: "Read", details: "attempted", callName: null },
+  );
+  same(
+    "oversized Read with offset and limit shows L<start>-<end>",
+    toolLabel(
+      readCall("r1", { path: "/Cargo.lock", offset: 1, limit: 5000 }),
+      false,
+      "Requested content exceeds maximum allowed characters (100000 characters). The file is 203796 bytes.",
+    ),
+    { action: "Read", details: "Cargo.lock L1-5000", callName: null },
+  );
+  same(
+    "group summary puts files first before searches",
+    groupSummary({ files: 33, searches: 2, fetches: 0, tools: 0 }, false),
+    { action: "Explored", details: "33 files, 2 searches" },
+  );
+  const grouped = buildTranscript(
+    [
+      user("inspect"),
+      batch(readCall("r1", { path: "/a.rs" }), search("s1", "foo")),
+      result("r1", "fn main() {}"),
+      result("s1", "{}"),
+    ],
+    false,
+    false,
+  );
+  const groupRow = rowsOf(grouped, 0)[1];
+  same("group counts std/read calls as files", groupRow.summary, {
+    action: "Explored",
+    details: "1 file, 1 search",
+  });
+}
+
 if (failures.length > 0) {
   console.error(`transcript-model: ${failures.length} failure(s)`);
   for (const failure of failures) console.error(`  - ${failure}`);

@@ -119,6 +119,18 @@ export function openPath(path: string): void {
 }
 
 /**
+ * Opens an editor on `path` and moves the cursor to the 1-based `line`,
+ * both for a newly opened panel and for an already-open tab.
+ */
+export function openPathAtLine(path: string, line: number): void {
+  const params = line > 0 ? { path, line } : { path };
+  const panel = openInZone("editor", params);
+  if (line > 0) {
+    panel.api.updateParameters(params);
+  }
+}
+
+/**
  * vscode.openFolder: re-focus the Workshop tree on one granted root. The
  * root's listing is fetched and cached when missing, so the expanded row
  * has children to render; the workspace-changed event makes an open tree

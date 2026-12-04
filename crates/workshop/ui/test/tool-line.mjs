@@ -67,7 +67,7 @@ function step({ name, tool, vendor = "runvil", args = {}, result = null, loading
     toolKind: toolKind(`${vendor}/${tool}`),
     result,
     loading,
-    label: toolLabel(call, loading),
+    label: toolLabel(call, loading, result),
   };
 }
 
@@ -337,6 +337,54 @@ function mount(initial) {
     header.textContent.startsWith("Asked questions") && header.getAttribute("role") === null && card() === null,
   );
   dispose();
+}
+
+// --- Read lines -------------------------------------------------------------------------------
+
+{
+  const opened = [];
+  const line = new ToolLine((filePath, lineNumber) => opened.push([filePath, lineNumber]));
+  document.body.appendChild(line.element);
+  const header = line.element.querySelector(".ws-collapsible__header");
+
+  line.update(
+    step({
+      name: "Read",
+      tool: "std/read",
+      args: { path: "/proj/src/read.rs", offset: 10, limit: 2 },
+      result: "... 9 lines not shown ...\n    10|ten\neleven",
+      loading: false,
+    }),
+  );
+  check(
+    "a successful Read line shows Read <basename> L<first>-<last> and is clickable, not expandable",
+    line.copyText() === "Read read.rs L10-11" &&
+      line.element.dataset.clickable === "true" &&
+      line.element.dataset.expandable === "false",
+  );
+  header.click();
+  check(
+    "clicking a successful Read line opens the file at the starting line",
+    JSON.stringify(opened) === JSON.stringify([["/proj/src/read.rs", 10]]),
+  );
+
+  line.update(
+    step({
+      name: "Read",
+      tool: "std/read",
+      args: { path: "/missing.rs" },
+      result: "Error: File not found",
+      loading: false,
+    }),
+  );
+  check(
+    "a failed Read line shows Read attempted and is expandable so the error is inspectable",
+    line.copyText() === "Read attempted" &&
+      line.element.dataset.clickable === "false" &&
+      line.element.dataset.expandable === "true",
+  );
+  line.dispose();
+  line.element.remove();
 }
 
 if (failures.length > 0) {

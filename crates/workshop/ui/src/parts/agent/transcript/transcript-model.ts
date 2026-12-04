@@ -422,7 +422,7 @@ function toolStep(draft: ToolDraft, state: TurnState): ToolStep {
     toolKind: draft.family,
     result: draft.result,
     loading,
-    label: toolLabel(draft.call, loading),
+    label: toolLabel(draft.call, loading, draft.result),
   };
 }
 
@@ -495,6 +495,7 @@ function finishTurn(
             steps,
             summary: groupSummary(
               {
+                files: tools.filter((step) => step.toolKind === "read").length,
                 searches: tools.filter((step) => step.toolKind === "search").length,
                 fetches: tools.filter((step) => step.toolKind === "fetch").length,
                 tools: tools.filter((step) => step.toolKind === "other").length,

@@ -46,6 +46,7 @@ import { TOAST_STACK } from "../../services/toast-service";
 import { TEXT_CONTROL_SERVICE } from "@workshop/platform/text-control-service";
 import { AgentToolbar } from "./agent-toolbar";
 import { buildTranscript } from "./transcript/transcript-model";
+import { openPathAtLine } from "../workspace/file-actions";
 import { TranscriptView } from "./transcript/transcript-view";
 import { ChatBox } from "../chatbox/chat-box";
 import type { ChatBoxError, ChatBoxEvent, ChatBoxProps } from "../chatbox/types";
@@ -120,6 +121,9 @@ export class AgentSessionView extends Disposable {
       new TranscriptView({
         copied: () => {
           getServiceOrNull(TOAST_STACK)?.show(COPIED_TOAST, "info");
+        },
+        openFile: (path, line) => {
+          openPathAtLine(path, line);
         },
       }),
     );
