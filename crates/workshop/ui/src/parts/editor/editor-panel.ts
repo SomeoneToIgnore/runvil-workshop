@@ -226,6 +226,7 @@ export class EditorPanel extends WorkshopPart {
       return;
     }
     if (this.loaded && !this.loading) {
+      this.pendingLine = null;
       this.revealLine(line);
     } else {
       this.pendingLine = line;
