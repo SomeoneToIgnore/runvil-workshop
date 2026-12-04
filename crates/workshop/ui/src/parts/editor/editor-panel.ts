@@ -95,6 +95,8 @@ export class EditorPanel extends WorkshopPart {
   private closePending = false;
   /** True once `load` has opened the document in the surface. */
   private loaded = false;
+  /** True while `load` is awaiting the workspace reader. */
+  private loading = false;
   /** 1-based line to jump to once `load` finishes. */
   private pendingLine: number | null = null;
 
@@ -140,11 +142,6 @@ export class EditorPanel extends WorkshopPart {
       this.updateTitle();
       void this.load(path)
         .then(() => {
-          this.loaded = true;
-          if (this.pendingLine !== null) {
-            this.revealLine(this.pendingLine);
-            this.pendingLine = null;
-          }
           // Every opened path feeds File > Open Recent and quick open.
           getServiceOrNull(RECENT_FILES_STORE)?.add(path);
         })
@@ -228,7 +225,7 @@ export class EditorPanel extends WorkshopPart {
     if (line === null) {
       return;
     }
-    if (this.loaded) {
+    if (this.loaded && !this.loading) {
       this.revealLine(line);
     } else {
       this.pendingLine = line;
@@ -464,10 +461,20 @@ export class EditorPanel extends WorkshopPart {
 
   /** Loads the document into the surface and records its conflict token. */
   private async load(path: string): Promise<void> {
-    const file = await this.reader()(path);
-    this.token = file.token;
-    this.tokenUnknown = false;
-    this.surface.open({ path, text: file.text });
+    this.loading = true;
+    try {
+      const file = await this.reader()(path);
+      this.token = file.token;
+      this.tokenUnknown = false;
+      this.surface.open({ path, text: file.text });
+      this.loaded = true;
+      if (this.pendingLine !== null) {
+        this.revealLine(this.pendingLine);
+        this.pendingLine = null;
+      }
+    } finally {
+      this.loading = false;
+    }
   }
 
   private updateTitle(): void {
