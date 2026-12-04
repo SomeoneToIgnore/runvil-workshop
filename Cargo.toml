@@ -39,7 +39,7 @@ runvil-plugin-sdk = { version = "0.10.0", git = "https://github.com/cppalliance/
 # own export of `runvil_plugin`, which `workshop-plugin-std` makes instead.
 # The key is `std-plugin` because that crate's own library is named
 # `plugin_std`, the name of the file Workshop ships.
-std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "badf32c91d9c16694758cc3cc847b2e2878d0a82", default-features = false }
+std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "a0a1e3f7388ad60131d7ed35afff0cc970a25a36", default-features = false }
 # The bashkit Plugin, from its own repository, pinned by commit and built
 # against the same contract commit. default-features off drops its own
 # export of `runvil_plugin`, which `workshop-plugin-bashkit` makes

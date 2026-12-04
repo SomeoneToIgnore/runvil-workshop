@@ -1,10 +1,9 @@
 //! The `std` file tools over a real directory, mounted with
 //! `RealBackend::rooted`: the acceptance flow a coding agent follows. List
-//! the directory, find a word with Grep, read a window of the file, and read
-//! the next window from the offset the first window's trailer names. Then
-//! the tools that change files: Write makes a file under a directory that
-//! is absent, StrReplace edits it, and Delete removes it, and the real
-//! directory holds each change.
+//! the directory, find a word with Grep, see an oversized full read refused,
+//! and read a window around the line Grep found. Then the tools that change
+//! files: Write makes a file under a directory that is absent, StrReplace
+//! edits it, and Delete removes it, and the real directory holds each change.
 //!
 //! The tools come from the std Plugin's dynamic library, loaded from a
 //! Plugin directory as the server loads it, so each call crosses the C
@@ -38,11 +37,6 @@ const NEEDLE_LINE: usize = 3000;
 
 /// The word only that line holds.
 const NEEDLE: &str = "needleword";
-
-/// The first line the second window starts at, which is the line after the
-/// last one a 100,000-byte window of 40-byte lines with every-10th-line
-/// numbers holds.
-const SECOND_OFFSET: usize = 2399;
 
 /// Counts the directories this process has made, so two tests never share
 /// one.
@@ -162,36 +156,39 @@ fn list_find_read_a_window_and_read_the_next_one_by_the_trailer_offset() {
     assert_eq!(found.text(), format!("/{FILE}\n{expected_line}"));
 
     let path = format!("/{FILE}");
-    let first = call(&*pack, &access, "read", json!({ "path": path }));
-    assert_eq!(first.trust(), OutputTrust::Trusted);
+    let full = call(&*pack, &access, "read", json!({ "path": path }));
+    assert_eq!(full.trust(), OutputTrust::Trusted);
     assert!(
-        first.text().starts_with(&format!("{}\n", "x".repeat(40))),
-        "the first window starts at line 1"
-    );
-    let trailer = first
-        .text()
-        .lines()
-        .last()
-        .expect("a first window has a last line");
-    assert!(
-        trailer.contains(&format!("Use offset={SECOND_OFFSET} to continue.")),
-        "{trailer}"
+        full.text().starts_with(
+            "Requested content exceeds maximum allowed characters (100000 characters)."
+        ),
+        "an oversized full read is refused: {}",
+        full.text()
     );
 
-    let second = call(
+    let offset = NEEDLE_LINE - 5;
+    let slice = call(
         &*pack,
         &access,
         "read",
-        json!({ "path": path, "offset": SECOND_OFFSET }),
+        json!({ "path": path, "offset": offset, "limit": 10 }),
+    );
+    assert_eq!(slice.trust(), OutputTrust::Trusted);
+    assert!(
+        slice
+            .text()
+            .starts_with(&format!("... {} lines not shown ...\n", offset - 1)),
+        "the slice opens with the omitted-lines marker: {}",
+        slice.text()
     );
     assert!(
-        second.text().starts_with(&format!("  {SECOND_OFFSET}|")),
-        "the second window starts at the offset the trailer named: {}",
-        &second.text()[..20]
+        slice.text().contains(&format!("  {NEEDLE_LINE}|{NEEDLE}")),
+        "the slice holds the line Grep found"
     );
     assert!(
-        second.text().contains(&format!("  {NEEDLE_LINE}|{NEEDLE}")),
-        "the second window holds the line Grep found"
+        slice.text().ends_with(" lines not shown ..."),
+        "the slice ends with the omitted-lines marker: {}",
+        slice.text()
     );
 }
 

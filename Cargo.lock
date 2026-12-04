@@ -3957,6 +3957,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "pdfmd"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17859279b05a8e2b117a3ed599be6d1d5314a28029d9fdf959a14062efc4c0dd"
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4080,8 +4086,9 @@ dependencies = [
 [[package]]
 name = "plugin-std"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=badf32c91d9c16694758cc3cc847b2e2878d0a82#badf32c91d9c16694758cc3cc847b2e2878d0a82"
+source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=a0a1e3f7388ad60131d7ed35afff0cc970a25a36#a0a1e3f7388ad60131d7ed35afff0cc970a25a36"
 dependencies = [
+ "pdfmd",
  "regex",
  "runvil-plugin-sdk",
  "serde",
