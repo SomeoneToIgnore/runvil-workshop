@@ -4750,6 +4750,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "run-journal"
+version = "0.3.1"
+dependencies = [
+ "runvil",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "tokio",
+ "turso",
+]
+
+[[package]]
 name = "runvil"
 version = "0.3.0"
 source = "git+https://github.com/cppalliance/runvil-harness?rev=33bd94977eb97770a923a9a68d85f087d07ae12d#33bd94977eb97770a923a9a68d85f087d07ae12d"
