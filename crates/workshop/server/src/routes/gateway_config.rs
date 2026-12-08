@@ -5,9 +5,8 @@
 //! the panel iframe's address. `/gateway/api/{*path}` is the narrow
 //! proxy the panel's postMessage bridge calls: it forwards the
 //! gateway's `/admin/` surface (minus the progress stream) and the two
-//! cache reads to the gateway with the bearer key attached and every `tkn`
-//! pair dropped from the query, so the key never reaches any browser
-//! context and the workshop token never reaches the gateway. The routes mount
+//! cache reads to the gateway with the bearer key attached, so the key
+//! never reaches any browser context. The routes mount
 //! inside the API group, so the [`crate::cross_site`] guard applies and
 //! a non-loopback `Host` is refused; the workshop listener itself binds
 //! loopback only, which keeps the whole proxy unreachable from the LAN.
@@ -23,7 +22,6 @@ use workshop_gateway::ForwardedResponse;
 use workshop_support::{DEFAULT_DEADLINE, with_deadline};
 
 use crate::app::AppState;
-use crate::cross_site::without_token;
 use crate::error::AppError;
 
 /// The gateway-config panel routes. The origin probe is local and
@@ -150,8 +148,7 @@ async fn proxy_config_asset(state: &AppState, path: &str) -> Result<Response, Ap
 }
 
 /// Forwards one admitted request to the gateway with the bearer key
-/// attached, minus every `tkn` pair of its query, relaying status, content
-/// type, and body byte-for-byte.
+/// attached, relaying status, content type, and body byte-for-byte.
 async fn gateway_forward(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -163,9 +160,7 @@ async fn gateway_forward(
     if !forward_allowed(&method, &path_and_query) {
         return Err(AppError::ForwardDenied);
     }
-    if let Some(query) = query.as_deref().map(without_token)
-        && !query.is_empty()
-    {
+    if let Some(query) = query {
         path_and_query.push('?');
         path_and_query.push_str(&query);
     }

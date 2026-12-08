@@ -4,9 +4,9 @@
 //! The desktop app (`workshop`) depends on this crate and never on
 //! `workshop-server`, so server internals do not resolve in the desktop app at
 //! all. The surface is the configuration types, the in-process server
-//! lifecycle, the Gateway publication seam, the listing of a Plugin
-//! directory, and the token's cookie and query names; the `test-fixtures`
-//! feature forwards the server's integration-test seams.
+//! lifecycle, the Gateway publication seam, and the listing of a Plugin
+//! directory; the `test-fixtures` feature forwards the server's
+//! integration-test seams.
 //!
 //! ## Invariants
 //!
@@ -19,8 +19,8 @@
 
 pub use workshop_server::{
     AgentsConfig, Config, GatewayConfig, GatewayPublicationError, GatewayUpdater, MountConfig,
-    PluginListing, ServerConfig, ServerHandle, SpawnError, TOKEN_COOKIE, TOKEN_QUERY, Termination,
-    discovery, list_plugin_dir, spawn,
+    PluginListing, ServerConfig, ServerHandle, SpawnError, Termination, discovery, list_plugin_dir,
+    spawn,
 };
 
 /// The server's integration-test seams, forwarded to the desktop app's tests.

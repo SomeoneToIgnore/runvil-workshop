@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use tauri::{PhysicalPosition, PhysicalSize};
 
-use super::{
-    CurrentResponse, Debouncer, SavedResponse, ServerClient, WindowState, geometry, merge, usable,
-};
+use super::{CurrentResponse, Debouncer, SavedResponse, WindowState, geometry, merge, usable};
 
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const TEST_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -189,40 +187,4 @@ fn the_wire_shape_matches_the_server_fixture() {
     let saved: SavedResponse =
         serde_json::from_str(r#"{"saved":false}"#).expect("the window-state answer parses");
     assert!(!saved.saved);
-}
-
-#[test]
-fn the_server_client_carries_the_token_the_server_requires_and_hides_it() {
-    let state_dir = tempfile::TempDir::new().expect("create Workshop state directory");
-    let server = workshop_server_api::fixtures::spawn(workshop_server_api::Config {
-        gateway: workshop_server_api::GatewayConfig {
-            base_url: "http://127.0.0.1:1".to_owned(),
-            api_key: String::new(),
-        },
-        server: workshop_server_api::ServerConfig {
-            bind: "127.0.0.1:0".to_owned(),
-            state_dir: state_dir.path().to_owned(),
-            token: Some("secret".to_owned()),
-        },
-        agents: workshop_server_api::AgentsConfig::default(),
-    })
-    .expect("spawn Workshop fixture");
-    let url = url::Url::parse(server.url()).expect("the server URL parses");
-    let current = |token: &str| {
-        let client = ServerClient::new(&url, token).expect("the client builds");
-        tauri::async_runtime::block_on(client.current())
-            .map(drop)
-            .map_err(drop)
-    };
-    let (carried, wrong) = (current("secret"), current("wrong"));
-    server.shutdown().expect("graceful shutdown succeeds");
-    let shown = format!(
-        "{:?}",
-        ServerClient::new(&url, "secret").expect("the client builds")
-    );
-
-    assert_eq!(
-        (carried, wrong, shown.matches("secret").count()),
-        (Ok(()), Err(()), 0)
-    );
 }

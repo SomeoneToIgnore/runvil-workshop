@@ -88,7 +88,7 @@ Workshop's server is tested with a stand-in for the Gateway, which echoes or rep
   - The two tests of a normal run start no MCP server and reach no network beyond the loopback address.
   - The tests add no dependency. The live tests use the suite's existing support, and the window tests speak the WebDriver protocol with the HTTP client the suite already uses.
   - The kill test refuses to start when a Gateway already answers at the address, so that it never kills one it did not start.
-  - The person who runs the live tests must have these tools: the CheapSeek program for every live test; `pkill` for the kill test; `setsid`, `dbus-run-session`, `xvfb-run`, `pgrep`, and `pkill` for the program and window tests; and `tauri-driver` and WebKit's `WebKitWebDriver` for the program and window tests.
+  - The person who runs the live tests must have these tools: the CheapSeek program for every live test; `pkill` for the kill test; `setsid`, `dbus-run-session`, `xvfb-run`, `pgrep`, `pkill`, and `lsof` for the program and window tests; and `tauri-driver` and WebKit's `WebKitWebDriver` for the window tests.
 - Open questions: None
 
 ## Functional Specification

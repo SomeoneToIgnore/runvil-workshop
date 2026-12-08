@@ -135,7 +135,7 @@ async fn model_when_answering(base_url: &str, key: &str) -> String {
 
 /// Workshop's window under `tauri-driver`, with the session that holds
 /// the driver, the display, and Workshop itself.
-pub(crate) struct Window {
+struct Window {
     client: reqwest::Client,
     session_url: String,
     _own: OwnSession,
@@ -145,7 +145,7 @@ pub(crate) struct Window {
 impl Window {
     /// Starts `tauri-driver` with the home folder `home` and has it open
     /// the Workshop program's window.
-    pub(crate) async fn open(home: &str) -> Window {
+    async fn open(home: &str) -> Window {
         let program = workshop_program();
         let folder = settings_folder();
         let (port, native) = (free_port(), free_port());
@@ -221,7 +221,7 @@ impl Window {
     }
 
     /// Runs `script` in the window's page and returns what it returns.
-    pub(crate) async fn script(&self, script: &str) -> Value {
+    async fn script(&self, script: &str) -> Value {
         self.command("execute/sync", json!({ "script": script, "args": [] }))
             .await
             .expect("the window runs the script")
@@ -229,7 +229,7 @@ impl Window {
 
     /// Waits until `script` returns something other than null, false, or
     /// an empty string, and returns it.
-    pub(crate) async fn when(&self, script: &str) -> Value {
+    async fn when(&self, script: &str) -> Value {
         tokio::time::timeout(STEP, async {
             loop {
                 let value = self.script(script).await;

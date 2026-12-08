@@ -233,6 +233,7 @@ async fn post_chat_is_absent_and_answers_not_found() {
         .expect("the router is infallible");
     assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
 }
+
 #[tokio::test]
 async fn health_returns_serving() {
     use tower::ServiceExt as _;
@@ -253,22 +254,4 @@ async fn health_returns_serving() {
         .expect("the health handler sets content-type");
     assert_eq!(content_type, "application/json");
     assert_eq!(&body_bytes(response).await[..], br#"{"status":"serving"}"#);
-}
-
-#[test]
-fn debug_redacts_the_token() {
-    let state_dir = tempfile::TempDir::new().expect("tempdir");
-    let mut config = config_for("http://127.0.0.1:1", state_dir.path());
-    config.server.token = Some("secret-token".to_owned());
-    let gateway = ResolvedGateway::from_config(&config.gateway);
-    let state = state_with_gateway(&config, &gateway).expect("state builds in tests");
-
-    let shown = [format!("{state:?}"), format!("{:?}", config.server)].map(|rendered| {
-        (
-            rendered.matches("secret-token").count(),
-            rendered.matches("<redacted>").count(),
-        )
-    });
-
-    assert_eq!(shown, [(0, 1), (0, 1)]);
 }

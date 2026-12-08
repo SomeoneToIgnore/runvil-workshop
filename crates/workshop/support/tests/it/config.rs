@@ -292,6 +292,9 @@ fn an_agents_mounts_entry_that_cannot_be_mounted_is_refused() {
             "[[agents.mounts]]\nsource = '{source}'\nat = \"/x\"\nwritable = true\n"
         )),
         refused(&format!(
+            "[[agents.mounts]]\nsource = '{source}'\nat = \"/x\"\nwritable = \"${{RUNVIL_TEST_NEVER_SET}}\"\n"
+        )),
+        refused(&format!(
             "[[agents.mount]]\nsource = '{source}'\nat = \"/x\"\n"
         )),
     ];
@@ -299,13 +302,14 @@ fn an_agents_mounts_entry_that_cannot_be_mounted_is_refused() {
         found,
         [
             "agents.mounts: the source \"~/Downloads\" is not an absolute path".to_owned(),
-            "agents.mounts: the variable RUNVIL_TEST_NEVER_SET in `source` is not set or is empty"
+            "agents.mounts: the variable `RUNVIL_TEST_NEVER_SET` in `source` is not set or is empty"
                 .to_owned(),
-            "agents.mounts: the variable RUNVIL_TEST_NEVER_SET in `at` is not set or is empty"
+            "agents.mounts: the variable `RUNVIL_TEST_NEVER_SET` in `at` is not set or is empty"
                 .to_owned(),
-            "agents.mounts: the path \"/a\\..\" is not an absolute virtual path below the root"
+            r#"agents.mounts: the path "/a\\.." is not an absolute virtual path below the root"#
                 .to_owned(),
             "agents.mounts: two mounts share the path \"/x\"".to_owned(),
+            "unknown field `writable`, expected `source` or `at`\nin `agents.mounts`\n".to_owned(),
             "unknown field `writable`, expected `source` or `at`\nin `agents.mounts`\n".to_owned(),
             "unknown field `mount`, expected one of `path`, `mcp`, `plugins`, `mounts`\nin `agents`\n"
                 .to_owned(),

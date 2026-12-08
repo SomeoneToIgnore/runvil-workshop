@@ -657,22 +657,19 @@ fn a_configured_mount_is_seen_read_only_and_a_bad_mount_point_is_left_out() {
         source: dir.path().to_path_buf(),
         at: at.to_owned(),
     };
-    let vfs = mounted(
-        VfsRef::default(),
-        &[
-            mount("/~/Downloads"),
-            mount("relative"),
-            mount("/"),
-            mount("/a/.."),
-            mount("/a/../.."),
-            mount("/../a"),
-            mount("/a\\.."),
-            MountConfig {
-                source: PathBuf::from("."),
-                at: "/relative".to_owned(),
-            },
-        ],
-    );
+    let vfs = mounted(&[
+        mount("/~/Downloads"),
+        mount("relative"),
+        mount("/"),
+        mount("/a/.."),
+        mount("/a/../.."),
+        mount("/../a"),
+        mount("/a\\.."),
+        MountConfig {
+            source: PathBuf::from("."),
+            at: "/relative".to_owned(),
+        },
+    ]);
     let access = vfs
         .acquire(Origin::new("mounts"))
         .expect("the filesystem is acquired");
@@ -715,7 +712,7 @@ fn configured_mounts_nest_whatever_their_order() {
         at: at.to_owned(),
     };
     let read = |mounts: &[MountConfig]| {
-        let access = mounted(VfsRef::default(), mounts)
+        let access = mounted(mounts)
             .acquire(Origin::new("nested"))
             .expect("the filesystem is acquired");
         (access.read("/a/outer.txt"), access.read("/a/b/inner.txt"))
@@ -729,4 +726,41 @@ fn configured_mounts_nest_whatever_their_order() {
         ),
         (expected.clone(), expected)
     );
+}
+
+#[test]
+fn duplicate_mount_points_keep_the_first_mount() {
+    let first = tempfile::TempDir::new().expect("tempdir");
+    let second = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(first.path().join("only.txt"), "first").expect("the first file is written");
+    std::fs::write(second.path().join("only.txt"), "second").expect("the second file is written");
+    let access = mounted(&[
+        MountConfig {
+            source: first.path().to_path_buf(),
+            at: "/dup".to_owned(),
+        },
+        MountConfig {
+            source: second.path().to_path_buf(),
+            at: "/dup/".to_owned(),
+        },
+    ])
+    .acquire(Origin::new("duplicate"))
+    .expect("the filesystem is acquired");
+
+    assert_eq!(access.read("/dup/only.txt"), Ok(b"first".to_vec()));
+
+    let fallback = mounted(&[
+        MountConfig {
+            source: first.path().join("missing"),
+            at: "/dup".to_owned(),
+        },
+        MountConfig {
+            source: second.path().to_path_buf(),
+            at: "/dup/".to_owned(),
+        },
+    ])
+    .acquire(Origin::new("duplicate-after-missing"))
+    .expect("the filesystem is acquired");
+
+    assert_eq!(fallback.read("/dup/only.txt"), Ok(b"second".to_vec()));
 }

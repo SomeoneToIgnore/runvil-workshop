@@ -6,11 +6,12 @@ use std::path::Path;
 
 use runvil::vfs::{Access, FileType, Origin, VfsError, VfsRef};
 use workshop_registry::Registry;
+use workshop_support::MountConfig;
 
 use crate::agents::tests::{BASHKIT_LIBRARY, STD_LIBRARY, plugin_dir_of, run_prompt_over, serving};
 #[cfg(windows)]
 use crate::agents::{C_DRIVE_MOUNT, C_DRIVE_SOURCE};
-use crate::agents::{mount_at, server_host};
+use crate::agents::{mounted as mount_configs, server_host};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -29,8 +30,19 @@ fn dir_with_file(name: &str, text: &str) -> Result<tempfile::TempDir, Box<dyn Er
     Ok(directory)
 }
 
+fn mounted_all(entries: &[(&str, &Path)]) -> VfsRef {
+    let configs = entries
+        .iter()
+        .map(|&(at, source)| MountConfig {
+            source: source.to_path_buf(),
+            at: at.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    mount_configs(&configs)
+}
+
 fn mounted(source: &Path) -> VfsRef {
-    mount_at(VfsRef::default(), MOUNT, source)
+    mounted_all(&[(MOUNT, source)])
 }
 
 fn list_names(access: &Access, path: &str) -> Result<Vec<String>, VfsError> {
@@ -132,7 +144,7 @@ fn a_directory_that_cannot_be_mapped_leaves_the_run_its_root() -> Outcome {
 fn two_directories_mapped_one_after_the_other_are_both_visible() -> Outcome {
     let first = dir_with_file(PAGE, TEXT)?;
     let second = dir_with_file(OTHER_PAGE, OTHER_TEXT)?;
-    let access = mount_at(mounted(first.path()), OTHER_MOUNT, second.path())
+    let access = mounted_all(&[(MOUNT, first.path()), (OTHER_MOUNT, second.path())])
         .acquire(Origin::new("two mappings test"))?;
 
     assert_eq!(access.read_string(&format!("{MOUNT}/{PAGE}"))?, TEXT);
@@ -154,8 +166,7 @@ fn a_drives_root_maps_read_only_like_any_directory() -> Outcome {
     if !root.is_dir() {
         return Ok(());
     }
-    let access =
-        mount_at(VfsRef::default(), C_DRIVE_MOUNT, root).acquire(Origin::new("drive root test"))?;
+    let access = mounted_all(&[(C_DRIVE_MOUNT, root)]).acquire(Origin::new("drive root test"))?;
     assert_eq!(access.stat(C_DRIVE_MOUNT)?.file_type, FileType::Directory);
     assert!(!access.list(C_DRIVE_MOUNT)?.is_empty());
     assert_read_only(&access, &format!("{C_DRIVE_MOUNT}/runvil-test.tmp"), b"x");
@@ -313,7 +324,7 @@ return tools.call('bash/shell', {
 async fn the_shell_reads_two_directories_mapped_into_its_run() -> Outcome {
     let first = dir_with_file(PAGE, TEXT)?;
     let second = dir_with_file(OTHER_PAGE, OTHER_TEXT)?;
-    let vfs = mount_at(mounted(first.path()), OTHER_MOUNT, second.path());
+    let vfs = mounted_all(&[(MOUNT, first.path()), (OTHER_MOUNT, second.path())]);
     let final_text = run_mapped_prompt(
         "shells-over-the-mappings",
         BASHKIT_LIBRARY,

@@ -30,7 +30,6 @@ pub(crate) fn workshop_server(port: u16, api_key: &str) -> (tempfile::TempDir, S
         server: ServerConfig {
             bind: "127.0.0.1:0".to_owned(),
             state_dir: state_dir.path().to_owned(),
-            token: None,
         },
         agents: AgentsConfig::default(),
     })

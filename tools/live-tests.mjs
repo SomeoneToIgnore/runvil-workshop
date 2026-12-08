@@ -33,7 +33,7 @@
 //
 // Runs on Linux. Needs Node 22 or later, cargo-nextest, `tauri-driver`
 // (`cargo install tauri-driver --locked`), `WebKitWebDriver`, `xvfb-run`,
-// `dbus-run-session`, `setsid`, and `pkill`.
+// `dbus-run-session`, `setsid`, `lsof`, and `pkill`.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
@@ -45,7 +45,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // The key the Gateway requires of its callers. The Gateway listens on the
 // loopback address only, for the length of one run.
 const KEY = "live-tests";
-const TOOLS = ["cargo", "tauri-driver", "WebKitWebDriver", "xvfb-run", "dbus-run-session", "setsid", "pkill"];
+const TOOLS = ["cargo", "tauri-driver", "WebKitWebDriver", "xvfb-run", "dbus-run-session", "setsid", "lsof", "pkill"];
 
 // The Gateway this script started, while it runs.
 let gateway;

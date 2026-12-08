@@ -28,9 +28,10 @@
 //! through the server's inference broker, which follows the live gateway
 //! binding and sends each round to the dropdown's current pick. Each
 //! run's filesystem is an in-memory root, with a read-only mount beside it
-//! for each of two demos whose switch is on: the language guide, and the
-//! machine's C drive (see [`run_vfs`]), and one for each entry of
-//! `agents.mounts`. Both switches are committed as off. The filesystem has no policy of its own, so the default one,
+//! for each entry of `agents.mounts` and for each of two demos whose switch
+//! is on: the language guide and the machine's C drive (see [`run_vfs`]).
+//! Both switches are committed as off. The filesystem has no policy of its
+//! own, so the default one,
 //! `AllowAll`, admits every operation: the file tools and the shell change
 //! the files of the in-memory root, which end with the run, and a
 //! read-only mount refuses each change. The run's setup takes the Host
@@ -50,6 +51,7 @@ mod relay;
 mod socket;
 mod wire;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -67,7 +69,7 @@ use runvil::harness::{Delta as HarnessDelta, HostResources, RunId, insert_plugin
 use runvil::ids::{ChainId, TaskId};
 use runvil::model::ModelId;
 use runvil::plugin::PackRegistry;
-use runvil::vfs::{RealBackend, VfsRef, Writability};
+use runvil::vfs::{MemoryBackend, RealBackend, VfsRef, VfsRefBuilder, Writability};
 use runvil::{Error, ErrorCode, ErrorFact, Host, PromptFinder, RunSetup};
 use serde::Deserialize as _;
 use serde_json::{Map, Value};
@@ -209,36 +211,50 @@ fn with_host_state(registry: &Registry, setup: RunSetup) -> RunSetup {
     }
 }
 
-/// The filesystem for one run: the in-memory root, with the guide mounted
-/// at [`LANGUAGE_GUIDE_MOUNT`] when [`LANGUAGE_GUIDE_ENABLED`], and the C
-/// drive mounted at [`C_DRIVE_MOUNT`] when [`C_DRIVE`].
-fn run_vfs() -> VfsRef {
-    let mut vfs = VfsRef::default();
+fn run_vfs(mounts: &[MountConfig]) -> VfsRef {
+    let mut builder = VfsRef::builder().mount("/", MemoryBackend::new());
+    let mut seen = HashSet::new();
     if LANGUAGE_GUIDE_ENABLED {
-        vfs = mount_at(vfs, LANGUAGE_GUIDE_MOUNT, Path::new(LANGUAGE_GUIDE_SOURCE));
+        builder = mount_into(
+            builder,
+            &mut seen,
+            LANGUAGE_GUIDE_MOUNT,
+            Path::new(LANGUAGE_GUIDE_SOURCE),
+        );
     }
     if C_DRIVE {
-        vfs = mount_at(vfs, C_DRIVE_MOUNT, Path::new(C_DRIVE_SOURCE));
+        builder = mount_into(builder, &mut seen, C_DRIVE_MOUNT, Path::new(C_DRIVE_SOURCE));
     }
-    vfs
+    mount_all(builder, &mut seen, mounts).build()
 }
 
-/// `base` with the directory `source` mounted read-only at `mount`, an
-/// absolute virtual path. A `source` that cannot be mounted leaves `base`
-/// as it is and logs a warning, because a run without the mount still
-/// works. So a machine with no such directory, as one with no C drive,
-/// runs with the switch on as it does with it off.
-fn mount_at(base: VfsRef, mount: &str, source: &Path) -> VfsRef {
+fn mount_into(
+    builder: VfsRefBuilder,
+    seen: &mut HashSet<String>,
+    mount: &str,
+    source: &Path,
+) -> VfsRefBuilder {
+    if seen.contains(mount) {
+        tracing::warn!(
+            source = ?source,
+            mount,
+            "a mount shares a path with an earlier mount; runs start without it"
+        );
+        return builder;
+    }
     match RealBackend::rooted(source) {
-        Ok(backend) => base.overlay(mount, backend.with_writability(Writability::ReadOnly)),
+        Ok(backend) => {
+            seen.insert(mount.to_owned());
+            builder.mount(mount, backend.with_writability(Writability::ReadOnly))
+        }
         Err(error) => {
             tracing::warn!(
-                source = %source.display(),
+                source = ?source,
                 mount,
                 %error,
                 "a directory is not mounted; runs start without it"
             );
-            base
+            builder
         }
     }
 }
@@ -727,9 +743,15 @@ impl AgentSessions {
             let recorder = run_conversation
                 .recorder(sessions.inner.recorder.for_agent(run_conversation.agent()));
             let mounts = sessions.inner.mounts.clone();
-            let vfs = tokio::task::spawn_blocking(move || mounted(run_vfs(), &mounts))
+            let vfs = tokio::task::spawn_blocking(move || run_vfs(&mounts))
                 .await
-                .unwrap_or_else(|_| run_vfs());
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %error,
+                        "mounting the run filesystem failed; starting with an empty root"
+                    );
+                    VfsRef::default()
+                });
             let setup = RunSetup::new(recorder, sessions.inner.broker.clone(), TokioTimer)
                 .vfs(vfs)
                 .has_user(true)
@@ -795,11 +817,14 @@ enum LaunchRefusal {
     Refused(#[from] LaunchError),
 }
 
-fn mounted(mut vfs: VfsRef, mounts: &[MountConfig]) -> VfsRef {
-    let mut points = Vec::new();
+fn mount_all(
+    mut builder: VfsRefBuilder,
+    seen: &mut HashSet<String>,
+    mounts: &[MountConfig],
+) -> VfsRefBuilder {
     for mount in mounts {
         if let Some(point) = mount.mount_point().filter(|_| mount.source.is_absolute()) {
-            points.push((point, &mount.source));
+            builder = mount_into(builder, seen, &point, &mount.source);
         } else {
             tracing::warn!(
                 at = %mount.at,
@@ -808,11 +833,14 @@ fn mounted(mut vfs: VfsRef, mounts: &[MountConfig]) -> VfsRef {
             );
         }
     }
-    points.sort_by_key(|(point, _)| point.matches('/').count());
-    for (point, source) in points {
-        vfs = mount_at(vfs, &point, source);
-    }
-    vfs
+    builder
+}
+
+#[cfg(test)]
+fn mounted(mounts: &[MountConfig]) -> VfsRef {
+    let builder = VfsRef::builder().mount("/", MemoryBackend::new());
+    let mut seen = HashSet::new();
+    mount_all(builder, &mut seen, mounts).build()
 }
 
 #[cfg(test)]

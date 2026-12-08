@@ -53,8 +53,9 @@ impl Config {
     /// schema, [`ConfigError::UnresolvedVar`] if a `${VAR}` names a variable
     /// whose value is not valid Unicode, [`ConfigError::Interpolation`] if a
     /// `${...}` is malformed, and [`ConfigError::Mount`] if an entry of
-    /// `agents.mounts` has a relative source, a path that is not an absolute
-    /// virtual path below the root, or a path another entry has.
+    /// `agents.mounts` has an unset or empty `${VAR}` in `source` or `at`, a
+    /// relative source, a path that is not an absolute virtual path below the
+    /// root, or a path another entry has.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
@@ -78,9 +79,10 @@ impl Config {
     /// match the workshop schema, [`ConfigError::UnresolvedVar`] if a
     /// `${VAR}` names a variable whose value is not valid Unicode,
     /// [`ConfigError::Interpolation`] if a `${...}` is malformed, and
-    /// [`ConfigError::Mount`] if an entry of `agents.mounts` has a relative
-    /// source, a path that is not an absolute virtual path below the root,
-    /// or a path another entry has.
+    /// [`ConfigError::Mount`] if an entry of `agents.mounts` has an unset or
+    /// empty `${VAR}` in `source` or `at`, a relative source, a path that is
+    /// not an absolute virtual path below the root, or a path another entry
+    /// has.
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
         Self::parse(raw, None)
     }
@@ -90,8 +92,7 @@ impl Config {
             path: path.map(Path::to_path_buf),
             source: Box::new(source),
         })?;
-        check_mount_variables(&document, &mut variable)?;
-        interpolate_value(&mut document)?;
+        interpolate_document(&mut document, &mut variable)?;
         let mut config: Self = document.try_into().map_err(|source| ConfigError::Parse {
             path: path.map(Path::to_path_buf),
             source: Box::new(source),
@@ -149,7 +150,7 @@ impl fmt::Debug for GatewayConfig {
 }
 
 /// HTTP server settings.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     /// Address the workshop server binds to.
@@ -160,10 +161,6 @@ pub struct ServerConfig {
     /// Defaults to the config file's own directory (`Config::parse`
     /// anchors the empty default there).
     pub state_dir: PathBuf,
-    /// The secret every API request must carry, or `None` to admit every
-    /// loopback client.
-    #[serde(skip)]
-    pub token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -171,18 +168,7 @@ impl Default for ServerConfig {
         Self {
             bind: DEFAULT_ADDR.to_string(),
             state_dir: PathBuf::new(),
-            token: None,
         }
-    }
-}
-
-impl fmt::Debug for ServerConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerConfig")
-            .field("bind", &self.bind)
-            .field("state_dir", &self.state_dir)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .finish()
     }
 }
 
@@ -213,7 +199,7 @@ pub struct AgentsConfig {
     /// as `mcp` is. The desktop app fills a setting left out with the
     /// `plugins` directory of its own installation.
     pub plugins: Option<PathBuf>,
-    /// Host directories every agent run sees, read-only, each at its `at`
+    /// Real directories every agent run sees, read-only, each at its `at`
     /// path; a mount nests under a shallower one whatever their order. A
     /// model that reads a mounted file sends its text to the model's
     /// provider, writes it into the run log, and can pass it
@@ -232,15 +218,16 @@ impl Default for AgentsConfig {
     }
 }
 
-/// A host directory an agent run sees, read-only, at a virtual path.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+/// A real directory an agent run sees, read-only, at a virtual path.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MountConfig {
-    /// The host directory: an absolute path, `${VAR}` interpolated, with no
+    /// The real directory: an absolute path, `${VAR}` interpolated, with no
     /// `~` expansion; one that cannot be opened when a run starts is skipped.
     pub source: PathBuf,
-    /// The absolute virtual path the run sees it at; `\` counts as `/`, `.`
-    /// and `..` are resolved, and the root is refused.
+    /// The absolute virtual path the run sees it at; it must start with `/`,
+    /// inner `\` counts as `/`, `.` and `..` are resolved, and the root is
+    /// refused.
     pub at: String,
 }
 
@@ -331,7 +318,7 @@ fn check_mounts(mounts: &[MountConfig]) -> Result<(), ConfigError> {
         let at = &mount.at;
         let Some(point) = mount.mount_point() else {
             return Err(ConfigError::Mount(format!(
-                "the path \"{at}\" is not an absolute virtual path below the root"
+                "the path {at:?} is not an absolute virtual path below the root"
             )));
         };
         if !points.insert(point.clone()) {
@@ -399,57 +386,112 @@ fn variable(name: &str) -> Result<Option<String>, ConfigError> {
     }
 }
 
-fn check_mount_variables(
-    document: &Value,
+fn interpolate_document(
+    document: &mut Value,
     lookup: &mut impl FnMut(&str) -> Result<Option<String>, ConfigError>,
 ) -> Result<(), ConfigError> {
-    let mounts = document
-        .get("agents")
-        .and_then(|agents| agents.get("mounts"))
-        .and_then(Value::as_array);
-    for mount in mounts.into_iter().flatten() {
-        for (field, value) in mount.as_table().into_iter().flatten() {
-            let Some(text) = value.as_str() else {
-                continue;
-            };
-            let mut unset = None;
-            expand(text, &mut |name| {
-                let value = lookup(name)?;
-                if value.as_deref().is_none_or(str::is_empty) {
-                    unset.get_or_insert_with(|| name.to_owned());
-                }
-                Ok(value)
-            })?;
-            if let Some(name) = unset {
-                return Err(ConfigError::Mount(format!(
-                    "the variable {name} in `{field}` is not set or is empty"
-                )));
+    let Some(root) = document.as_table_mut() else {
+        return interpolate_value(document, lookup);
+    };
+    for (key, value) in root.iter_mut() {
+        if key == "agents" {
+            interpolate_agents(value, lookup)?;
+        } else {
+            interpolate_value(value, lookup)?;
+        }
+    }
+    Ok(())
+}
+
+fn interpolate_agents(
+    agents: &mut Value,
+    lookup: &mut impl FnMut(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<(), ConfigError> {
+    let Some(table) = agents.as_table_mut() else {
+        return interpolate_value(agents, lookup);
+    };
+    for (key, value) in table.iter_mut() {
+        if key == "mounts" {
+            interpolate_mounts(value, lookup)?;
+        } else {
+            interpolate_value(value, lookup)?;
+        }
+    }
+    Ok(())
+}
+
+fn interpolate_mounts(
+    mounts: &mut Value,
+    lookup: &mut impl FnMut(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<(), ConfigError> {
+    let Some(items) = mounts.as_array_mut() else {
+        return interpolate_value(mounts, lookup);
+    };
+    for mount in items {
+        let Some(table) = mount.as_table_mut() else {
+            interpolate_value(mount, lookup)?;
+            continue;
+        };
+        for (field, value) in table.iter_mut() {
+            if field == "source" || field == "at" {
+                interpolate_mount_field(field, value, lookup)?;
+            } else {
+                interpolate_value(value, lookup)?;
             }
         }
     }
     Ok(())
 }
 
-/// Recursively interpolates `${VAR}` in every string leaf of a TOML value,
-/// leaving keys and non-string scalars untouched. `$$` is a literal `$`, an
-/// unset variable expands to the empty string, and a variable whose value is
-/// not valid Unicode is an error.
-fn interpolate_value(value: &mut Value) -> Result<(), ConfigError> {
+fn interpolate_mount_field(
+    field: &str,
+    value: &mut Value,
+    lookup: &mut impl FnMut(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<(), ConfigError> {
+    let Value::String(text) = value else {
+        return interpolate_value(value, lookup);
+    };
+    if !text.contains('$') {
+        return Ok(());
+    }
+    let mut unset = None;
+    let expanded = expand(text, &mut |name| {
+        let found = lookup(name)?;
+        if found.as_deref().is_none_or(str::is_empty) {
+            unset.get_or_insert_with(|| name.to_owned());
+        }
+        Ok(found)
+    })?;
+    if let Some(name) = unset {
+        return Err(ConfigError::Mount(if name.is_empty() {
+            format!("an empty variable `${{}}` in `{field}` is not set")
+        } else {
+            format!("the variable `{name}` in `{field}` is not set or is empty")
+        }));
+    }
+    *text = expanded;
+    Ok(())
+}
+
+fn interpolate_value(
+    value: &mut Value,
+    lookup: &mut impl FnMut(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<(), ConfigError> {
     match value {
         Value::String(text) => {
             if !text.contains('$') {
                 return Ok(());
             }
-            *text = expand(text, &mut variable)?;
+            *text = expand(text, lookup)?;
         }
         Value::Array(items) => {
             for item in items {
-                interpolate_value(item)?;
+                interpolate_value(item, lookup)?;
             }
         }
         Value::Table(table) => {
             for (_, entry) in table.iter_mut() {
-                interpolate_value(entry)?;
+                interpolate_value(entry, lookup)?;
             }
         }
         _ => {}

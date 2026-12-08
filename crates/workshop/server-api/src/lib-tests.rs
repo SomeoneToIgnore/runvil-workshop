@@ -42,7 +42,6 @@ fn the_desktop_app_facing_surface_names_every_re_export() {
     // The listing of a Plugin directory.
     list_signature(list_plugin_dir);
     assert_eq!(short_name::<PluginListing>(), "PluginListing");
-    assert_eq!((TOKEN_COOKIE, TOKEN_QUERY), ("workshop-token", "tkn"));
 }
 
 #[test]
