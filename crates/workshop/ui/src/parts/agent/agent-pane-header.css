@@ -45,10 +45,10 @@
 }
 
 .ws-chat-history {
-  inline-size: 252px;
+  inline-size: var(--ws-chat-history-width);
   min-inline-size: 0;
-  max-inline-size: calc(100vw - 24px);
-  max-block-size: min(48vh, 420px);
+  max-inline-size: var(--ws-chat-history-max-width);
+  max-block-size: var(--ws-chat-history-max-height);
   overflow-y: auto;
 }
 

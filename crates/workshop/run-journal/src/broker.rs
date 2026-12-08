@@ -21,7 +21,13 @@ impl JournalBroker {
 
 impl InferenceBroker for JournalBroker {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        self.inner.models()
+        let shared = Arc::clone(&self.shared);
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let catalog = inner.models().await;
+            shared.arm_stall();
+            catalog
+        })
     }
 
     fn supports_streaming(&self) -> bool {

@@ -25,7 +25,7 @@ const SILENT_STATUS: SttStatus = {
   setRecording: () => undefined,
 };
 
-export type RevealChat = (session: string, except: AgentPanelHandle, reveal: boolean) => boolean;
+export type CloseDuplicateChat = (session: string, except: AgentPanelHandle) => boolean;
 
 export interface OpenChats {
   show(session: string, except: AgentPanelHandle | null): void;
@@ -33,8 +33,7 @@ export interface OpenChats {
   closeIfOthers(except: AgentPanelHandle): boolean;
 }
 
-/** The reveal of a panel built without the dock (the registry tests): no other tab exists. */
-const NO_OTHER_TAB: RevealChat = () => false;
+const NO_OTHER_TAB: CloseDuplicateChat = () => false;
 
 const NO_OPEN_CHATS: OpenChats = {
   show: () => undefined,
@@ -62,7 +61,11 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   private menu: AgentMenu | null = null;
   private deleting: { readonly session: string; readonly connection: number } | null = null;
   private released = false;
+  private resumed = false;
   private readonly discarding = new Map<string, number>();
+  private readonly chatListeners = new Set<(chats: readonly ResumableConversation[]) => void>();
+  private readonly pendingLists = new Set<() => void>();
+  private disposed = false;
   private opened: { readonly intent: Intent; readonly connection: number } | null = null;
   // A focus asked for before the view exists lands as soon as it does.
   private focusWhenBuilt = false;
@@ -71,7 +74,7 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
     private readonly status: SttStatus = SILENT_STATUS,
     private readonly modelService?: ModelService,
     private readonly speechCapture?: SpeechCaptureService,
-    private readonly revealChat: RevealChat = NO_OTHER_TAB,
+    private readonly closeDuplicateChat: CloseDuplicateChat = NO_OTHER_TAB,
     private readonly openChats: OpenChats = NO_OPEN_CHATS,
   ) {
     super();
@@ -110,39 +113,90 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
         ) {
           this.deleting = null;
         }
+        if (this.intent !== null) {
+          this.resumed = this.intent.kind === "resume";
+        }
         this.intent = null;
         this.released = false;
         this.hideMenu();
         this.panelApi?.updateParameters({
           instance: this.instance,
           session: frame.session,
-          resume: undefined,
         });
+        this.notifyChats(service.resumable);
       }),
     );
     this._register(service.onError((message) => this.refused(service, message)));
     const release = (message: string): void => {
       this.released = true;
+      this.resumed = false;
       this.intent = null;
       if (!service.items.some((item) => item.kind !== "error")) {
         this.pick(service, message);
       }
+      this.notifyChats(service.resumable);
     };
-    this._register(service.onReattachRefused(release));
     this._register(
-      service.onDiscardRefused(({ session, message, released }) => {
-        this.discarding.delete(session);
-        if (session === this.deleting?.session) {
-          this.deleting = null;
-        }
-        if (released) {
-          release(message);
+      service.onReattachRefused((message) => {
+        if (
+          this.deleting !== null &&
+          service.connection > this.deleting.connection &&
+          !service.resumable.some((listed) => listed.session === this.deleting?.session)
+        ) {
+          this.deleted(service, service.resumable);
           return;
         }
-        if (this.menu === null || this.panelApi?.isVisible !== true) {
-          getServiceOrNull(TOAST_STACK)?.show(message, "error");
-        } else {
+        release(message);
+      }),
+    );
+    this._register({
+      dispose: () => {
+        this.disposed = true;
+        this.menu?.dispose();
+        this.menu = null;
+        this.chatListeners.clear();
+        for (const cancel of [...this.pendingLists]) {
+          cancel();
+        }
+        this.pendingLists.clear();
+      },
+    });
+    this._register(
+      service.onDiscarded((session) => {
+        if (!service.resumable.some((listed) => listed.session === session)) {
+          this.discarding.delete(session);
+        }
+        if (session === this.deleting?.session) {
+          this.deleted(service, service.resumable);
+        }
+      }),
+    );
+    this._register(
+      service.onDiscardRefused(({ session, message, released }) => {
+        const wasDiscarding = this.discarding.delete(session);
+        const wasDeleting = session === this.deleting?.session;
+        if (wasDeleting) {
+          this.deleting = null;
+        }
+        const own =
+          wasDeleting ||
+          session === this.sessionId() ||
+          (this.released && session === this.lastSession());
+        if (released && own) {
+          release(message);
+          if (this.panelApi?.isVisible !== true) {
+            getServiceOrNull(TOAST_STACK)?.show(message, "error");
+          }
+          return;
+        }
+        if (wasDiscarding) {
+          this.notifyChats(service.resumable);
+        }
+        if (wasDeleting && this.menu !== null) {
           this.menu.fail(message);
+        }
+        if (!wasDeleting || this.menu === null || this.panelApi?.isVisible !== true) {
+          getServiceOrNull(TOAST_STACK)?.show(message, "error");
         }
       }),
     );
@@ -156,8 +210,23 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
             this.discarding.delete(session);
           }
         }
-        this.deleted(service, resumable);
+        if (this.deleting !== null && service.connection > this.deleting.connection) {
+          if (resumable.some((listed) => listed.session === this.deleting?.session)) {
+            this.deleting = null;
+          } else if (!service.reattaching) {
+            this.deleted(service, resumable);
+          }
+        }
+        if (
+          this.menu !== null &&
+          !this.released &&
+          this.intent?.kind === "resume" &&
+          service.reconnecting
+        ) {
+          this.menu.busy();
+        }
         this.act(service, resumable);
+        this.notifyChats(resumable);
       }),
     );
     socket.connect();
@@ -187,7 +256,7 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   }
 
   isEmpty(): boolean {
-    if (this.intent !== null && this.intent.kind !== "launch") {
+    if (this.resumed || (this.intent !== null && this.intent.kind !== "launch")) {
       return false;
     }
     return this.view?.isEmpty() ?? true;
@@ -216,11 +285,14 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   }
 
   lastSession(): string | null {
+    if (this.menu?.isLaunchingAgent) {
+      return null;
+    }
     return this.service?.session?.session ?? null;
   }
 
   sessionId(): string | null {
-    if (this.released) {
+    if (this.released || this.menu?.isLaunchingAgent) {
       return null;
     }
     const acknowledged = this.service?.session?.session;
@@ -234,16 +306,19 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
 
   retry(): void {
     const service = this.service;
-    if (service === null) {
+    if (service === null || this.menu?.isLaunchingAgent) {
       return;
     }
     const last = this.released ? this.lastSession() : null;
     if (last !== null) {
+      if (this.closeDuplicateChat(last, this)) {
+        return;
+      }
       const reopen: Intent = { kind: "resume", session: last };
-      this.released = false;
       this.intent = reopen;
-      if (this.opens(reopen, service)) {
-        this.resumeHere(service, last);
+      if (this.opens(reopen, service) && service.resume(last)) {
+        this.released = false;
+        this.menu?.busy();
       }
       return;
     }
@@ -267,29 +342,36 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
 
   listChats(): Promise<readonly ResumableConversation[]> {
     const service = this.service;
-    if (service === null) {
+    if (service === null || this.disposed) {
       return Promise.resolve([]);
     }
     service.list();
     return new Promise((resolve) => {
-      const answered = service.onDidChangeResumable((resumable) => {
+      const finish = (resumable: readonly ResumableConversation[]): void => {
         clearTimeout(waited);
         answered.dispose();
+        this.pendingLists.delete(cancel);
         resolve(this.shown(resumable));
-      });
-      const waited = setTimeout(() => {
-        answered.dispose();
-        resolve(this.shown(service.resumable));
-      }, LIST_WAIT_MS);
+      };
+      const cancel = (): void => {
+        finish(service.resumable);
+      };
+      const answered = service.onDidChangeResumable(finish);
+      const waited = setTimeout(cancel, LIST_WAIT_MS);
+      this.pendingLists.add(cancel);
     });
   }
 
   watchChats(listener: (chats: readonly ResumableConversation[]) => void): { dispose(): void } {
-    const service = this.service;
-    if (service === null) {
+    if (this.service === null) {
       return { dispose: () => undefined };
     }
-    return service.onDidChangeResumable((resumable) => listener(this.shown(resumable)));
+    this.chatListeners.add(listener);
+    return {
+      dispose: () => {
+        this.chatListeners.delete(listener);
+      },
+    };
   }
 
   discardChat(session: string): boolean {
@@ -299,6 +381,10 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
     }
     this.discarding.set(session, service.connection);
     return true;
+  }
+
+  isDiscarding(session: string): boolean {
+    return this.discarding.has(session);
   }
 
   isListed(session: string): boolean {
@@ -319,6 +405,7 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
     }
     this.deleting = { session, connection: this.service.connection };
     this.discarding.set(session, this.service.connection);
+    this.menu?.busy();
     return true;
   }
 
@@ -326,9 +413,20 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
     return resumable.filter((chat) => !this.discarding.has(chat.session));
   }
 
+  private notifyChats(resumable: readonly ResumableConversation[]): void {
+    const chats = this.shown(resumable);
+    for (const listener of [...this.chatListeners]) {
+      listener(chats);
+    }
+  }
+
   private act(service: AgentSessionService, resumable: readonly ResumableConversation[]): void {
     const intent = this.intent;
-    if (intent === null || (service.session !== null && !this.released)) {
+    if (
+      intent === null ||
+      this.menu?.isLaunchingAgent ||
+      (service.session !== null && !this.released)
+    ) {
       return;
     }
     switch (intent.kind) {
@@ -336,13 +434,20 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
         return;
       case "launch": {
         const target = defaultAgent(service.agents);
-        if (target !== undefined && this.opens(intent, service)) {
-          service.launch(target);
+        if (target !== undefined && this.opens(intent, service) && service.launch(target)) {
+          this.menu?.busy();
         }
         return;
       }
       case "resume": {
+        if (this.opened?.intent === intent && this.opened.connection === service.connection) {
+          return;
+        }
         if (!resumable.some((listed) => listed.session === intent.session)) {
+          if (service.session !== null) {
+            this.intent = null;
+            return;
+          }
           this.intent = { kind: "launch" };
           this.act(service, resumable);
           return;
@@ -390,13 +495,13 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   }
 
   private deleted(service: AgentSessionService, resumable: readonly ResumableConversation[]): void {
-    const session = this.deleting?.session ?? null;
-    if (session === null || resumable.some((listed) => listed.session === session)) {
+    if (this.deleting === null) {
       return;
     }
     this.deleting = null;
     this.intent = null;
     this.released = true;
+    this.resumed = false;
     service.forget();
     if (this.openChats.closeIfOthers(this)) {
       return;
@@ -406,7 +511,9 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   }
 
   private showMenu(service: AgentSessionService): AgentMenu {
-    const menu = this._register(new AgentMenu(this.menuDelegate(service)));
+    this.menu?.element.remove();
+    this.menu?.dispose();
+    const menu = new AgentMenu(this.menuDelegate(service));
     this.menu = menu;
     if (this.view !== null) {
       this.view.element.hidden = true;
@@ -433,10 +540,15 @@ export class AgentPanel extends WorkshopPart implements AgentPanelHandle {
   }
 
   private resumeHere(service: AgentSessionService, session: string): boolean {
-    if (this.revealChat(session, this, false)) {
+    if (this.closeDuplicateChat(session, this)) {
       return true;
     }
-    return service.resume(session);
+    const sent = service.resume(session);
+    if (sent) {
+      this.released = false;
+      this.menu?.busy();
+    }
+    return sent;
   }
 
   private menuDelegate(service: AgentSessionService): AgentMenuDelegate {

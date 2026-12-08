@@ -45,6 +45,7 @@ export class AgentMenu extends Disposable {
    * list frees the menu.
    */
   private launching = false;
+  private manualLaunch = false;
   private launchedOn = 0;
   private launched: string | null = null;
   private shown: readonly string[] = [];
@@ -75,6 +76,7 @@ export class AgentMenu extends Disposable {
         const freed = this.launching && this.delegate.connection !== this.launchedOn;
         if (freed) {
           this.launching = false;
+          this.manualLaunch = false;
         }
         const same =
           agents.length === this.shown.length &&
@@ -98,10 +100,23 @@ export class AgentMenu extends Disposable {
     return this.element.contains(document.activeElement);
   }
 
+  get isLaunchingAgent(): boolean {
+    return this.manualLaunch;
+  }
+
   fail(message: string): void {
     this.launching = false;
+    this.manualLaunch = false;
     this.errorLine.textContent = message;
     this.errorLine.hidden = false;
+    this.render();
+  }
+
+  busy(): void {
+    this.errorLine.hidden = true;
+    this.launching = true;
+    this.manualLaunch = false;
+    this.launchedOn = this.delegate.connection;
     this.render();
   }
 
@@ -153,6 +168,7 @@ export class AgentMenu extends Disposable {
       return;
     }
     this.launching = true;
+    this.manualLaunch = true;
     this.launchedOn = this.delegate.connection;
     this.render();
   }

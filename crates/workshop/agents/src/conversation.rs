@@ -80,6 +80,7 @@ struct Core {
     run: Mutex<Option<RunId>>,
     /// Where the operator's messages and a stop go.
     input: Mutex<Input>,
+    unrecorded: Mutex<Option<String>>,
     /// The table the conversation leaves when it ends.
     table: Weak<Table>,
 }
@@ -101,6 +102,7 @@ enum Input {
     /// The run takes the operator's messages and a stop through its
     /// control.
     Open(RunControl),
+    Closed,
 }
 
 impl Input {
@@ -118,9 +120,9 @@ impl Input {
     /// were sent, or, with no `control`, drops the held messages and
     /// refuses each later one. Returns how many held messages it dropped.
     fn open(&mut self, control: Option<RunControl>) -> usize {
-        let (held, stopped) = match std::mem::replace(self, Input::Waiting) {
+        let (held, stopped) = match std::mem::replace(self, Input::Closed) {
             Input::Held { messages, stopped } => (messages, stopped),
-            Input::Waiting | Input::Open(_) => (Vec::new(), false),
+            Input::Waiting | Input::Open(_) | Input::Closed => (Vec::new(), false),
         };
         let Some(control) = control else {
             return held.len();
@@ -128,11 +130,14 @@ impl Input {
         if stopped {
             control.stop_round();
         }
+        let mut dropped = 0;
         for text in held {
-            let _ = control.send(text);
+            if !control.send(text) {
+                dropped += 1;
+            }
         }
         *self = Input::Open(control);
-        0
+        dropped
     }
 
     /// Refuses each later message when the run ended while its messages
@@ -142,7 +147,7 @@ impl Input {
             return 0;
         };
         let dropped = messages.len();
-        *self = Input::Waiting;
+        *self = Input::Closed;
         dropped
     }
 }
@@ -182,6 +187,7 @@ impl Conversation {
                 state: watch::Sender::new(SessionState::Alive),
                 run: Mutex::new(None),
                 input: Mutex::new(input),
+                unrecorded: Mutex::new(None),
                 table,
             }),
         }
@@ -211,6 +217,12 @@ impl Conversation {
     #[must_use]
     pub fn run_id(&self) -> Option<RunId> {
         *lock(&self.core.run)
+    }
+
+    /// The terminal unrecorded failure message, once reported.
+    #[must_use]
+    pub fn unrecorded_failure(&self) -> Option<String> {
+        lock(&self.core.unrecorded).clone()
     }
 
     /// Subscribes to the conversation's events from this call on.
@@ -262,7 +274,7 @@ impl Conversation {
     #[must_use]
     pub fn send_input(&self, text: String) -> bool {
         match &mut *lock(&self.core.input) {
-            Input::Waiting => false,
+            Input::Waiting | Input::Closed => false,
             Input::Held { messages, .. } => {
                 messages.push(text);
                 true
@@ -275,7 +287,7 @@ impl Conversation {
     /// refuses now means it ended.
     #[must_use]
     pub fn input_opened(&self) -> bool {
-        matches!(*lock(&self.core.input), Input::Open(_))
+        matches!(*lock(&self.core.input), Input::Open(_) | Input::Closed)
     }
 
     /// Stops the round in flight: the run drops every effect in flight
@@ -288,7 +300,7 @@ impl Conversation {
         match &mut *lock(&self.core.input) {
             Input::Open(control) => control.stop_round(),
             Input::Held { stopped, .. } => *stopped = true,
-            Input::Waiting => {}
+            Input::Waiting | Input::Closed => {}
         }
     }
 
@@ -299,14 +311,6 @@ impl Conversation {
         self.core
             .state
             .send_modify(|state| *state = state.canceled());
-    }
-
-    /// Cancels a run that takes messages, then closes the conversation.
-    pub fn cancel(&self) {
-        if let Input::Open(control) = &*lock(&self.core.input) {
-            control.cancel();
-        }
-        self.close();
     }
 
     /// Resolves once the conversation has ended and left its table.
@@ -320,10 +324,15 @@ impl Conversation {
     /// setup takes a recorder: the recorder itself, an `Arc` of it, or
     /// an `Arc<dyn RunRecorder>`.
     #[must_use]
-    pub fn recorder(&self, inner: impl IntoShared<dyn RunRecorder>) -> Arc<dyn RunRecorder> {
+    pub fn recorder(
+        &self,
+        inner: impl IntoShared<dyn RunRecorder>,
+        replaying: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<dyn RunRecorder> {
         Arc::new(ConversationRecorder {
             conversation: self.clone(),
             inner: inner.into_shared(),
+            replaying: Arc::new(replaying),
         })
     }
 
@@ -363,6 +372,9 @@ impl Conversation {
                     %message,
                     "the agent's run could not be made"
                 );
+                if let Some(undelivered) = undelivered(lock(&self.core.input).drop_held()) {
+                    self.report(FailureKind::RunFailed, undelivered);
+                }
                 self.report(FailureKind::Unrecorded, message);
                 return;
             }
@@ -442,6 +454,9 @@ impl Conversation {
     /// `message`. No receiver means no client is attached; reports are
     /// ephemeral by design.
     fn report(&self, kind: FailureKind, message: String) {
+        if kind == FailureKind::Unrecorded {
+            *lock(&self.core.unrecorded) = Some(message.clone());
+        }
         if let Some(channels) = lock(&self.core.channels).as_ref() {
             let _ = channels.errors.send(SessionFailure { kind, message });
         }
@@ -458,7 +473,7 @@ impl Conversation {
         }
         lock(&self.core.channels).take();
         let mut input = lock(&self.core.input);
-        *input = Input::Waiting;
+        *input = Input::Closed;
         self.core.state.send_modify(|state| *state = state.done());
     }
 }
@@ -470,6 +485,7 @@ impl Conversation {
 struct ConversationRecorder {
     conversation: Conversation,
     inner: Arc<dyn RunRecorder>,
+    replaying: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl RunRecorder for ConversationRecorder {
@@ -492,8 +508,8 @@ impl RunRecorder for ConversationRecorder {
         event: &'a Event,
     ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
+            let replaying = (self.replaying)();
             self.inner.append_event(run, record, event).await?;
-            let replaying = matches!(*lock(&self.conversation.core.input), Input::Held { .. });
             // The program survives a failed round or tool dispatch (the
             // built-in chat pcalls `models.loop` and returns to waiting), so
             // the run never fails and only the conversation can tell the

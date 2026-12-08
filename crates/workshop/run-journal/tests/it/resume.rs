@@ -1,12 +1,20 @@
 use std::error::Error;
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::process::{self, Command};
+use std::process;
+#[cfg(unix)]
+use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +23,7 @@ use runvil::ErrorCode;
 use runvil::harness::{RecordKind, RunId};
 use runvil::ids::{ChainId, TaskId};
 use serde_json::json;
+#[cfg(unix)]
 use tokio::runtime;
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
@@ -700,6 +709,56 @@ async fn the_first_event_of_a_kind_on_a_task_reads_back_without_the_rest_of_the_
 }
 
 #[tokio::test]
+async fn find_event_scans_only_matching_events_and_stops_at_the_first_pick() {
+    let path = journal_path("find_event");
+    let phase = Phase::journaled(
+        &path,
+        DESK,
+        &[Reply::Read, Reply::Text("Friday."), Reply::Text("Ok.")],
+    )
+    .await;
+    phase
+        .play(&[
+            Step::Wait(1),
+            Step::Send("   "),
+            Step::Wait(2),
+            Step::Send("Second message."),
+            Step::Wait(3),
+        ])
+        .await;
+    phase.cut().await;
+
+    let conn = connect(&path).await;
+    conn.execute(
+        "UPDATE records SET answer = 'not-json' WHERE kind = 'answer'",
+        (),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let journal = Journal::open(&path).await.unwrap();
+    let run = RunId::from_raw(1);
+    let main = TaskId::from(ChainId::root()).to_string();
+    assert!(journal.records(run).await.is_err());
+
+    let mut visited = 0usize;
+    let found = journal
+        .find_event(run, &main, "inbox_message", |payload| {
+            visited += 1;
+            payload["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+        .await
+        .unwrap();
+    assert_eq!((visited, found), (2, Some(String::from("Second message."))));
+    remove(&path);
+}
+
+#[tokio::test]
 async fn a_round_that_panicked_is_dropped_again_on_replay_and_leaves_the_other_task_running() {
     let path = journal_path("panicked");
     let first = [
@@ -1062,6 +1121,7 @@ async fn a_stop_that_drops_nothing_beside_a_call_that_survives_it_replays_that_c
     remove(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_hard_link_to_a_journal_in_use_is_refused_in_the_same_process() {
     let path = journal_path("hard_linked");
@@ -1094,6 +1154,7 @@ async fn a_hard_link_to_a_journal_in_use_is_refused_in_the_same_process() {
     remove(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_second_session_on_a_journal_in_use_is_refused_before_it_writes() {
     let path = journal_path("in_use");
@@ -1242,6 +1303,7 @@ async fn a_resume_the_harness_refuses_before_any_record_settles_its_replay_as_di
     remove(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_journal_opened_through_a_link_once_its_writer_closed_holds_the_same_run() {
     let path = journal_path("linked_after");
@@ -1330,6 +1392,7 @@ async fn a_session_that_has_a_run_refuses_to_make_or_begin_another() {
     remove(&path);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_journal_made_through_a_link_to_a_missing_file_keeps_its_run_in_that_file() {
     let path = journal_path("dangling_link");
@@ -1494,6 +1557,7 @@ async fn an_in_memory_journal_refuses_an_abandon_while_its_session_runs() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_journal_path_that_is_not_a_regular_file_is_refused_without_blocking() {
     let path = journal_path("fifo");
@@ -1528,6 +1592,7 @@ async fn a_journal_path_that_is_not_a_regular_file_is_refused_without_blocking()
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_journal_path_that_is_not_utf8_is_refused_before_any_file_is_made() {
     let beside = journal_path("not_utf8");
@@ -1761,6 +1826,119 @@ async fn a_resume_whose_model_listing_outlasts_the_stall_timeout_still_replays()
 
     assert!(phase.caught_up().await);
     phase.cut().await;
+    remove(&path);
+}
+
+#[tokio::test]
+async fn an_interrupted_tool_call_with_a_recorded_file_write_fails_instead_of_running_twice() {
+    let path = journal_path("interrupted_write_call");
+    let phase = Phase::journaled(&path, DESK, &[Reply::Write, Reply::Text("Saved.")]).await;
+    phase
+        .play(&[Step::Wait(1), Step::Send("Save the note."), Step::Wait(2)])
+        .await;
+    phase.cut().await;
+
+    let recorded = journal(&path).await;
+    let tool_answer = recorded
+        .iter()
+        .position(|(_, _, kind, payload)| *kind == "answer" && payload.get("ToolCall").is_some())
+        .expect("the run recorded the tool call answer");
+    let connection = connect(&path).await;
+    connection
+        .execute(
+            "DELETE FROM records WHERE run_id = 1 AND seq >= ?1",
+            (i64::try_from(tool_answer).unwrap(),),
+        )
+        .await
+        .unwrap();
+    drop(connection);
+
+    let phase = Phase::journaled(&path, DESK, &[Reply::Text("Recovered.")]).await;
+    phase.play(&[Step::Wait(2)]).await;
+    let reads = phase.reads();
+    phase.cut().await;
+
+    let after = journal(&path).await;
+    let writes = after
+        .iter()
+        .filter(|(_, _, kind, payload)| {
+            *kind == "effect" && payload.pointer("/Vfs/op/Write").is_some()
+        })
+        .count();
+    let answer = after
+        .iter()
+        .find(|(_, _, kind, payload)| *kind == "answer" && payload.get("ToolCall").is_some())
+        .map(|(_, _, _, payload)| payload.pointer("/ToolCall/Err").is_some());
+
+    assert_eq!((reads, writes, answer), (0, 1, Some(true)));
+    remove(&path);
+}
+
+#[tokio::test]
+async fn open_existing_returns_none_without_mutating_missing_zero_byte_or_partial_files() {
+    let missing = journal_path("open_existing_missing");
+    assert!(Journal::open_existing(&missing).await.unwrap().is_none());
+    assert!(!missing.exists());
+    remove(&missing);
+
+    let empty = journal_path("open_existing_empty");
+    fs::write(&empty, b"").unwrap();
+    let empty_before = fs::metadata(&empty).unwrap();
+    assert!(Journal::open_existing(&empty).await.unwrap().is_none());
+    let empty_after = fs::metadata(&empty).unwrap();
+    assert_eq!(
+        (empty_after.len(), empty_after.modified().ok()),
+        (0, empty_before.modified().ok())
+    );
+    remove(&empty);
+
+    let partial = journal_path("open_existing_partial");
+    let connection = connect(&partial).await;
+    connection
+        .execute("CREATE TABLE runs (run_id INTEGER PRIMARY KEY)", ())
+        .await
+        .unwrap();
+    drop(connection);
+    let partial_before = fs::metadata(&partial).unwrap();
+    assert!(Journal::open_existing(&partial).await.unwrap().is_none());
+    let partial_after = fs::metadata(&partial).unwrap();
+    assert_eq!(
+        (partial_after.len(), partial_after.modified().ok()),
+        (partial_before.len(), partial_before.modified().ok())
+    );
+    let check_conn = connect(&partial).await;
+    let mut rows = check_conn
+        .query(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('runs', 'records', 'stops')",
+            (),
+        )
+        .await
+        .unwrap();
+    let present = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+    assert_eq!(present, 1);
+    drop(rows);
+    drop(check_conn);
+    remove(&partial);
+}
+
+#[tokio::test]
+async fn dropping_the_harness_releases_the_journal_lock_while_session_remains_alive() {
+    let path = journal_path("lock_released_with_session_alive");
+    let journal = Journal::open(&path).await.unwrap();
+    let session = journal.start(Launch {
+        prompt: "desk.md".to_owned(),
+        args: "{}".to_owned(),
+        model: None,
+    });
+    let first = harness_of(&session, DONE)
+        .unwrap()
+        .run()
+        .await
+        .map(|report| report.result);
+    let second = started(&path, DONE).await.map(|report| report.result);
+    drop(session);
+
+    assert_eq!((first.is_ok(), second.is_ok()), (true, true));
     remove(&path);
 }
 

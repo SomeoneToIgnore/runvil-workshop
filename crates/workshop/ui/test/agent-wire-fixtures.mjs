@@ -78,6 +78,7 @@ const CASES = [
   "close",
   "discard",
   "discard_refused",
+  "discarded",
   "input_response",
   "launch",
   "list",
@@ -135,6 +136,7 @@ const INBOUND = {
   agent_event_stamped: ["reply"],
   agent_delta_text: [],
   agent_delta_reasoning: [],
+  discarded: [],
   discard_refused: [],
   session_ended: [],
 };
@@ -174,7 +176,13 @@ await assertNoLeaks(lifecycle, async () => {
   socket.onEvent((frame) => events.push(frame));
   socket.onDelta((frame) => deltas.push(frame));
   const errors = [];
+  const discardedFrames = [];
+  const discardRefusedFrames = [];
+  const reattachRefusedFrames = [];
   socket.onError((message) => errors.push(message));
+  socket.onDiscarded((session) => discardedFrames.push(session));
+  socket.onDiscardRefused((frame) => discardRefusedFrames.push(frame));
+  socket.onReattachRefused((message) => reattachRefusedFrames.push(message));
   socket.connect();
   const wire = fakeSockets[0];
   wire.open();
@@ -220,13 +228,18 @@ await assertNoLeaks(lifecycle, async () => {
   check(
     "the minimal event omits reply and the stamped event includes it, as the fixture does",
     events[1] !== undefined &&
-      !("reply" in events[1]) &&
-      events[2] !== undefined &&
-      events[2].reply === fixture.agent_event_stamped.reply,
+    !("reply" in events[1]) &&
+    events[2] !== undefined &&
+    events[2].reply === fixture.agent_event_stamped.reply,
   );
   check(
     "both agent_delta fixture frames deliver verbatim with their superseding reply id",
     isDeepStrictEqual(deltas, [fixture.agent_delta_text, fixture.agent_delta_reasoning]),
+  );
+  wire.message(fixture.session_ended);
+  check(
+    "a session_ended frame for another session does not fire onReattachRefused",
+    reattachRefusedFrames.length === 0,
   );
   wire.message(workshopFixture.error);
   check(
@@ -238,7 +251,17 @@ await assertNoLeaks(lifecycle, async () => {
   // Every required field of every inbound frame, plus the nested required
   // fields of an event: a copy without it fails its guard and is dropped,
   // with one warning naming its type.
-  const handled = [agents, resumable, sessions, events, deltas, errors];
+  const handled = [
+    agents,
+    resumable,
+    sessions,
+    events,
+    deltas,
+    errors,
+    discardedFrames,
+    discardRefusedFrames,
+    reattachRefusedFrames,
+  ];
   const handledCounts = () => handled.map((calls) => calls.length);
   const before = handledCounts();
   const removals = [];
@@ -307,6 +330,13 @@ await assertNoLeaks(lifecycle, async () => {
     "resume, discard, and list sends match their fixture entries",
     isDeepStrictEqual(fakeSockets[2].sent, [fixture.resume, fixture.discard, fixture.list]),
   );
+  const discarded = [];
+  resumer.onDiscarded((session) => discarded.push(session));
+  fakeSockets[2].onmessage?.({ data: JSON.stringify(fixture.discarded) });
+  check(
+    "a discarded frame reaches its event with its session",
+    isDeepStrictEqual(discarded, [fixture.discarded.session]),
+  );
   const refusals = [];
   resumer.onDiscardRefused((refused) => refusals.push(refused));
   fakeSockets[2].onmessage?.({ data: JSON.stringify(fixture.discard_refused) });
@@ -319,6 +349,18 @@ await assertNoLeaks(lifecycle, async () => {
         released: fixture.discard_refused.released,
       },
     ]),
+  );
+  const endedMessages = [];
+  resumer.onReattachRefused((message) => endedMessages.push(message));
+  fakeSockets[2].message({
+    type: "agent_session",
+    session: fixture.session_ended.session,
+    agent: "research",
+  });
+  fakeSockets[2].message(fixture.session_ended);
+  check(
+    "a session_ended frame for the acknowledged session reaches onReattachRefused with its message",
+    isDeepStrictEqual(endedMessages, [fixture.session_ended.message]),
   );
   resumer.dispose();
 });

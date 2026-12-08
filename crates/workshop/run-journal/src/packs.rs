@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::sync::Arc;
 
 use runvil::packs::PackId;
@@ -69,7 +70,11 @@ impl Pack for JournalPack {
             ]));
             let files = cx.files();
             let (claim, asked) = self.shared.claim_call(&call);
+            let mut mutated = false;
             for (turn, op) in asked {
+                if !vfs::is_read(&op) {
+                    mutated = true;
+                }
                 self.shared.turn(turn).await;
                 if self.shared.diverged() {
                     drop_here();
@@ -84,7 +89,17 @@ impl Pack for JournalPack {
                 };
                 let _ = files.request(op).await;
             }
-            let live = || self.inner.call(cx, args);
+            let live = || async move {
+                if mutated {
+                    let code = ErrorCode::Internal;
+                    return Err(Error::new(
+                        code,
+                        "the tool call was interrupted after modifying files and cannot be re-run",
+                        code.prose(),
+                    ));
+                }
+                self.inner.call(cx, args).await
+            };
             self.shared
                 .answer(claim, answer::tool, live, answer::of_tool)
                 .await
@@ -116,5 +131,9 @@ impl Pack for JournalPack {
                 }
             }
         })
+    }
+
+    fn native_prelude(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.inner.native_prelude()
     }
 }

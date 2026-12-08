@@ -5,8 +5,7 @@
 pub enum SessionState {
     /// The run is stepping and its effects are being performed.
     Alive,
-    /// A close was requested: the run's cancel flag is set, and its
-    /// outstanding effects are being answered `Dropped`.
+    /// A close was requested and the run is being dropped without ending it.
     Closing,
     /// The run ended; nothing is outstanding.
     Closed,

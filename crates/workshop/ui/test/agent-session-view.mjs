@@ -151,6 +151,7 @@ function makeWire() {
     delta: new Emitter(),
     error: new Emitter(),
     reattachRefused: new Emitter(),
+    discarded: new Emitter(),
     discardRefused: new Emitter(),
     disconnect: new Emitter(),
   };
@@ -162,8 +163,10 @@ function makeWire() {
     onDelta: emitters.delta.event,
     onError: emitters.error.event,
     onReattachRefused: emitters.reattachRefused.event,
+    onDiscarded: emitters.discarded.event,
     onDiscardRefused: emitters.discardRefused.event,
     onDisconnect: emitters.disconnect.event,
+    reattaching: false,
     responses: [],
     cancels: 0,
     up: true,
@@ -207,7 +210,7 @@ function makeWire() {
 }
 
 // Dictation's status sink: this suite never records, so nothing lands here.
-const silentStatus = { showLocal() {}, setRecording() {} };
+const silentStatus = { showLocal() { }, setRecording() { } };
 
 function setup() {
   const wire = makeWire();
@@ -279,7 +282,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the human row is a card with no label",
       human?.classList.contains("ws-human-message") === true &&
-        human.querySelector(".ws-human-message__text")?.textContent === "hi <b>there</b>",
+      human.querySelector(".ws-human-message__text")?.textContent === "hi <b>there</b>",
     );
     check(
       "no row carries a You label or a model label",
@@ -296,7 +299,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a reply is a markdown row with no bubble",
       hello?.classList.contains("ws-markdown-row") === true &&
-        hello.querySelector(".ws-markdown-content")?.textContent === "hello back",
+      hello.querySelector(".ws-markdown-content")?.textContent === "hello back",
     );
     check(
       "a thought and a call that ran together are one group row",
@@ -314,9 +317,9 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the group's steps are an inner thinking line and a tool line in a muted scope",
       steps.length === 2 &&
-        steps[0]?.classList.contains("ws-thinking-line") &&
-        steps[1]?.classList.contains("ws-tool-line") &&
-        group.querySelector(".ws-group-row__steps")?.classList.contains("ws-muted-scope") === true,
+      steps[0]?.classList.contains("ws-thinking-line") &&
+      steps[1]?.classList.contains("ws-tool-line") &&
+      group.querySelector(".ws-group-row__steps")?.classList.contains("ws-muted-scope") === true,
     );
     check(
       "a settled thought reads Thought briefly",
@@ -330,7 +333,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the result folds into the tool line's block after the arguments and a blank line",
       steps[1]?.querySelector(".ws-tool-block__pre")?.textContent ===
-        '{\n  "path": "<script>a</script>"\n}\n\n<b>the file body</b>',
+      '{\n  "path": "<script>a</script>"\n}\n\n<b>the file body</b>',
     );
     check(
       "tool arguments and output are inert text",
@@ -339,7 +342,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a reply renders its markdown formatting, not the raw source",
       last?.querySelector(".ws-markdown-content strong")?.textContent === "bold" &&
-        last?.querySelector(".ws-markdown-content code")?.textContent === "code",
+      last?.querySelector(".ws-markdown-content code")?.textContent === "code",
     );
     check("model-authored markup is sanitized before it lands", last?.querySelector("script") === null);
     dispose();
@@ -357,15 +360,15 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "reasoning deltas paint one thought row reading Thinking",
       rows().length === 2 &&
-        thought?.classList.contains("ws-thought-row") &&
-        actionOf(thought) === "Thinking" &&
-        detailsOf(thought) === "",
+      thought?.classList.contains("ws-thought-row") &&
+      actionOf(thought) === "Thinking" &&
+      detailsOf(thought) === "",
     );
     check("a streaming thought stays closed", !isOpen(thought));
     check(
       "the thinking header shimmers in the thinking tone",
       shimmering(thought?.querySelector(".ws-collapsible__action")) &&
-        thought.querySelector(".ws-collapsible__action").classList.contains("ws-shimmer-text--thinking"),
+      thought.querySelector(".ws-collapsible__action").classList.contains("ws-shimmer-text--thinking"),
     );
     check("a thought row that shimmers on its own leaves no tail status", tail() === null);
 
@@ -378,17 +381,17 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a delta updates the open thought in place",
       rows()[1] === thought &&
-        isOpen(thought) &&
-        thought.querySelector(".ws-thinking-body")?.textContent === "let me think!",
+      isOpen(thought) &&
+      thought.querySelector(".ws-thinking-body")?.textContent === "let me think!",
     );
     wire.fire.event("agent_thought", "let me think!", { model: "m", reply: 0 });
     check(
       "the settled thought is the same node, still open, no longer shimmering",
       rows()[1] === thought &&
-        isOpen(thought) &&
-        actionOf(thought) === "Thought" &&
-        detailsOf(thought) === "briefly" &&
-        !shimmering(thought.querySelector(".ws-collapsible__action")),
+      isOpen(thought) &&
+      actionOf(thought) === "Thought" &&
+      detailsOf(thought) === "briefly" &&
+      !shimmering(thought.querySelector(".ws-collapsible__action")),
     );
 
     wire.fire.delta("text", "the ans", 0);
@@ -397,17 +400,17 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "text deltas paint one markdown row that updates in place",
       rows().length === 3 &&
-        rows()[2] === streamingReply &&
-        streamingReply?.dataset.streaming === "true" &&
-        streamingReply.querySelector(".ws-markdown-content")?.textContent === "the answer",
+      rows()[2] === streamingReply &&
+      streamingReply?.dataset.streaming === "true" &&
+      streamingReply.querySelector(".ws-markdown-content")?.textContent === "the answer",
     );
     check("the streaming reply row is the tail: no status under it", tail() === null);
     wire.fire.event("agent_message", "the answer", { model: "m", reply: 0 });
     check(
       "the durable reply settles the same node",
       rows().length === 3 &&
-        rows()[2] === streamingReply &&
-        streamingReply?.dataset.streaming === "false",
+      rows()[2] === streamingReply &&
+      streamingReply?.dataset.streaming === "false",
     );
     check(
       "settled history keeps its nodes across every delta",
@@ -434,14 +437,14 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a running call reads Running with the call name in the verb's color",
       actionOf(line) === "Running" &&
-        detailsOf(line) === "read in fs" &&
-        line.querySelector(".ws-collapsible__call")?.textContent === "read",
+      detailsOf(line) === "read in fs" &&
+      line.querySelector(".ws-collapsible__call")?.textContent === "read",
     );
     check(
       "only the verb shimmers while the call loads",
       shimmering(line?.querySelector(".ws-collapsible__action")) &&
-        line.querySelector(".ws-collapsible__action").classList.contains("ws-shimmer-text--tool") &&
-        !shimmering(line.querySelector(".ws-collapsible__details")),
+      line.querySelector(".ws-collapsible__action").classList.contains("ws-shimmer-text--tool") &&
+      !shimmering(line.querySelector(".ws-collapsible__details")),
     );
     check("a standalone running tool row leaves no tail status", view_tail(line) === null);
     headerOf(line)?.click();
@@ -453,10 +456,10 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the landing result updates the same row: Ran, still open, no shimmer",
       rows()[1] === line &&
-        rows().length === 2 &&
-        actionOf(line) === "Ran" &&
-        isOpen(line) &&
-        !shimmering(line.querySelector(".ws-collapsible__action")),
+      rows().length === 2 &&
+      actionOf(line) === "Ran" &&
+      isOpen(line) &&
+      !shimmering(line.querySelector(".ws-collapsible__action")),
     );
     check(
       "the block now ends with the result",
@@ -494,8 +497,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "two calls that ran together are a group reading Exploring while the turn runs",
       group?.classList.contains("ws-group-row") &&
-        actionOf(collapsible) === "Exploring" &&
-        detailsOf(collapsible) === "2 tools",
+      actionOf(collapsible) === "Exploring" &&
+      detailsOf(collapsible) === "2 tools",
     );
     headerOf(collapsible)?.click();
     wire.fire.event("tool_call", callOf("c"), { reply: 2 });
@@ -553,10 +556,10 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a tool call joining an opened thought makes a group in the thought's place",
       rows().length === 2 &&
-        group !== thought &&
-        group?.classList.contains("ws-group-row") === true &&
-        group.dataset.rowKey === thought?.dataset.rowKey &&
-        !thought?.isConnected,
+      group !== thought &&
+      group?.classList.contains("ws-group-row") === true &&
+      group.dataset.rowKey === thought?.dataset.rowKey &&
+      !thought?.isConnected,
     );
     check(
       "the group's thinking step keeps the open state the operator gave the thought",
@@ -577,8 +580,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a thought nobody opened becomes a closed group with a closed thinking step",
       group?.classList.contains("ws-group-row") === true &&
-        !isOpen(group.firstElementChild) &&
-        !isOpen(group.querySelector(".ws-thinking-line")),
+      !isOpen(group.firstElementChild) &&
+      !isOpen(group.querySelector(".ws-thinking-line")),
     );
     dispose();
   }
@@ -598,16 +601,16 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a second call joining an opened tool row makes a group in the row's place",
       rows().length === 2 &&
-        group !== line &&
-        group?.classList.contains("ws-group-row") === true &&
-        group.dataset.rowKey === line?.dataset.rowKey &&
-        steps.length === 2 &&
-        !line?.isConnected,
+      group !== line &&
+      group?.classList.contains("ws-group-row") === true &&
+      group.dataset.rowKey === line?.dataset.rowKey &&
+      steps.length === 2 &&
+      !line?.isConnected,
     );
     check(
       "the first tool step keeps the block the operator opened, with its result",
       isOpen(steps[0]) &&
-        steps[0].querySelector(".ws-tool-block__pre")?.textContent === '{\n  "path": "one"\n}\n\nfirst body',
+      steps[0].querySelector(".ws-tool-block__pre")?.textContent === '{\n  "path": "one"\n}\n\nfirst body',
     );
     check("the second tool step is untouched and closed", !isOpen(steps[1]));
     check("the group opens too, so the opened block stays on screen", isOpen(group?.firstElementChild));
@@ -638,13 +641,13 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a running turn with nothing else reads Planning next moves, last in its turn",
       planning?.querySelector(".ws-tail__action")?.textContent === "Planning next moves" &&
-        planning.parentElement === turns()[0] &&
-        turns()[0].lastElementChild === planning,
+      planning.parentElement === turns()[0] &&
+      turns()[0].lastElementChild === planning,
     );
     check(
       "the tail's verb shimmers in the status tone",
       shimmering(planning?.querySelector(".ws-tail__action")) &&
-        planning.querySelector(".ws-tail__action").classList.contains("ws-shimmer-text--status"),
+      planning.querySelector(".ws-tail__action").classList.contains("ws-shimmer-text--status"),
     );
     check("the tail has no Cancel button: stopping belongs to the composer", planning?.querySelector("button") === null);
 
@@ -658,11 +661,11 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a running tool in a group shows its verb and details in the tail inside the group",
       group?.classList.contains("ws-group-row") &&
-        inGroup?.parentElement === group &&
-        inGroup.querySelector(".ws-tail__action")?.textContent === "Running" &&
-        inGroup.querySelector(".ws-tail__details")?.textContent === "read in fs" &&
-        inGroup.querySelector(".ws-tail__call")?.textContent === "read" &&
-        inGroup.querySelector(".ws-tail__action").classList.contains("ws-shimmer-text--tool"),
+      inGroup?.parentElement === group &&
+      inGroup.querySelector(".ws-tail__action")?.textContent === "Running" &&
+      inGroup.querySelector(".ws-tail__details")?.textContent === "read in fs" &&
+      inGroup.querySelector(".ws-tail__call")?.textContent === "read" &&
+      inGroup.querySelector(".ws-tail__action").classList.contains("ws-shimmer-text--tool"),
     );
     check("the group's tail stays visible whether or not the group is open", !isOpen(group.firstElementChild) && inGroup?.isConnected);
 
@@ -670,7 +673,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "once the call finishes the tail plans again, still inside the group",
       tail()?.parentElement === group &&
-        tail().querySelector(".ws-tail__action")?.textContent === "Planning next moves",
+      tail().querySelector(".ws-tail__action")?.textContent === "Planning next moves",
     );
 
     wire.fire.delta("text", "answering", 1);
@@ -699,8 +702,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the acknowledged reattach returns the status to planning, still with no Cancel",
       service.reconnecting === false &&
-        tail()?.querySelector(".ws-tail__action")?.textContent === "Planning next moves" &&
-        tail().querySelector("button") === null,
+      tail()?.querySelector(".ws-tail__action")?.textContent === "Planning next moves" &&
+      tail().querySelector("button") === null,
     );
     dispose();
   }
@@ -723,9 +726,9 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "every turn but the last keeps its footer; the running last turn has none, even with reply text",
       turns().length === 2 &&
-        footerOf(turns()[0]) !== null &&
-        footerOf(turns()[1]) === null &&
-        turns()[1].querySelector(".ws-markdown-row") !== null,
+      footerOf(turns()[0]) !== null &&
+      footerOf(turns()[1]) === null &&
+      turns()[1].querySelector(".ws-markdown-row") !== null,
     );
     wire.fire.event("agent_message", "reply two", { reply: 1 });
     wire.fire.event("agent_message", "and more", { reply: 2 });
@@ -737,9 +740,9 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "before any copy, each footer shows the codicon copy glyph",
       copyPath !== undefined &&
-        copy?.querySelector("path")?.getAttribute("d") === copyPath &&
-        earlierCopy?.querySelector("path")?.getAttribute("d") === copyPath &&
-        copy?.dataset.copied === undefined,
+      copy?.querySelector("path")?.getAttribute("d") === copyPath &&
+      earlierCopy?.querySelector("path")?.getAttribute("d") === copyPath &&
+      copy?.dataset.copied === undefined,
     );
     // The check shows for two seconds, then the copy glyph returns: drive the timer by hand.
     mock.timers.enable({ apis: ["setTimeout"] });
@@ -757,9 +760,9 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the icon swaps to a check",
       checkPath !== undefined &&
-        checkPath !== copyPath &&
-        copy?.querySelector("path")?.getAttribute("d") === checkPath &&
-        copy?.dataset.copied === "true",
+      checkPath !== copyPath &&
+      copy?.querySelector("path")?.getAttribute("d") === checkPath &&
+      copy?.dataset.copied === "true",
     );
     mock.timers.tick(1999);
     check(
@@ -892,9 +895,9 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the error opens the popup titled Connection Error with its message",
       popup() !== null &&
-        popup().getAttribute("role") === "alert" &&
-        popup().querySelector(".ws-chat-error__title")?.textContent === "Connection Error" &&
-        popup().querySelector(".ws-chat-error__message")?.textContent === "the model call failed",
+      popup().getAttribute("role") === "alert" &&
+      popup().querySelector(".ws-chat-error__title")?.textContent === "Connection Error" &&
+      popup().querySelector(".ws-chat-error__message")?.textContent === "the model call failed",
     );
     check("with no message sent there is nothing to try again", retry()?.hidden === true);
 
@@ -916,9 +919,9 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a send on a downed socket opens the popup titled Connection failed",
       popup()?.querySelector(".ws-chat-error__title")?.textContent === "Connection failed" &&
-        popup().querySelector(".ws-chat-error__message")?.textContent ===
-          "The connection was lost. Please check your network connection and try again." &&
-        input.getText() === "hello",
+      popup().querySelector(".ws-chat-error__message")?.textContent ===
+      "The connection was lost. Please check your network connection and try again." &&
+      input.getText() === "hello",
     );
     wire.fire.session("fresh");
     check("a new session clears the popup", popup() === null);
@@ -945,8 +948,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "after run_ended, send is idle",
       send.getAttribute("data-state") === "send" &&
-        send.getAttribute("data-action") === "idle" &&
-        send.disabled === true,
+      send.getAttribute("data-action") === "idle" &&
+      send.disabled === true,
     );
     send.click();
     retry()?.click();
@@ -980,22 +983,22 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "a message within the clip doesn't overflow and isn't a button",
       short?.dataset.overflowing === "false" &&
-        textOf(short).dataset.clipped === "false" &&
-        textOf(short).getAttribute("role") === null,
+      textOf(short).dataset.clipped === "false" &&
+      textOf(short).getAttribute("role") === null,
     );
     check(
       "a long message is clipped and reads as clickable",
       long?.dataset.overflowing === "true" &&
-        textOf(long).dataset.clipped === "true" &&
-        textOf(long).getAttribute("role") === "button" &&
-        textOf(long).getAttribute("aria-expanded") === "false",
+      textOf(long).dataset.clipped === "true" &&
+      textOf(long).getAttribute("role") === "button" &&
+      textOf(long).getAttribute("aria-expanded") === "false",
     );
     textOf(long).click();
     check(
       "clicking a long message expands it",
       long.dataset.expanded === "true" &&
-        textOf(long).dataset.clipped === "false" &&
-        textOf(long).getAttribute("aria-expanded") === "true",
+      textOf(long).dataset.clipped === "false" &&
+      textOf(long).getAttribute("aria-expanded") === "true",
     );
     textOf(long).click();
     check("clicking again clips it", textOf(long).dataset.clipped === "true");
@@ -1046,9 +1049,9 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "streaming text fades in word by word, and a word already fading carries on with a negative delay",
       fades().length === 2 &&
-        fades()[0].textContent === "alpha" &&
-        Number.parseFloat(fades()[0].style.animationDelay) < 0 &&
-        Number.parseFloat(fades()[1].style.animationDelay) <= 0,
+      fades()[0].textContent === "alpha" &&
+      Number.parseFloat(fades()[0].style.animationDelay) < 0 &&
+      Number.parseFloat(fades()[1].style.animationDelay) <= 0,
     );
     wire.fire.event("agent_message", "alpha beta", { reply: 0 });
     dispose();
@@ -1063,7 +1066,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "under reduced motion streamed text is not wrapped to fade",
       rows()[2]?.querySelector(".ws-markdown-content")?.textContent === "alpha beta" &&
-        rows()[2].querySelectorAll(".ws-fade-in").length === 0,
+      rows()[2].querySelectorAll(".ws-fade-in").length === 0,
     );
     dispose();
     delete window.matchMedia;
@@ -1094,7 +1097,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the human message sticks at the top with z-index 101, except when taller than the feed",
       /\.ws-human-message\s*\{[^}]*position:\s*sticky[^}]*inset-block-start:\s*0[^}]*z-index:\s*101/.test(human) &&
-        /\.ws-human-message\[data-tall="true"\]\s*\{[^}]*position:\s*static/.test(human),
+      /\.ws-human-message\[data-tall="true"\]\s*\{[^}]*position:\s*static/.test(human),
     );
   }
 
@@ -1109,12 +1112,12 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "user text is text: no element comes out of it",
       view.element.querySelector(".ws-human-message img") === null &&
-        rows()[0].querySelector(".ws-human-message__text").textContent === "<img src=x onerror=alert(1)>",
+      rows()[0].querySelector(".ws-human-message__text").textContent === "<img src=x onerror=alert(1)>",
     );
     check(
       "thinking markdown is sanitized when opened",
       thought.querySelector("script") === null &&
-        thought.querySelector(".ws-thinking-body strong")?.textContent === "shown",
+      thought.querySelector(".ws-thinking-body strong")?.textContent === "shown",
     );
     check("no element in the transcript carries an event handler", view.element.querySelector("[onerror], [onclick]") === null);
     dispose();
@@ -1133,8 +1136,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "until the agent first waits or works, send stays disabled",
       send.getAttribute("data-state") === "send" &&
-        send.getAttribute("data-action") === "idle" &&
-        send.disabled === true,
+      send.getAttribute("data-action") === "idle" &&
+      send.disabled === true,
     );
     send.click();
     enter();
@@ -1163,8 +1166,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "while the agent works a box with text shows send",
       send.getAttribute("data-state") === "send" &&
-        send.disabled === false &&
-        send.getAttribute("aria-label") === "Send",
+      send.disabled === false &&
+      send.getAttribute("aria-label") === "Send",
     );
     enter();
     check(
@@ -1219,7 +1222,7 @@ await assertNoLeaks(lifecycle, async () => {
       showLocal(label, severity) {
         this.local.push({ label, severity });
       },
-      setRecording() {},
+      setRecording() { },
     };
     const modelService = new ModelService(() => true);
     const wire = makeWire();
@@ -1232,8 +1235,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "before the agent starts the action is idle whatever the model state, and the empty box's mic stays pressable",
       send.getAttribute("data-action") === "idle" &&
-        send.getAttribute("data-state") === "mic" &&
-        send.disabled === false,
+      send.getAttribute("data-state") === "mic" &&
+      send.disabled === false,
     );
     wire.fire.awaiting();
     input.setText("keep this draft");
@@ -1269,8 +1272,8 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "keyboard submission without a model shows the exact local selection status",
       status.local.length === 2 &&
-        status.local[1]?.label === "Select a model before sending." &&
-        status.local[1]?.severity === "info",
+      status.local[1]?.label === "Select a model before sending." &&
+      status.local[1]?.severity === "info",
     );
 
     modelService.applySelected("alpha");
@@ -1343,21 +1346,21 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the toolbar mounts inside the input card after the prompt",
       toolbar !== null &&
-        bar !== null &&
-        toolbar.parentElement === bar &&
-        toolbar.previousElementSibling?.classList.contains("ws-prompt-input") === true,
+      bar !== null &&
+      toolbar.parentElement === bar &&
+      toolbar.previousElementSibling?.classList.contains("ws-prompt-input") === true,
     );
     check(
       "the box's one round action button trails the toolbar's own controls, after the ring",
       toolbar?.lastElementChild?.classList.contains("ws-agent-session__action") === true &&
-        toolbar?.lastElementChild?.previousElementSibling?.classList.contains("ws-token-ring") === true &&
-        bar?.querySelector(":scope > .ws-agent-session__action") === null,
+      toolbar?.lastElementChild?.previousElementSibling?.classList.contains("ws-token-ring") === true &&
+      bar?.querySelector(":scope > .ws-agent-session__action") === null,
     );
     check(
       "the toolbar composes the mode chip, the model picker, and the context ring, hidden until there is usage data",
       toolbar?.querySelector(".ws-mode-chip__label")?.textContent === "Agent" &&
-        toolbar?.querySelector(".ws-model-picker-trigger__label")?.textContent === "Select model" &&
-        toolbar?.querySelector(".ws-token-ring")?.hasAttribute("hidden") === true,
+      toolbar?.querySelector(".ws-model-picker-trigger__label")?.textContent === "Select model" &&
+      toolbar?.querySelector(".ws-token-ring")?.hasAttribute("hidden") === true,
     );
     modelService.setModels([
       { id: "alpha", description: "first" },
@@ -1373,7 +1376,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "the picker dropdown lists the catalog",
       modelItems.length === 2 &&
-        modelItems[1]?.querySelector(".menu-item__label")?.textContent === "beta",
+      modelItems[1]?.querySelector(".menu-item__label")?.textContent === "beta",
     );
     modelItems[1]?.click();
     check(
@@ -1394,7 +1397,7 @@ await assertNoLeaks(lifecycle, async () => {
     check(
       "picking a mode fires agent-mode-changed and updates the chip",
       modeEvent === "plan" &&
-        toolbar?.querySelector(".ws-mode-chip__label")?.textContent === "Plan",
+      toolbar?.querySelector(".ws-mode-chip__label")?.textContent === "Plan",
     );
     view.dispose();
     service.dispose();

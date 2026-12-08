@@ -38,6 +38,7 @@
     reason = "test helpers fail by panicking with the invariant named"
 )]
 
+use std::ffi::OsStr;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -210,9 +211,11 @@ async fn a_gateway_killed_mid_run_ends_the_run_with_one_error_and_workshop_keeps
     let journals = dir.path().join("harness").join("conversations");
     let records = tokio::time::timeout(STEP, async {
         loop {
-            if let Ok(mut entries) = std::fs::read_dir(&journals)
-                && let Some(Ok(entry)) = entries.next()
-                && let Ok(journal) = Journal::open(&entry.path()).await
+            if let Ok(entries) = std::fs::read_dir(&journals)
+                && let Some(entry) = entries
+                    .filter_map(Result::ok)
+                    .find(|entry| entry.path().extension() == Some(OsStr::new("db")))
+                && let Ok(Some(journal)) = Journal::open_existing(&entry.path()).await
                 && let Ok(None) = journal.unfinished().await
                 && let Ok(records) = journal.records(RunId::from_raw(1)).await
             {

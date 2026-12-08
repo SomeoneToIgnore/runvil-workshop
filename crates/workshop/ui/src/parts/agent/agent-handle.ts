@@ -42,6 +42,7 @@ export interface AgentPanelHandle {
   watchChats(listener: (chats: readonly ResumableConversation[]) => void): { dispose(): void };
   /** Asks the server to delete this chat, left out of the chats meanwhile; false when the socket is down. */
   discardChat(session: string): boolean;
+  isDiscarding(session: string): boolean;
   isListed(session: string): boolean;
   /** Asks the server to delete the panel's own chat, also once released; false with none or the socket down. */
   deleteConversation(): boolean;
@@ -63,6 +64,7 @@ const HANDLE_METHODS = [
   "listChats",
   "watchChats",
   "discardChat",
+  "isDiscarding",
   "isListed",
   "deleteConversation",
 ] as const;

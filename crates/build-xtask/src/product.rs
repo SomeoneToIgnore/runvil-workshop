@@ -108,8 +108,11 @@ const SERVER: &str = "workshop-server";
 /// The reason a dependency from `package` to `dep` breaches the matrix,
 /// or `None` when the edge is legal.
 fn boundary_breach(package: &CrateInfo, dep: &CrateInfo) -> Option<String> {
+    let dep_in_workshop = family(&dep.package) == Family::Workshop
+        || container_of(&dep.dir)
+            .is_some_and(|container| container == "workshop" || container.starts_with("workshop/"));
     if let Some(face) = desktop_boundary_face(&package.package)
-        && family(&dep.package) == Family::Workshop
+        && dep_in_workshop
         && dep.package != face
         && dep.package != package.package
     {

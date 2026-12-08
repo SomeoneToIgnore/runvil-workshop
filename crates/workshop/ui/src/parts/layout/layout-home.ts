@@ -28,3 +28,7 @@ export function layoutHome(): LayoutHome {
 export function setWorkspaceEphemeral(value: boolean): void {
   ephemeral = value;
 }
+
+export function isWorkspaceEphemeral(): boolean {
+  return ephemeral;
+}

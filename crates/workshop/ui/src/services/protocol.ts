@@ -309,9 +309,9 @@ export interface AgentCancelFrame {
 }
 
 /**
- * The client frame releasing this socket.s hold on the attached
+ * The client frame releasing this socket's hold on the attached
  * conversation, as closing its tab does. The conversation ends in the
- * server.s process once no socket holds it, so a tab closed in one client
+ * server's process once no socket holds it, so a tab closed in one client
  * never stops it for another. The server answers with nothing; the run
  * stays open in its journal, so the conversation is listed and resumes
  * later.
@@ -333,6 +333,11 @@ export interface SessionEndedFrame {
   type: "session_ended";
   session: string;
   message: string;
+}
+
+export interface DiscardedFrame {
+  type: "discarded";
+  session: string;
 }
 
 export interface DiscardRefusedFrame {
@@ -489,6 +494,7 @@ export const AGENT_FRAME_GUARDS = {
     reply: isNumber,
   }),
   error: frame<ErrorFrame>("error", { message: isString, id: isAnything }),
+  discarded: frame<DiscardedFrame>("discarded", { session: isString }),
   discard_refused: frame<DiscardRefusedFrame>("discard_refused", {
     session: isString,
     message: isString,

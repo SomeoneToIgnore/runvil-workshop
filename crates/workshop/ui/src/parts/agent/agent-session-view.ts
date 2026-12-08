@@ -103,7 +103,7 @@ export class AgentSessionView extends Disposable {
   private readonly stt: SttHandle;
   private readonly toolbar: AgentToolbar | null = null;
   private popup: PopupError | null = null;
-  private sessionId: string | null = null;
+  private sessionRun = 0;
 
   constructor(
     private readonly service: AgentSessionService,
@@ -113,6 +113,7 @@ export class AgentSessionView extends Disposable {
     host?: AgentSessionHost,
   ) {
     super();
+    this.sessionRun = service.run;
     this.element = document.createElement("section");
     this.element.className = "ws-agent-session";
     this.element.setAttribute("aria-label", SESSION_LABEL);
@@ -180,13 +181,13 @@ export class AgentSessionView extends Disposable {
     this._register(toDisposable(() => this.element.removeEventListener("keydown", this.onKeydown)));
     this._register(this.service.onError(() => this.showError()));
     this._register(
-      this.service.onDidChangeSession((frame) => {
+      this.service.onDidChangeSession(() => {
         // A new session replays from index zero: the old session's error
         // and a take dictated for its agent do not belong to it. The first
         // session replaces no agent, so a take started before it stays.
-        if (this.sessionId !== frame.session) {
-          const replaced = this.sessionId !== null;
-          this.sessionId = frame.session;
+        if (this.sessionRun !== this.service.run) {
+          const replaced = this.sessionRun > 0;
+          this.sessionRun = this.service.run;
           this.clearError();
           if (replaced) {
             this.stt.discardIfRecording();

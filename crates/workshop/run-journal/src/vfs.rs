@@ -1,6 +1,23 @@
 use runvil::vfs::VfsOp;
 use serde_json::{Map, Value};
 
+const READS: [&str; 7] = [
+    "Read",
+    "ReadNumbered",
+    "ReadRange",
+    "Glob",
+    "Exists",
+    "Stat",
+    "List",
+];
+
+pub(crate) fn is_read(record: &Value) -> bool {
+    record
+        .as_object()
+        .and_then(|op| op.keys().next())
+        .is_some_and(|kind| READS.contains(&kind.as_str()))
+}
+
 pub(crate) fn op(record: &Value) -> Option<VfsOp> {
     let mut entries = record.as_object()?.iter();
     let (name, fields) = entries.next()?;

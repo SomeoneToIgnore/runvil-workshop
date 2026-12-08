@@ -10,7 +10,7 @@ import type { DockviewApi } from "dockview";
 import { getService } from "@workshop/platform/service-registry";
 import { LAYOUT_POLICY } from "../../services/layout-policy";
 import { restoreLayout } from "./layout-persistence";
-import { ensureZoneGroup, isPanelTypeOpen, openInZone, panelIdFor, resetZones } from "./zones";
+import { ensureZoneGroup, isPanelTypeOpen, openInZone, resetZones } from "./zones";
 
 /**
  * Applies `envelope` to the dock, falling back to the registered policy's
@@ -25,8 +25,7 @@ import { ensureZoneGroup, isPanelTypeOpen, openInZone, panelIdFor, resetZones } 
  *
  * The workbench never boots without the policy's anchors: a restored
  * layout that lost one (a stale snapshot, or an anchor closed away before
- * the save) gets it back. Anchors are singletons, so re-opening an
- * existing one only focuses it. An anchor whose type is open only as
+ * the save) gets it back. An anchor already open, bare or as
  * instances, such as chat tabs from New Agent or the history, is not
  * re-opened. The policy's empty zones get the same
  * guarantee: a zone with no live group gets an empty one, so the editor
@@ -40,7 +39,7 @@ export function applyLayoutOrDefault(dock: DockviewApi, envelope: unknown): void
     policy.seed();
   }
   for (const anchor of policy.anchors) {
-    if (dock.getPanel(panelIdFor(anchor, {})) !== undefined || !isPanelTypeOpen(anchor)) {
+    if (!isPanelTypeOpen(anchor)) {
       openInZone(anchor, {});
     }
   }

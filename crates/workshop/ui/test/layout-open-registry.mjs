@@ -58,6 +58,7 @@ const bundle = await esbuild.build({
       export { WorkshopPart } from "@workshop/platform/workshop-part";
       export {
         initZones,
+        isPanelTypeOpen,
         openInZone,
         panelIdFor,
         resetZones,
@@ -96,19 +97,19 @@ window.matchMedia =
   (() => ({
     matches: false,
     media: "",
-    addEventListener() {},
-    removeEventListener() {},
-    addListener() {},
-    removeListener() {},
+    addEventListener() { },
+    removeEventListener() { },
+    addListener() { },
+    removeListener() { },
     dispatchEvent: () => false,
   }));
 window.ResizeObserver = class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
+  observe() { }
+  unobserve() { }
+  disconnect() { }
 };
-window.Element.prototype.scrollTo = () => {};
-window.HTMLElement.prototype.scrollIntoView = () => {};
+window.Element.prototype.scrollTo = () => { };
+window.HTMLElement.prototype.scrollIntoView = () => { };
 
 globalThis.fetch = async (url) => {
   throw new Error(`unexpected fetch in the layout-open-registry test: ${url}`);
@@ -149,6 +150,7 @@ const {
   resolvePanelContent,
   WorkshopPart,
   initZones,
+  isPanelTypeOpen,
   openInZone,
   panelIdFor,
   resetZones,
@@ -298,7 +300,7 @@ check(
 // The core's own tab-menu rows are Close and Close Others, from the
 // layout contribution; the test places one more the way a feature
 // contribution does.
-Commands.register("test.tabRow", { title: "Tab Row", run() {} });
+Commands.register("test.tabRow", { title: "Tab Row", run() { } });
 Menus.appendMenuItem(MenuId.EditorTitleContext, { command: "test.tabRow" });
 const TAB_MENU_ROWS = ["test.tabRow", "workbench.action.closeActiveEditor", "workbench.action.closeOtherEditors"].join("|");
 
@@ -364,8 +366,8 @@ check(
 check(
   "restored panels return to their zones",
   zoneOfPanel(relaunched.getPanel("probe:a")) === "right" &&
-    zoneOfPanel(relaunched.getPanel("custom:x")) === "main" &&
-    zoneOfPanel(relaunched.getPanel("pinned")) === "left",
+  zoneOfPanel(relaunched.getPanel("custom:x")) === "main" &&
+  zoneOfPanel(relaunched.getPanel("pinned")) === "left",
 );
 check(
   "restored tabs keep the closable rule",
@@ -423,8 +425,44 @@ await flush();
 check(
   "a restored layout that holds the right anchor's type only as an instance opens no bare anchor beside it",
   reopened.getPanel("probe") === undefined &&
-    zoneOfPanel(reopened.getPanel("probe:kept")) === "right" &&
-    reopened.panels.length === 2,
+  zoneOfPanel(reopened.getPanel("probe:kept")) === "right" &&
+  reopened.panels.length === 2,
+);
+
+openInZone("probe", {});
+reopened.getPanel("probe:kept").api.setActive();
+const bothActiveInstance = JSON.parse(JSON.stringify(buildLayoutEnvelope(reopened)));
+const restoredBoth = createDock(window.document.createElement("div"));
+initZones(restoredBoth);
+applyLayoutOrDefault(restoredBoth, bothActiveInstance);
+await flush();
+check(
+  "a restored layout with both a bare anchor and an active instance keeps the instance active",
+  restoredBoth.getPanel("probe") !== undefined &&
+  restoredBoth.getPanel("probe:kept") !== undefined &&
+  restoredBoth.getPanel("probe:kept").api.isActive === true,
+);
+
+registerPanelType({
+  type: "aliased",
+  title: "Aliased",
+  defaultZone: "main",
+  panelId: (params) => `opaque-${params.name}`,
+  load: () =>
+    Promise.resolve({
+      register() {
+        registerPanelFactory("aliased", () => ({
+          element: window.document.createElement("div"),
+          init() { },
+        }));
+      },
+    }),
+});
+const aliased = openInZone("aliased", { name: "1" });
+await flush();
+check(
+  "isPanelTypeOpen matches by component even when a custom panelId does not start with the type",
+  aliased.id === "opaque-1" && isPanelTypeOpen("aliased") === true,
 );
 
 // The Secondary Side Bar toggle on a dock whose right zone was never
@@ -473,7 +511,7 @@ class DirtyProbePart extends WorkshopPart {
   dirty = false;
   confirms = 0;
   onConfirm = () => true;
-  create() {}
+  create() { }
   isDirty() {
     return this.dirty;
   }
@@ -506,10 +544,10 @@ await flush();
 check(
   "Close Others asks each probe and keeps the group open when one confirmed clean turns dirty",
   sameGroup &&
-    ran === true &&
-    firstPart.confirms === 1 &&
-    secondPart.confirms === 1 &&
-    batch.every((panel) => closing.getPanel(panel.id) === panel),
+  ran === true &&
+  firstPart.confirms === 1 &&
+  secondPart.confirms === 1 &&
+  batch.every((panel) => closing.getPanel(panel.id) === panel),
 );
 
 // closeActiveEditor resolves true only when it closed the panel.

@@ -382,7 +382,7 @@ function panelTypeFromId(id: string): PanelType | null {
 
 /** Whether any panel of `type` is open, its bare panel or an instance. */
 export function isPanelTypeOpen(type: PanelType): boolean {
-  return dock?.panels.some((panel) => panelTypeFromId(panel.id) === type) ?? false;
+  return dock?.panels.some((panel) => panel.api.component === type) ?? false;
 }
 
 /** The zone a panel currently lives in, by reverse group lookup. */

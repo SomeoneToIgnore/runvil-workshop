@@ -212,6 +212,15 @@ await assertNoLeaks(lifecycle, async () => {
   const after = fakeSockets[fakeSockets.length - 1];
   after.open();
   check("a reconnect after the run ended asks to resume nothing", after.sent.length === 0);
+  after.drop();
+  const downResume = finished.resume("done");
+  finished.connect();
+  const afterDownResume = fakeSockets[fakeSockets.length - 1];
+  afterDownResume.open();
+  check(
+    "resuming an ended session while the socket is down returns false and leaves the next open unattached",
+    downResume === false && afterDownResume.sent.length === 0,
+  );
   finished.dispose();
 
   // --- Sends report false when the socket is down --------------------------

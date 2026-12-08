@@ -37,6 +37,16 @@ pub(crate) struct Stored {
 
 impl Db {
     pub(crate) async fn open(path: &Path) -> Result<Db, JournalError> {
+        Self::open_inner(path, true).await?.ok_or_else(|| {
+            JournalError::Corrupt("journal schema missing after creation".to_owned())
+        })
+    }
+
+    pub(crate) async fn open_existing(path: &Path) -> Result<Option<Db>, JournalError> {
+        Self::open_inner(path, false).await
+    }
+
+    async fn open_inner(path: &Path, create_schema: bool) -> Result<Option<Db>, JournalError> {
         let name = utf8(path)?;
         let database = turso::Builder::new_local(name).build().await?;
         let conn = connection(&database)?;
@@ -47,9 +57,12 @@ impl Db {
         };
         drop(tables);
         if present < TABLES {
+            if !create_schema {
+                return Ok(None);
+            }
             conn.execute_batch(SCHEMA).await?;
         }
-        Ok(Db { database, conn })
+        Ok(Some(Db { database, conn }))
     }
 
     pub(crate) fn connect(&self) -> Result<Db, JournalError> {
@@ -268,6 +281,23 @@ impl Db {
             None => Ok(None),
         }
     }
+
+    pub(crate) async fn find_event<T>(
+        &mut self,
+        run: i64,
+        task_id: &str,
+        kind: &str,
+        mut pick: impl FnMut(&Value) -> Option<T>,
+    ) -> Result<Option<T>, JournalError> {
+        let mut rows = self.conn.query(SELECT_EVENTS, (run, task_id, kind)).await?;
+        while let Some(row) = rows.next().await? {
+            let payload = serde_json::from_str::<Value>(&row.get::<String>(0)?)?;
+            if let Some(found) = pick(&payload) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl fmt::Debug for Db {
@@ -373,6 +403,11 @@ const SELECT_FIRST_EVENT: &str = "SELECT payload FROM records \
     WHERE run_id = ?1 AND task_id = ?2 AND kind = 'event' \
     AND json_extract(payload, '$.kind') = ?3 \
     ORDER BY seq LIMIT 1";
+
+const SELECT_EVENTS: &str = "SELECT payload FROM records \
+    WHERE run_id = ?1 AND task_id = ?2 AND kind = 'event' \
+    AND json_extract(payload, '$.kind') = ?3 \
+    ORDER BY seq";
 
 fn run_row(row: &turso::Row) -> Result<RunRow, JournalError> {
     Ok(RunRow {

@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::{Future, poll_fn};
+use std::io;
+use std::ops::{Deref, DerefMut};
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
@@ -20,9 +22,8 @@ use runvil::{
 };
 use serde_json::Value;
 use tokio::runtime::Handle;
-use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::{OnceCell, watch};
-use tokio::task::{unconstrained, yield_now};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify, OnceCell, watch};
+use tokio::task::unconstrained;
 use tokio::time::{Instant, Sleep, sleep};
 
 use crate::answer;
@@ -33,6 +34,7 @@ use crate::journal::Launch;
 use crate::packs;
 use crate::recorder::JournalRecorder;
 use crate::timer::JournalTimer;
+use crate::vfs;
 
 /// Handle for recording or replaying a single run.
 #[derive(Clone)]
@@ -117,7 +119,7 @@ impl Session {
     }
 
     pub(crate) fn new(
-        db: Arc<AsyncMutex<Db>>,
+        db: Arc<DbLock>,
         lock: LockFile,
         launch: Launch,
         resumed: Option<Resumed>,
@@ -182,6 +184,7 @@ impl Session {
             cursor: 0,
             total,
             stops: stops.len(),
+            armed: false,
             diverged: false,
         });
         let bound = OnceCell::new_with(launch.model.is_some().then_some(()));
@@ -198,6 +201,7 @@ impl Session {
                 progress,
                 state: Mutex::new(State {
                     run,
+                    begun: false,
                     started_at,
                     next_seq: u64::try_from(total).unwrap_or(u64::MAX),
                     old,
@@ -213,7 +217,7 @@ impl Session {
                     rounds: HashMap::new(),
                     calls: Vec::new(),
                     timers: Vec::new(),
-                    renders: HashMap::new(),
+                    renders: Vec::new(),
                     stash: HashMap::new(),
                     control: None,
                 }),
@@ -240,8 +244,71 @@ pub(crate) struct Resumed {
     pub(crate) stops: Vec<StopAt>,
 }
 
+#[derive(Debug)]
+pub(crate) struct DbLock {
+    mutex: AsyncMutex<Db>,
+    released: Notify,
+}
+
+struct NotifyOnDrop<'a>(&'a Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+pub(crate) struct DbGuard<'a> {
+    guard: AsyncMutexGuard<'a, Db>,
+    _notify: NotifyOnDrop<'a>,
+}
+
+impl Deref for DbGuard<'_> {
+    type Target = Db;
+
+    fn deref(&self) -> &Db {
+        &self.guard
+    }
+}
+
+impl DerefMut for DbGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Db {
+        &mut self.guard
+    }
+}
+
+impl DbLock {
+    pub(crate) fn new(db: Db) -> Self {
+        DbLock {
+            mutex: AsyncMutex::new(db),
+            released: Notify::new(),
+        }
+    }
+
+    pub(crate) async fn lock(&self) -> DbGuard<'_> {
+        DbGuard {
+            guard: self.mutex.lock().await,
+            _notify: NotifyOnDrop(&self.released),
+        }
+    }
+
+    pub(crate) async fn lock_unfair(&self) -> DbGuard<'_> {
+        loop {
+            let mut notified = pin!(self.released.notified());
+            notified.as_mut().enable();
+            if let Ok(guard) = self.mutex.try_lock() {
+                return DbGuard {
+                    guard,
+                    _notify: NotifyOnDrop(&self.released),
+                };
+            }
+            notified.await;
+        }
+    }
+}
+
 pub(crate) struct Shared {
-    pub(crate) db: Arc<AsyncMutex<Db>>,
+    pub(crate) db: Arc<DbLock>,
     pub(crate) launch: Launch,
     lock: LockFile,
     owned: Mutex<Option<Owned>>,
@@ -290,7 +357,13 @@ impl Shared {
     }
 
     pub(crate) fn started_at(&self) -> Option<Timestamp> {
-        self.state().started_at
+        let state = self.state();
+        let started = state.started_at?;
+        if state.begun && state.cursor >= state.old.len() && state.stops.is_empty() {
+            None
+        } else {
+            Some(started)
+        }
     }
 
     pub(crate) fn claim(&self) -> bool {
@@ -305,7 +378,7 @@ impl Shared {
         if !controlled && (read > 0 || !self.stops.is_empty()) {
             return Err(JournalError::Unbound);
         }
-        let file = own(&self.lock)?;
+        let file = own(self.lock.clone()).await?;
         let mut db = self.db.lock().await;
         if let Some(run) = run {
             let row = db.run(run).await?;
@@ -328,11 +401,15 @@ impl Shared {
     }
 
     pub(crate) fn refuse(&self) {
+        let owned = self.owned().take();
+        drop(owned);
         self.progress
             .send_modify(|progress| progress.diverged = true);
     }
 
     pub(crate) fn leave(&self) {
+        let owned = self.owned().take();
+        drop(owned);
         self.progress.send_if_modified(|progress| {
             let unsettled = !progress.settled();
             progress.diverged |= unsettled;
@@ -344,6 +421,7 @@ impl Shared {
         let replaying = {
             let mut state = self.state();
             state.run = Some(run.get());
+            state.begun = true;
             state.deliver();
             state.cursor < state.old.len() || !state.stops.is_empty()
         };
@@ -359,22 +437,26 @@ impl Shared {
         Ok(())
     }
 
+    pub(crate) fn arm_stall(&self) {
+        self.progress.send_if_modified(|progress| {
+            let first = !progress.armed;
+            progress.armed = true;
+            first
+        });
+    }
+
     pub(crate) async fn bind(&self, model: &ModelId) {
         if model.server() != ModelId::GATEWAY {
             return;
         }
-        self.bound
-            .get_or_init(|| async {
-                let run = self.state().run;
-                if let Some(run) = run {
-                    let mut db = loop {
-                        if let Ok(db) = self.db.try_lock() {
-                            break db;
-                        }
-                        yield_now().await;
-                    };
-                    let _ = db.bind(run, model.name()).await;
-                }
+        let _ = self
+            .bound
+            .get_or_try_init(|| async {
+                let Some(run) = self.state().run else {
+                    return Err(());
+                };
+                let mut db = self.db.lock_unfair().await;
+                db.bind(run, model.name()).await.map_err(|_| ())
             })
             .await;
     }
@@ -517,10 +599,21 @@ impl Shared {
     pub(crate) fn claim_render(&self, entry: &str, pack: &Value) -> Rendered {
         let mut state = self.state();
         let state = &mut *state;
-        let Some(pending) = state.renders.get_mut(entry) else {
+        let pack_key = pack.to_string();
+        let index = state
+            .renders
+            .iter()
+            .position(|(name, pending)| {
+                name == entry
+                    && pending.calls.get(&pack_key).copied().unwrap_or_default()
+                        < expected_render_calls(&pending.offered, pack)
+            })
+            .or_else(|| state.renders.iter().position(|(name, _)| name == entry));
+        let Some(index) = index else {
             return Rendered::Live;
         };
-        let call = pending.calls.entry(pack.to_string()).or_default();
+        let pending = &mut state.renders[index].1;
+        let call = pending.calls.entry(pack_key).or_default();
         let nth = *call;
         *call += 1;
         let set = pending
@@ -630,6 +723,7 @@ impl Shared {
         }
         if state.stops.first() == Some(&stop) {
             state.stops.remove(0);
+            state.deliver();
             let stops = state.stops.len();
             self.progress.send_modify(|progress| progress.stops = stops);
             return Ok(false);
@@ -741,6 +835,7 @@ pub(crate) struct LockFile {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Holder {
+    #[cfg(unix)]
     File(u64, u64),
     Memory(u64),
 }
@@ -758,7 +853,60 @@ impl Drop for Owned {
     }
 }
 
-pub(crate) fn own(lock: &LockFile) -> Result<Owned, JournalError> {
+struct OwnSlot {
+    canceled: bool,
+    result: Option<Result<Owned, JournalError>>,
+}
+
+struct CancelOwn {
+    slot: Arc<Mutex<OwnSlot>>,
+    armed: bool,
+}
+
+impl Drop for CancelOwn {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.canceled = true;
+            slot.result = None;
+        }
+    }
+}
+
+pub(crate) async fn own(lock: LockFile) -> Result<Owned, JournalError> {
+    let Ok(runtime) = Handle::try_current() else {
+        return own_blocking(&lock);
+    };
+    let slot = Arc::new(Mutex::new(OwnSlot {
+        canceled: false,
+        result: None,
+    }));
+    let mut cancel = CancelOwn {
+        slot: Arc::clone(&slot),
+        armed: true,
+    };
+    let worker = Arc::clone(&slot);
+    runtime
+        .spawn_blocking(move || {
+            let mut slot = worker.lock().unwrap_or_else(PoisonError::into_inner);
+            if !slot.canceled {
+                slot.result = Some(own_blocking(&lock));
+            }
+        })
+        .await
+        .map_err(|source| JournalError::Io {
+            context: String::from("lock journal"),
+            source: io::Error::other(source),
+        })?;
+    cancel.armed = false;
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .result
+        .take()
+        .unwrap_or(Err(JournalError::InUse))
+}
+
+fn own_blocking(lock: &LockFile) -> Result<Owned, JournalError> {
     let file = lock.path.as_deref().map(locked).transpose()?;
     if let Some(id) = lock.id {
         let mut held = claimed();
@@ -806,6 +954,7 @@ struct Progress {
     cursor: usize,
     total: usize,
     stops: usize,
+    armed: bool,
     diverged: bool,
 }
 
@@ -817,6 +966,7 @@ impl Progress {
 
 struct State {
     run: Option<i64>,
+    begun: bool,
     started_at: Option<Timestamp>,
     old: Vec<Stored>,
     answers: HashMap<Key, usize>,
@@ -832,7 +982,7 @@ struct State {
     rounds: HashMap<u64, Key>,
     calls: Vec<(Value, Key)>,
     timers: Vec<(u64, Key)>,
-    renders: HashMap<String, Render>,
+    renders: Vec<(String, Render)>,
     stash: HashMap<Key, Value>,
     control: Option<RunControl>,
 }
@@ -868,14 +1018,14 @@ impl State {
         } else if let Some(render) = payload.get("Render")
             && let Some(entry) = render.get("entry").and_then(Value::as_str)
         {
-            self.renders.insert(
+            self.renders.push((
                 entry.to_owned(),
                 Render {
                     key: key.clone(),
                     offered: render.get("offered").cloned().unwrap_or_default(),
                     calls: HashMap::new(),
                 },
-            );
+            ));
         }
     }
 
@@ -883,7 +1033,7 @@ impl State {
         self.rounds.retain(|_, pending| pending != key);
         self.calls.retain(|(_, pending)| pending != key);
         self.timers.retain(|(_, pending)| pending != key);
-        self.renders.retain(|_, pending| pending.key != *key);
+        self.renders.retain(|(_, pending)| pending.key != *key);
     }
 
     fn claim(&self, key: Option<Key>) -> Claim {
@@ -908,6 +1058,13 @@ impl State {
         let Some(control) = &self.control else {
             return;
         };
+        if self
+            .stops
+            .first()
+            .is_some_and(|stop| usize::try_from(stop.after).is_ok_and(|after| after <= self.cursor))
+        {
+            return;
+        }
         while let Some(&(at, release)) = self.releases.get(self.sent)
             && self.cursor >= release
         {
@@ -924,16 +1081,6 @@ const SHOWN: usize = 200;
 
 const DROPPED: &str = "Dropped";
 
-const READS: [&str; 7] = [
-    "Read",
-    "ReadNumbered",
-    "ReadRange",
-    "Glob",
-    "Exists",
-    "Stat",
-    "List",
-];
-
 const REPLAY_STALL: Duration = Duration::from_secs(30);
 
 const NO_RUNTIME: &str = "a replay needs a Tokio runtime with its timer to bound its stalls";
@@ -946,7 +1093,7 @@ async fn watch_replay(
     mut stall: Pin<Box<Sleep>>,
 ) {
     if progress
-        .wait_for(|progress| progress.cursor > 0 || progress.settled())
+        .wait_for(|progress| progress.armed || progress.cursor > 0 || progress.settled())
         .await
         .is_err()
     {
@@ -1025,11 +1172,23 @@ fn render(record: &Record) -> String {
 }
 
 fn reads(effect: &Value) -> bool {
-    effect
-        .pointer("/Vfs/op")
-        .and_then(Value::as_object)
-        .and_then(|op| op.keys().next())
-        .is_some_and(|kind| READS.contains(&kind.as_str()))
+    effect.pointer("/Vfs/op").is_some_and(vfs::is_read)
+}
+
+fn expected_render_calls(offered: &Value, pack: &Value) -> usize {
+    offered
+        .as_array()
+        .and_then(|offered| offered.iter().find(|sets| sets.get("pack") == Some(pack)))
+        .map_or(0, |sets| {
+            ["static_set", "dynamic_set"]
+                .into_iter()
+                .filter(|set| {
+                    sets.get(*set)
+                        .and_then(Value::as_array)
+                        .is_some_and(|tools| !tools.is_empty())
+                })
+                .count()
+        })
 }
 
 fn effects(count: u32) -> String {
@@ -1042,27 +1201,32 @@ fn effects(count: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::fs;
     use std::future::{Future, poll_fn};
     use std::path::Path;
     use std::pin::pin;
+    use std::process;
     use std::sync::Arc;
-    use std::task::Poll;
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
+    use runvil::harness::{
+        MemoryRecorder, OfflineBroker, Record, RecordKind, RunId, StopAt, StopCheck, Timer,
+    };
     use runvil::model::ModelId;
+    use runvil::{BoxFuture, Harness, Host, RunControl, RunSeed, RunSetup, Timestamp};
     use serde_json::{Map, Value, json};
-    use tokio::sync::Mutex as AsyncMutex;
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
 
-    use super::{LockFile, Session, reads};
-    use crate::db::Db;
+    use super::{DbLock, Holder, LockFile, Rendered, Resumed, Session, own, reads};
+    use crate::db::{Db, Stored};
     use crate::journal::Launch;
+    use crate::timer::JournalTimer;
 
     #[tokio::test]
     async fn a_binding_round_never_waits_in_line_for_the_journal_ahead_of_the_loop() {
-        let db = Arc::new(AsyncMutex::new(
-            Db::open(Path::new(":memory:")).await.unwrap(),
-        ));
+        let db = Arc::new(DbLock::new(Db::open(Path::new(":memory:")).await.unwrap()));
         let session = Session::new(
             Arc::clone(&db),
             LockFile {
@@ -1093,6 +1257,105 @@ mod tests {
         let appended = timeout(Duration::from_secs(1), appending).await;
 
         assert_eq!((first, appended), ((true, true), Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_record_replay_with_a_stop_stalls_once_armed() {
+        let db = Arc::new(DbLock::new(Db::open(Path::new(":memory:")).await.unwrap()));
+        let stop = StopAt {
+            after: 0,
+            check: 1,
+            at: StopCheck::BeforeStep,
+            reached: 0,
+        };
+        let session = Session::new(
+            db,
+            LockFile {
+                path: None,
+                id: None,
+            },
+            Launch {
+                prompt: "desk.md".to_owned(),
+                args: "{}".to_owned(),
+                model: None,
+            },
+            Some(Resumed {
+                run: 1,
+                started_at: Timestamp::from_unix_millis(0),
+                seed: RunSeed::from_bytes([0; 32]),
+                records: Vec::new(),
+                stops: Vec::from([stop]),
+            }),
+        );
+        session.shared.state().control = Some(test_control());
+        session.shared.begin(RunId::from_raw(1)).unwrap();
+        session.shared.arm_stall();
+        sleep(Duration::from_secs(31)).await;
+
+        assert_eq!(
+            (
+                session.shared.diverged(),
+                session.shared.state().divergence.clone(),
+            ),
+            (
+                true,
+                Some(
+                    "replay stalled after the journal's 0 records of run 1, before its stop at \
+                     check 1 before_step after record 0: it made no progress for 30 s"
+                        .to_owned()
+                ),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inbox_message_at_record_zero_waits_for_a_stop_at_record_zero() {
+        let db = Arc::new(DbLock::new(Db::open(Path::new(":memory:")).await.unwrap()));
+        let stop = StopAt {
+            after: 0,
+            check: 1,
+            at: StopCheck::BeforeStep,
+            reached: 0,
+        };
+        let session = Session::new(
+            db,
+            LockFile {
+                path: None,
+                id: None,
+            },
+            Launch {
+                prompt: "desk.md".to_owned(),
+                args: "{}".to_owned(),
+                model: None,
+            },
+            Some(Resumed {
+                run: 1,
+                started_at: Timestamp::from_unix_millis(0),
+                seed: RunSeed::from_bytes([0; 32]),
+                records: Vec::from([Stored {
+                    record: Record {
+                        task_id: "0".to_owned(),
+                        task_seq: 0,
+                        kind: RecordKind::Event,
+                        effect_id: None,
+                        payload: json!({
+                            "kind": "inbox_message",
+                            "text": "hello",
+                        }),
+                    },
+                    answer: None,
+                }]),
+                stops: Vec::from([stop]),
+            }),
+        );
+        session.shared.state().control = Some(test_control());
+        session.shared.begin(RunId::from_raw(1)).unwrap();
+        let before_stop = session.shared.state().sent;
+        let live = session.shared.stopped(stop);
+        let after_stop = session.shared.state().sent;
+        session.shared.leave();
+
+        assert_eq!((before_stop, live, after_stop), (0, Ok(false), 1));
     }
 
     #[test]
@@ -1134,5 +1397,243 @@ mod tests {
                 "ReadRange"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_renders_for_same_entry_do_not_overwrite_each_other() {
+        let db = Arc::new(DbLock::new(Db::open(Path::new(":memory:")).await.unwrap()));
+        let pack = json!("pack_a");
+        let offered = json!([{
+            "pack": pack,
+            "static_set": [{ "name": "t" }],
+            "dynamic_set": []
+        }]);
+        let ask = |task_id: &str| Stored {
+            record: Record {
+                kind: RecordKind::Effect,
+                task_id: String::from(task_id),
+                task_seq: 1,
+                effect_id: Some(1),
+                payload: json!({
+                    "Render": {
+                        "entry": "sub.md",
+                        "offered": offered
+                    }
+                }),
+            },
+            answer: None,
+        };
+        let answer = |task_id: &str, tool: &str| Stored {
+            record: Record {
+                kind: RecordKind::Answer,
+                task_id: String::from(task_id),
+                task_seq: 1,
+                effect_id: Some(1),
+                payload: json!({
+                    "Render": [{
+                        "pack": pack,
+                        "static_set": [{
+                            "name": tool,
+                            "description": "tool",
+                            "input_schema": { "type": "object" }
+                        }],
+                        "dynamic_set": []
+                    }]
+                }),
+            },
+            answer: None,
+        };
+        let session = Session::new(
+            db,
+            LockFile {
+                path: None,
+                id: None,
+            },
+            Launch {
+                prompt: String::from("desk.md"),
+                args: String::from("{}"),
+                model: None,
+            },
+            Some(Resumed {
+                run: 1,
+                started_at: Timestamp::from_unix_millis(0),
+                seed: RunSeed::from_bytes([0; 32]),
+                records: Vec::from([
+                    ask("task_a"),
+                    ask("task_b"),
+                    answer("task_a", "tool_a"),
+                    answer("task_b", "tool_b"),
+                ]),
+                stops: Vec::new(),
+            }),
+        );
+        {
+            let mut state = session.shared.state();
+            let ask_a = state.old[0].record.payload.clone();
+            let ask_b = state.old[1].record.payload.clone();
+            state.note(&(String::from("task_a"), 1), &ask_a);
+            state.note(&(String::from("task_b"), 1), &ask_b);
+        }
+
+        let first = match session.shared.claim_render("sub.md", &pack) {
+            Rendered::Stored { turn, tools } => (
+                turn,
+                tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>(),
+            ),
+            _ => panic!("expected first render to match stored tools"),
+        };
+        let second = match session.shared.claim_render("sub.md", &pack) {
+            Rendered::Stored { turn, tools } => (
+                turn,
+                tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>(),
+            ),
+            _ => panic!("expected second render to match stored tools"),
+        };
+
+        assert_eq!(first, (2, Vec::from([String::from("tool_a")])));
+        assert_eq!(second, (3, Vec::from([String::from("tool_b")])));
+    }
+
+    #[tokio::test]
+    async fn resumed_timer_returns_started_at_until_live() {
+        let db = Arc::new(DbLock::new(
+            Db::open(Path::new(":memory:"))
+                .await
+                .expect("in-memory db opens"),
+        ));
+        let recorded = Timestamp::from_unix_millis(1_000);
+        let live = Timestamp::from_unix_millis(9_000);
+        let session = Session::new(
+            db,
+            LockFile {
+                path: None,
+                id: None,
+            },
+            Launch {
+                prompt: String::from("desk.md"),
+                args: String::from("{}"),
+                model: None,
+            },
+            Some(Resumed {
+                run: 1,
+                started_at: recorded,
+                seed: RunSeed::from_bytes([0; 32]),
+                records: Vec::new(),
+                stops: Vec::new(),
+            }),
+        );
+        let timer = JournalTimer::new(Arc::clone(&session.shared), Arc::new(FixedTimer(live)));
+
+        let before_begin = timer.now();
+        session
+            .shared
+            .begin(RunId::from_raw(1))
+            .expect("zero-record resume begins");
+        let after_begin = timer.now();
+
+        assert_eq!((before_begin, after_begin), (recorded, live));
+    }
+
+    #[tokio::test]
+    async fn bind_retries_after_an_earlier_attempt_could_not_persist() {
+        let mut db = Db::open(Path::new(":memory:"))
+            .await
+            .expect("in-memory db opens");
+        let launch = Launch {
+            prompt: String::from("desk.md"),
+            args: String::from("{}"),
+            model: None,
+        };
+        let run = db
+            .begin(
+                &launch,
+                RunSeed::from_bytes([0; 32]),
+                Timestamp::from_unix_millis(1_000),
+            )
+            .await
+            .expect("run inserts");
+        let db = Arc::new(DbLock::new(db));
+        let session = Session::new(
+            Arc::clone(&db),
+            LockFile {
+                path: None,
+                id: None,
+            },
+            launch,
+            None,
+        );
+        let model = ModelId::new(ModelId::GATEWAY, "gpt-5").expect("gateway model id");
+
+        session.shared.bind(&model).await;
+        session
+            .shared
+            .begin(RunId::from_raw(run))
+            .expect("run begins");
+        session.shared.bind(&model).await;
+
+        let stored = db
+            .lock()
+            .await
+            .run(run)
+            .await
+            .expect("run reloads")
+            .launch
+            .model;
+        assert_eq!(stored, Some(String::from("gpt-5")));
+    }
+
+    #[tokio::test]
+    async fn dropping_an_in_flight_own_releases_the_lock_before_returning() {
+        let path = env::temp_dir().join(format!("run-journal-cancel-own-{}.db-lck", process::id()));
+        let _ = fs::remove_file(&path);
+        let lock = LockFile {
+            path: Some(path.clone()),
+            id: Some(Holder::Memory(u64::MAX)),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..32 {
+            let mut acquiring = Box::pin(own(lock.clone()));
+            let _ = acquiring.as_mut().poll(&mut cx);
+            drop(acquiring);
+            let held = own(lock.clone())
+                .await
+                .expect("lock is free after dropping own");
+            drop(held);
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    struct FixedTimer(Timestamp);
+
+    impl Timer for FixedTimer {
+        fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+
+        fn now(&self) -> Timestamp {
+            self.0
+        }
+    }
+
+    struct StubTimer;
+
+    impl Timer for StubTimer {
+        fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+    }
+
+    fn test_control() -> RunControl {
+        let host = Host::builder(Arc::new(|_: &str| {
+            Ok("---\nname: stub\ndescription: stub\nrunvil: 0\n---\n\n## Only\n\n```lua\nreturn ''\n```\n".to_owned())
+        }))
+        .build();
+        let prompt = host.parse("stub").unwrap();
+        Harness::new(
+            host,
+            prompt,
+            RunSetup::new(MemoryRecorder::new(), OfflineBroker, StubTimer),
+        )
+        .control()
     }
 }

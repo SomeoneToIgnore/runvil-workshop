@@ -88,7 +88,7 @@ fn watched(refuse: bool) -> (Conversation, Arc<Watching>, Arc<dyn RunRecorder>) 
         held_at_append: Mutex::new(Vec::new()),
         refuse,
     });
-    let tee = conversation.recorder(Arc::clone(&inner));
+    let tee = conversation.recorder(Arc::clone(&inner), || false);
     (conversation, inner, tee)
 }
 
@@ -172,7 +172,7 @@ async fn begin_run_hands_the_meta_on_unchanged_and_notes_the_run() {
 async fn each_stop_reaches_the_inner_recorder() {
     let conversation = Conversations::new().open("echo");
     let inner = Arc::new(MemoryRecorder::new());
-    let tee = conversation.recorder(inner.clone());
+    let tee = conversation.recorder(inner.clone(), || false);
     let run = tee.begin_run(meta()).await.unwrap();
     let stop = StopAt {
         after: 3,

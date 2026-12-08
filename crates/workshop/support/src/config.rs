@@ -202,7 +202,7 @@ pub struct AgentsConfig {
     /// Real directories every agent run sees, read-only, each at its `at`
     /// path; a mount nests under a shallower one whatever their order. A
     /// model that reads a mounted file sends its text to the model's
-    /// provider, writes it into the run log, and can pass it
+    /// provider, writes it into the journal, and can pass it
     /// to any tool the run holds, web fetch included.
     pub mounts: Vec<MountConfig>,
 }

@@ -8,7 +8,7 @@ import { getServiceOrNull } from "@workshop/platform/service-registry";
 import { SPEECH_CAPTURE } from "../../services/speech-capture";
 import type { IDisposable } from "@workshop/platform/lifecycle";
 import { STT_STATUS } from "../../services/stt-status";
-import { openChats, revealChatOf } from "./agent-commands";
+import { closeDuplicateChatOf, openChats } from "./agent-commands";
 import { AgentPanel } from "./agent-panel";
 import { markdownReady } from "./markdown-render";
 
@@ -41,7 +41,7 @@ export async function register(): Promise<IDisposable> {
         getServiceOrNull(STT_STATUS) ?? undefined,
         getServiceOrNull(MODEL_SERVICE) ?? undefined,
         getServiceOrNull(SPEECH_CAPTURE) ?? undefined,
-        revealChatOf,
+        closeDuplicateChatOf,
         openChats,
       ),
   );

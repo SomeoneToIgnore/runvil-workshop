@@ -344,6 +344,7 @@ function makeWire() {
     delta: new Emitter(),
     error: new Emitter(),
     reattachRefused: new Emitter(),
+    discarded: new Emitter(),
     discardRefused: new Emitter(),
     disconnect: new Emitter(),
   };
@@ -355,8 +356,10 @@ function makeWire() {
     onDelta: emitters.delta.event,
     onError: emitters.error.event,
     onReattachRefused: emitters.reattachRefused.event,
+    onDiscarded: emitters.discarded.event,
     onDiscardRefused: emitters.discardRefused.event,
     onDisconnect: emitters.disconnect.event,
+    reattaching: false,
     responses: [],
     launch() {
       return true;

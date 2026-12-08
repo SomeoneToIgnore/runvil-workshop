@@ -43,8 +43,10 @@ function headerButton(label: string, icon: string, onPress: (button: HTMLButtonE
   return button;
 }
 
-function historyButton(): HTMLButtonElement {
-  const button = headerButton("Chat History", ICON_HISTORY, (pressed) => showChatHistory(pressed));
+function historyButton(activePanel: () => DockviewGroupPanel["activePanel"]): HTMLButtonElement {
+  const button = headerButton("Chat History", ICON_HISTORY, (pressed) =>
+    showChatHistory(pressed, activePanel()),
+  );
   const shortcut = KeybindingsRegistry.lookupKeybinding("composer.showComposerHistory")?.getLabel();
   if (shortcut !== undefined) {
     button.title = `Chat History (${shortcut})`;
@@ -68,7 +70,7 @@ class AgentPaneHeader implements IHeaderActionsRenderer {
     this.element.className = "ws-pane-header";
     this.element.append(
       headerButton("New Agent", ICON_ADD, () => run("workbench.action.chat.newTab")),
-      historyButton(),
+      historyButton(() => this.group.activePanel),
       headerButton("More Actions...", ICON_ELLIPSIS, (button) => this.openMenu(button)),
       headerButton("Close", ICON_CLOSE, () => run("workbench.action.toggleAuxiliaryBar")),
     );

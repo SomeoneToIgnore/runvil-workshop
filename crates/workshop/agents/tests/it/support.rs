@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_gateway_client::TokioTimer;
-use runvil::harness::{FindTextPrompt, MemoryRecorder, OfflineBroker, RunId};
+use runvil::harness::{
+    FindTextPrompt, IntoShared, MemoryRecorder, OfflineBroker, RunId, RunRecorder,
+};
 use runvil::{Error, Harness, Host, RunSetup};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -59,8 +61,17 @@ impl ConversationFixture {
     }
 
     pub(crate) fn run_for(&self, source: String) -> (Arc<Host>, RunSetup) {
+        self.run_for_with(source, Arc::clone(&self.recorder), || false)
+    }
+
+    pub(crate) fn run_for_with(
+        &self,
+        source: String,
+        recorder: impl IntoShared<dyn RunRecorder>,
+        replaying: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> (Arc<Host>, RunSetup) {
         let host = Host::builder(FindTextPrompt::new(AGENT, source)).build();
-        let tee = self.conversation.recorder(Arc::clone(&self.recorder));
+        let tee = self.conversation.recorder(recorder, replaying);
         let setup = RunSetup::new(tee, OfflineBroker, TokioTimer).has_user(true);
         (host, setup)
     }

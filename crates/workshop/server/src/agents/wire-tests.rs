@@ -415,6 +415,7 @@ fn the_shared_fixture_pins_exactly_the_agreed_case_list() {
             "close",
             "discard",
             "discard_refused",
+            "discarded",
             "input_response",
             "launch",
             "list",
@@ -443,6 +444,8 @@ fn server_to_client_agent_frames_match_the_shared_fixture() {
         wire(&AgentSessionFrame::new("a1b2", "chat")),
         fixture["agent_session"]
     );
+    let discarded = DiscardedFrame::new("c3d4".to_owned());
+    assert_eq!(wire(&discarded), fixture["discarded"]);
     let refused = DiscardRefusedFrame::new(
         "c3d4".to_owned(),
         "the conversation is open in a chat tab; close that tab to delete it".to_owned(),

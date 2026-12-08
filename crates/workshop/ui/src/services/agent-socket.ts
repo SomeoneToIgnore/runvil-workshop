@@ -108,6 +108,9 @@ export class AgentSocket extends Disposable {
   /** Fires for every server error frame but the one that refuses a reattach's `resume`, message as sent. */
   readonly onError: Event<string> = this._onError.event;
 
+  private readonly _onDiscarded = this._register(new Emitter<string>());
+  readonly onDiscarded: Event<string> = this._onDiscarded.event;
+
   private readonly _onDiscardRefused = this._register(
     new Emitter<{ readonly session: string; readonly message: string; readonly released: boolean }>(),
   );
@@ -116,7 +119,7 @@ export class AgentSocket extends Disposable {
 
   private connections = 0;
 
-  private reattaching = false;
+  private reattachPending = false;
 
   private ended = false;
 
@@ -164,9 +167,9 @@ export class AgentSocket extends Disposable {
       // acknowledged session unless its run ended, a refusal or
       // `session_ended` released it, or `forget` ended it. The replay from
       // index zero that follows is deduplicated by the event cursor.
-      this.reattaching = false;
+      this.reattachPending = false;
       if (this.acknowledged && !this.ended) {
-        this.reattaching = true;
+        this.reattachPending = true;
         this.sendFrame({
           type: "resume",
           session: this.acknowledged.session,
@@ -210,16 +213,16 @@ export class AgentSocket extends Disposable {
    * and it is answered as a reattach.
    */
   resume(session: string): boolean {
-    const renewing = this.ended && this.acknowledged?.session === session;
-    if (renewing) {
+    const sent = this.sendFrame({ type: "resume", session } satisfies ResumeFrame);
+    if (!sent) {
+      return false;
+    }
+    if (this.ended && this.acknowledged?.session === session) {
       this.ended = false;
       this.nextIndex = 0;
+      this.reattachPending = true;
     }
-    const sent = this.sendFrame({ type: "resume", session } satisfies ResumeFrame);
-    if (renewing) {
-      this.reattaching = sent;
-    }
-    return sent;
+    return true;
   }
 
   /**
@@ -229,7 +232,7 @@ export class AgentSocket extends Disposable {
    */
   respond(text: string): boolean {
     return (
-      !this.reattaching &&
+      !this.reattachPending &&
       this.sendFrame({ type: "input_response", text } satisfies InputResponseFrame)
     );
   }
@@ -241,7 +244,7 @@ export class AgentSocket extends Disposable {
    * waits for its answer.
    */
   cancelTurn(): boolean {
-    return !this.reattaching && this.sendFrame({ type: "cancel" } satisfies AgentCancelFrame);
+    return !this.reattachPending && this.sendFrame({ type: "cancel" } satisfies AgentCancelFrame);
   }
 
   /**
@@ -272,6 +275,10 @@ export class AgentSocket extends Disposable {
 
   get connection(): number {
     return this.connections;
+  }
+
+  get reattaching(): boolean {
+    return this.reattachPending;
   }
 
   /** Sends one JSON frame; false when the socket is down or the send threw. */
@@ -321,7 +328,7 @@ export class AgentSocket extends Disposable {
           this.nextIndex = 0;
         }
         this.ended = false;
-        this.reattaching = false;
+        this.reattachPending = false;
         this.acknowledged = frame;
         this._onSession.fire(frame);
         return;
@@ -341,8 +348,8 @@ export class AgentSocket extends Disposable {
         this._onDelta.fire(frame);
         return;
       case "error":
-        if (this.reattaching) {
-          this.reattaching = false;
+        if (this.reattachPending) {
+          this.reattachPending = false;
           if (!this.ended) {
             this.ended = true;
             this._onReattachRefused.fire(frame.message);
@@ -353,10 +360,13 @@ export class AgentSocket extends Disposable {
         return;
       case "session_ended":
         if (frame.session === this.acknowledged?.session) {
-          this.reattaching = false;
+          this.reattachPending = false;
           this.ended = true;
           this._onReattachRefused.fire(frame.message);
         }
+        return;
+      case "discarded":
+        this._onDiscarded.fire(frame.session);
         return;
       case "discard_refused":
         if (frame.released && frame.session === this.acknowledged?.session) {

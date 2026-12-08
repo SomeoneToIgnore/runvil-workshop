@@ -644,6 +644,12 @@ async fn a_discard_deletes_a_conversation_no_other_tab_holds_and_every_socket_ge
     picker
         .send_json(&json!({ "type": "discard", "session": gone }))
         .await;
+    assert_eq!(
+        picker
+            .recv_until(Duration::from_secs(10), |frame| frame["type"] != "agents")
+            .await,
+        json!({ "type": "discarded", "session": gone })
+    );
     let listed = json!([{ "session": held, "agent": "echo", "title": "ping" }]);
     for socket in [&mut picker, &mut closed, &mut open] {
         let pushed = socket
@@ -657,6 +663,11 @@ async fn a_discard_deletes_a_conversation_no_other_tab_holds_and_every_socket_ge
 
     open.send_json(&json!({ "type": "discard", "session": held }))
         .await;
+    assert_eq!(
+        open.recv_until(Duration::from_secs(10), |frame| frame["type"] != "agents")
+            .await,
+        json!({ "type": "discarded", "session": held })
+    );
     let pushed = open
         .recv_until(Duration::from_secs(10), |frame| {
             frame["type"] == "agents" && frame["resumable"] == json!([])
@@ -699,14 +710,19 @@ async fn a_delete_of_a_sockets_own_chat_refused_after_its_run_stopped_lets_the_c
         })
         .await;
     std::fs::set_permissions(&journals, writable).expect("the journal directory turns writable");
-    open.recv_until(Duration::from_secs(10), |frame| frame["type"] == "agents")
+    let list = open
+        .recv_until(Duration::from_secs(10), |frame| frame["type"] == "agents")
         .await;
+    let still_resumable = list["resumable"]
+        .as_array()
+        .is_some_and(|listed| listed.iter().any(|entry| entry["session"] == held));
     let relaunched = launch_echo(&mut open).await;
 
     assert_eq!(
         (
             refused,
             journal_ids(&journals).contains(&held),
+            still_resumable,
             relaunched != held
         ),
         (
@@ -717,6 +733,55 @@ async fn a_delete_of_a_sockets_own_chat_refused_after_its_run_stopped_lets_the_c
                 "released": true,
             }),
             true,
+            true,
+            true
+        )
+    );
+    open.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_delete_of_a_naturally_ended_chat_still_frees_the_socket() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (base, dir, state) = spawn_agent_server().await;
+    let journals = dir.path().join("harness").join("conversations");
+    let mut open = connect(&base).await;
+    let held = launch_echo(&mut open).await;
+    next_wait(&mut open).await;
+    answer(&mut open, "quit").await;
+    open.recv_until(Duration::from_secs(10), |frame| {
+        frame["type"] == "agent_event" && frame["event"]["kind"] == "run_ended"
+    })
+    .await;
+    left_the_registry(&state, &held).await;
+
+    let writable = std::fs::metadata(&journals)
+        .expect("the journal directory exists")
+        .permissions();
+    std::fs::set_permissions(&journals, std::fs::Permissions::from_mode(0o555))
+        .expect("the journal directory turns read-only");
+
+    open.send_json(&json!({ "type": "discard", "session": held }))
+        .await;
+    let refused = open
+        .recv_until(Duration::from_secs(10), |frame| {
+            frame["type"] == "discard_refused"
+        })
+        .await;
+    std::fs::set_permissions(&journals, writable).expect("the journal directory turns writable");
+    let relaunched = launch_echo(&mut open).await;
+
+    assert_eq!(
+        (refused, relaunched != held),
+        (
+            json!({
+                "type": "discard_refused",
+                "session": held,
+                "message": "the conversation's journal could not be removed",
+                "released": true,
+            }),
             true
         )
     );

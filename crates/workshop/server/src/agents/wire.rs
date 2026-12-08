@@ -197,6 +197,23 @@ impl ResumableConversation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct DiscardedFrame {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    session: String,
+}
+
+impl DiscardedFrame {
+    #[must_use]
+    pub(super) fn new(session: String) -> Self {
+        Self {
+            kind: "discarded",
+            session,
+        }
+    }
+}
+
 /// The answer to a refused `discard`:
 /// `{"type":"discard_refused","session":"...","message":"...","released":false}`;
 /// `released` is true when the discard stopped the socket's own

@@ -11,7 +11,7 @@
 // loaded yet has no handle, and the commands that need one wait for the
 // chunk (loadPanelType) before they act.
 
-import type { IDockviewPanel } from "dockview";
+import type { DockviewGroupPanel, IDockviewGroupPanel, IDockviewPanel } from "dockview";
 
 import { DropdownMenu, type DropdownItem } from "@workshop/look/dropdown";
 import { DOCK, loadPanelType } from "@workshop/platform/panel-registry";
@@ -137,51 +137,82 @@ export function newChat(): void {
   focusChat(reused);
 }
 
-export function showChatHistory(trigger?: HTMLElement): void {
+export function showChatHistory(trigger?: HTMLElement, panel?: IDockviewPanel): void {
   if (history.isOpen) {
     if (trigger !== undefined) {
       history.close(true);
     }
     return;
   }
-  const shown = groupOfZone("right")?.activePanel;
+  if (openingHistory) {
+    if (trigger !== undefined) {
+      openingHistory = false;
+      historyOpenToken += 1;
+    }
+    return;
+  }
+  const shown = panel ?? groupOfZone("right")?.activePanel;
+  const rightAgent = shown !== undefined && shown.api.component === AGENT_TYPE ? shown : undefined;
   const target =
-    activeAgentPanel() ??
-    (shown !== undefined && shown.api.component === AGENT_TYPE ? shown : agentPanels()[0]);
+    trigger !== undefined
+      ? (rightAgent ?? activeAgentPanel() ?? agentPanels()[0])
+      : (activeAgentPanel() ?? rightAgent ?? agentPanels()[0]);
   if (target === undefined) {
     getServiceOrNull(TOAST_STACK)?.show(NO_CHAT, "info");
     return;
   }
-  const anchor = trigger ?? historyButton();
-  if (anchor === undefined || groupOfZone("right")?.api.isVisible !== true) {
+  const focused = document.activeElement;
+  const rightGroup = groupOfZone("right");
+  const useRight = trigger !== undefined || zoneOfPanel(target) === "right";
+  if (trigger === undefined && useRight) {
+    revealChatPane();
+  }
+  const hostGroup = panel?.group ?? (trigger !== undefined ? rightGroup : target.group);
+  const anchor = trigger ?? (useRight ? historyButton(hostGroup) : target.view.tab.element);
+  if (anchor === undefined || hostGroup?.api.isVisible !== true) {
     return;
   }
-  const focused = document.activeElement;
   const returnTo =
     trigger === undefined && focused instanceof HTMLElement && focused !== document.body
       ? focused
       : undefined;
+  openingHistory = true;
+  const token = ++historyOpenToken;
   void loadPanelType(AGENT_TYPE).then(
     () => {
+      if (token !== historyOpenToken) {
+        return;
+      }
+      openingHistory = false;
       const handle = handleOf(target);
       if (
         handle === null ||
         !anchor.isConnected ||
         !agentPanels().includes(target) ||
-        groupOfZone("right")?.api.isVisible !== true
+        hostGroup?.api.isVisible !== true
       ) {
         return;
       }
-      const apply = showHistory(anchor, target, handle, handle.chats(), returnTo);
+      const apply = showHistory(anchor, hostGroup, target, handle, handle.chats(), returnTo);
       void handle.listChats().then(apply);
     },
-    () => undefined,
+    () => {
+      if (token === historyOpenToken) {
+        openingHistory = false;
+      }
+    },
   );
 }
+
+let openingHistory = false;
+
+let historyOpenToken = 0;
 
 let historyTarget: IDockviewPanel | null = null;
 
 let historyChats: readonly ResumableConversation[] = [];
+
+let historyCurrent: string | null = null;
 
 let pendingChats: readonly ResumableConversation[] | null = null;
 
@@ -201,7 +232,7 @@ let hideWatch: { dispose(): void } | null = null;
 
 const NO_CHAT = "No active composer found. Start a new chat to view history.";
 
-const NO_CHATS = "No matching agents";
+const NO_CHATS = "No chat history";
 
 const GONE = "That chat was deleted.";
 
@@ -211,16 +242,35 @@ const history = new DropdownMenu();
 
 const rowActions = new DropdownMenu();
 
-function historyButton(): HTMLElement | undefined {
+function historyButton(group?: IDockviewGroupPanel): HTMLElement | undefined {
+  const element: HTMLElement | undefined = (group as DockviewGroupPanel | undefined)?.element;
   return (
+    element?.querySelector<HTMLElement>(
+      '.ws-pane-header__button[aria-label="Chat History"]',
+    ) ??
     document.querySelector<HTMLElement>(
       '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
-    ) ?? undefined
+    ) ??
+    undefined
   );
+}
+
+function visibleChats(
+  chats: readonly ResumableConversation[],
+): readonly ResumableConversation[] {
+  const panels = agentPanels();
+  return chats.filter(
+    (chat) => !panels.some((panel) => handleOf(panel)?.isDiscarding(chat.session) === true),
+  );
+}
+
+function currentSession(via: AgentPanelHandle): string | null {
+  return via.sessionId() ?? via.lastSession();
 }
 
 function showHistory(
   anchor: HTMLElement,
+  hostGroup: IDockviewGroupPanel,
   target: IDockviewPanel,
   handle: AgentPanelHandle,
   chats: readonly ResumableConversation[],
@@ -228,23 +278,31 @@ function showHistory(
 ): (chats: readonly ResumableConversation[]) => void {
   rowActions.close();
   history.close();
+  const initial = visibleChats(chats);
   historyTarget = target;
-  historyChats = chats;
+  historyChats = initial;
+  historyCurrent = currentSession(handle);
   const apply = (next: readonly ResumableConversation[]): void => {
     if (!history.isOpen || historyTarget !== target || applyChats !== apply) {
       return;
     }
+    const filtered = visibleChats(next);
     if (rowActions.isOpen) {
-      pendingChats = next;
+      pendingChats = filtered;
       return;
     }
     pendingChats = null;
-    if (JSON.stringify(next) !== JSON.stringify(historyChats)) {
-      historyChats = next;
-      history.update(historyItems(next, handle));
+    const nextCurrent = currentSession(handle);
+    if (
+      nextCurrent !== historyCurrent ||
+      JSON.stringify(filtered) !== JSON.stringify(historyChats)
+    ) {
+      historyChats = filtered;
+      historyCurrent = nextCurrent;
+      history.update(historyItems(filtered, handle, anchor, hostGroup));
     }
   };
-  history.show(anchor, historyItems(chats, handle), undefined, {
+  history.show(anchor, historyItems(initial, handle, anchor, hostGroup), undefined, {
     skin: "composer",
     className: "ws-chat-history",
     label: "Agent history",
@@ -254,43 +312,88 @@ function showHistory(
     inset: 12,
     returnTo,
     onClose: () => {
+      rowActions.close();
       chatsWatch?.dispose();
       chatsWatch = null;
+      hideWatch?.dispose();
+      hideWatch = null;
       pendingChats = null;
       applyChats = null;
+      historyTarget = null;
+      historyCurrent = null;
     },
   });
   applyChats = apply;
-  chatsWatch = handle.watchChats(apply);
-  hideWatch?.dispose();
-  hideWatch =
-    groupOfZone("right")?.api.onDidVisibilityChange((event) => {
-      if (!event.isVisible) {
-        rowActions.close();
-        history.close();
+  const watches: { dispose(): void }[] = [handle.watchChats(apply)];
+  for (const panel of agentPanels()) {
+    const other = handleOf(panel);
+    if (other !== null && other !== handle) {
+      watches.push(other.watchChats(() => apply(handle.chats())));
+    }
+  }
+  chatsWatch = {
+    dispose: () => {
+      for (const watch of watches) {
+        watch.dispose();
       }
-    }) ?? null;
+    },
+  };
+  hideWatch?.dispose();
+  const dock = getService(DOCK);
+  const closeHistory = (): void => {
+    rowActions.close();
+    history.close();
+  };
+  const hideWatches: { dispose(): void }[] = [];
+  const visibilityWatch = hostGroup.api.onDidVisibilityChange((event) => {
+    if (!event.isVisible) {
+      closeHistory();
+    }
+  });
+  if (visibilityWatch !== undefined) {
+    hideWatches.push(visibilityWatch);
+  }
+  hideWatches.push(
+    dock.onDidRemovePanel((removed) => {
+      if (removed === target) {
+        closeHistory();
+      }
+    }),
+  );
+  hideWatches.push(dock.onDidLayoutFromJSON(closeHistory));
+  hideWatch = {
+    dispose: () => {
+      for (const watch of hideWatches) {
+        watch.dispose();
+      }
+    },
+  };
   return apply;
 }
 
 function historyItems(
   chats: readonly ResumableConversation[],
   via: AgentPanelHandle,
+  anchor: HTMLElement,
+  hostGroup: IDockviewGroupPanel,
 ): DropdownItem[] {
+  const focusTrigger = (): void => {
+    (anchor.isConnected ? anchor : historyButton(hostGroup))?.focus();
+  };
   if (chats.length === 0) {
-    return [{ label: NO_CHATS, onClick: () => historyButton()?.focus() }];
+    return [{ label: NO_CHATS, onClick: focusTrigger }];
   }
   return chats.map((chat) => ({
     label: chat.title,
     description: chat.agent,
     title: chat.title,
     key: chat.session,
-    current: chat.session === (via.sessionId() ?? via.lastSession()),
+    current: chat.session === currentSession(via),
     onClick: () => {
       if (via.isListed(chat.session)) {
         openChats.show(chat.session, null);
       } else {
-        historyButton()?.focus();
+        focusTrigger();
         getServiceOrNull(TOAST_STACK)?.show(GONE, "error");
       }
     },
@@ -302,7 +405,7 @@ function historyItems(
             label: "Delete",
             title: "Delete chat",
             danger: true,
-            onClick: () => deleteChat(chat.session, via),
+            onClick: () => deleteChat(chat.session, via, anchor, hostGroup),
           },
         ],
         { x: point.x, y: point.y + 4 },
@@ -314,29 +417,45 @@ function historyItems(
   }));
 }
 
-function deleteChat(session: string, via: AgentPanelHandle): void {
+function deleteChat(
+  session: string,
+  via: AgentPanelHandle,
+  anchor: HTMLElement,
+  hostGroup: IDockviewGroupPanel,
+): void {
   history.close();
-  historyButton()?.focus();
+  (anchor.isConnected ? anchor : historyButton(hostGroup))?.focus();
   if (!openChats.remove(session, null) && !via.discardChat(session)) {
     getServiceOrNull(TOAST_STACK)?.show(SOCKET_DOWN, "error");
   }
 }
 
-export function revealChatOf(session: string, except: AgentPanelHandle, reveal: boolean): boolean {
+const closingChats = new WeakSet<AgentPanelHandle>();
+
+export function closeDuplicateChatOf(session: string, except: AgentPanelHandle): boolean {
   const panel = chatOf(session, except);
   if (panel === undefined) {
     return false;
   }
-  if (reveal) {
+  const reveal = (): void => {
     if (zoneOfPanel(panel) === "right") {
       revealChatPane();
     }
     panel.api.setActive();
     focusChat(panel);
-  }
+  };
+  closingChats.add(except);
+  reveal();
   const closing = agentPanels().find((candidate) => handleOf(candidate) === except);
   if (closing !== undefined) {
-    void closeActiveEditor({ panelId: closing.id });
+    void closeActiveEditor({ panelId: closing.id }).finally(() => {
+      closingChats.delete(except);
+      if (agentPanels().includes(panel)) {
+        reveal();
+      }
+    });
+  } else {
+    closingChats.delete(except);
   }
   return true;
 }
@@ -365,12 +484,18 @@ export const openChats: OpenChats = {
     return true;
   },
   closeIfOthers: (except) => {
-    const chats = agentPanels();
+    const chats = agentPanels().filter((candidate) => {
+      const handle = handleOf(candidate);
+      return handle === null || !closingChats.has(handle);
+    });
     const closing = chats.find((candidate) => handleOf(candidate) === except);
     if (closing === undefined || chats.length < 2) {
       return false;
     }
-    void closeActiveEditor({ panelId: closing.id });
+    closingChats.add(except);
+    void closeActiveEditor({ panelId: closing.id }).finally(() => {
+      closingChats.delete(except);
+    });
     return true;
   },
 };
@@ -378,7 +503,12 @@ export const openChats: OpenChats = {
 function chatOf(session: string, except: AgentPanelHandle | null): IDockviewPanel | undefined {
   return agentPanels().find((candidate) => {
     const handle = handleOf(candidate);
-    return handle !== null && handle !== except && handle.sessionId() === session;
+    return (
+      handle !== null &&
+      handle !== except &&
+      !closingChats.has(handle) &&
+      handle.sessionId() === session
+    );
   });
 }
 
@@ -388,6 +518,7 @@ function releasedOf(session: string, except: AgentPanelHandle | null): IDockview
     return (
       handle !== null &&
       handle !== except &&
+      !closingChats.has(handle) &&
       handle.sessionId() === null &&
       handle.lastSession() === session
     );

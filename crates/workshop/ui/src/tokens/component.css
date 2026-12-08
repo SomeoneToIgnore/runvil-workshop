@@ -20,6 +20,9 @@
   --ws-chat-tab-max-width: var(--ws-size-120);
   --ws-chat-tab-active-max-width: var(--ws-size-200);
   --ws-chat-tab-padding: var(--ws-size-3) var(--ws-size-6);
+  --ws-chat-history-width: var(--ws-size-252);
+  --ws-chat-history-max-width: calc(var(--ws-size-vw-100) - var(--ws-size-24));
+  --ws-chat-history-max-height: min(var(--ws-size-vh-48), var(--ws-size-420));
 
   /* Agent transcript */
   --ws-transcript-row-inset: var(--ws-size-11);

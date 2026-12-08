@@ -75,27 +75,27 @@ window.matchMedia =
   (() => ({
     matches: false,
     media: "",
-    addEventListener() {},
-    removeEventListener() {},
-    addListener() {},
-    removeListener() {},
+    addEventListener() { },
+    removeEventListener() { },
+    addListener() { },
+    removeListener() { },
     dispatchEvent: () => false,
   }));
 window.ResizeObserver = class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
+  observe() { }
+  unobserve() { }
+  disconnect() { }
 };
 window.IntersectionObserver = class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
+  observe() { }
+  unobserve() { }
+  disconnect() { }
   takeRecords() {
     return [];
   }
 };
-window.Element.prototype.scrollTo = () => {};
-window.HTMLElement.prototype.scrollIntoView = () => {};
+window.Element.prototype.scrollTo = () => { };
+window.HTMLElement.prototype.scrollIntoView = () => { };
 
 // Opening a file mounts a real CodeMirror editor; jsdom has no
 // layout, so Range and element measurement get zero-rect shims. The test
@@ -223,7 +223,7 @@ globalThis.WebSocket = class {
   send(data) {
     this.sent.push(JSON.parse(data));
   }
-  close() {}
+  close() { }
 };
 
 // The bundle includes all of dockview, so it is far too large for a data
@@ -320,7 +320,7 @@ const headerButtons = [...(paneHeader?.querySelectorAll(".ws-pane-header__button
 check(
   "the right group holds the pane header with four buttons in order",
   headerButtons.map((button) => button.getAttribute("aria-label")).join("|") ===
-    "New Agent|Chat History|More Actions...|Close",
+  "New Agent|Chat History|More Actions...|Close",
 );
 check(
   "every header button draws a codicon",
@@ -329,7 +329,7 @@ check(
 check(
   "the left group holds the header element too, which the stylesheet shows for the right zone only",
   treePanel.group.element.querySelector(".ws-pane-header") !== null &&
-    treePanel.group.element.dataset.wsZone !== "right",
+  treePanel.group.element.dataset.wsZone !== "right",
 );
 
 // Plus is New Chat Tab, which reuses an empty chat instead of piling up tabs.
@@ -378,13 +378,13 @@ const agentTab = agentPanel.view.tab.element;
 check(
   "the tree tab renders the default chip structure",
   treeTab.classList.contains("dv-default-tab") &&
-    treeTab.querySelector(".dv-default-tab-content")?.textContent === "Workshop",
+  treeTab.querySelector(".dv-default-tab-content")?.textContent === "Workshop",
 );
 check("the tree tab has no close button", treeTab.querySelector(".dv-default-tab-action") === null);
 check(
   "the agent tab keeps the default closable chip",
   agentTab.classList.contains("dv-default-tab") &&
-    agentTab.querySelector(".dv-default-tab-action") !== null,
+  agentTab.querySelector(".dv-default-tab-action") !== null,
 );
 agentTab.dispatchEvent(
   new window.MouseEvent("contextmenu", {
@@ -441,8 +441,8 @@ check("an agent instance keys to its own panel", panelIdFor("agent", { instance:
 check(
   "a new agent instance opens a distinct panel in the right zone",
   secondAgent !== agentPanel &&
-    dock.panels.length === 3 &&
-    zoneOfPanel(secondAgent) === "right",
+  dock.panels.length === 3 &&
+  zoneOfPanel(secondAgent) === "right",
 );
 // --- Renaming a chat tab: in place and from the tab menu ----------------------------
 
@@ -498,8 +498,8 @@ const renameDialog = window.document.querySelector(".ws-chat-rename");
 check(
   "Rename Chat opens the form modal asking 'Enter new chat name'",
   renameDialog !== null &&
-    renameDialog.textContent.includes("Enter new chat name") &&
-    renameDialog.classList.contains("modal-dialog--form"),
+  renameDialog.textContent.includes("Enter new chat name") &&
+  renameDialog.classList.contains("modal-dialog--form"),
 );
 const renameInput = renameDialog?.querySelector("input");
 check(
@@ -568,9 +568,9 @@ check("still no file contents requested after expansion", fileCalls().length ===
   check(
     "a file row opens with an empty twistie box, so its name lines up with a sibling folder's",
     fileRow?.firstElementChild?.classList.contains("ws-workshop-tree__twistie") === true &&
-      fileRow.firstElementChild.querySelector("svg") === null &&
-      folderRow?.firstElementChild?.classList.contains("ws-workshop-tree__twistie") === true &&
-      folderRow.firstElementChild.querySelector("svg") !== null,
+    fileRow.firstElementChild.querySelector("svg") === null &&
+    folderRow?.firstElementChild?.classList.contains("ws-workshop-tree__twistie") === true &&
+    folderRow.firstElementChild.querySelector("svg") !== null,
   );
   const children = projectRow.closest("li").querySelector(".ws-workshop-tree__children");
   check("a children list records its parent row's depth, which places its indent guide", depthOf(children) === "1");
@@ -877,8 +877,8 @@ check(
 check(
   "closing the last chat tab hides the right zone, which stays alive and empty",
   groupOfZone("right") !== undefined &&
-    groupOfZone("right").panels.length === 0 &&
-    groupOfZone("right").api.isVisible === false,
+  groupOfZone("right").panels.length === 0 &&
+  groupOfZone("right").api.isVisible === false,
 );
 check(
   "the hidden right zone shows again when a chat opens",
@@ -893,8 +893,8 @@ const histories = () => [...window.document.querySelectorAll(".ws-chat-history")
 check(
   "Show Chat History opens one history menu over the chats and no tab, pressed twice",
   dock.panels.length === chatTabs &&
-    histories().length === 1 &&
-    histories()[0].textContent === "No matching agents",
+  histories().length === 1 &&
+  histories()[0].textContent === "No chat history",
 );
 const historyHeader = dock
   .getPanel("agent:again")
@@ -913,14 +913,14 @@ await flush();
 check(
   "the history opens at once with the chats the tab holds, before its fresh list arrives",
   againSocket.sent.some((frame) => frame.type === "list") &&
-    histories().length === 1 &&
-    histories()[0].textContent === "No matching agents",
+  histories().length === 1 &&
+  histories()[0].textContent === "No chat history",
 );
 check(
   "the history opens 12 px below its button and at least 12 px inside the window",
   histories()[0].style.top === "12px" &&
-    histories()[0].style.left === "12px" &&
-    histories()[0].style.right === "auto",
+  histories()[0].style.left === "12px" &&
+  histories()[0].style.right === "auto",
 );
 const firstShown = histories()[0];
 againSocket.onmessage?.({
@@ -935,8 +935,8 @@ const pastRows = [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])];
 check(
   "the history asks for a fresh list and shows the chats the server sends then, in the same menu",
   againSocket.sent.some((frame) => frame.type === "list") &&
-    histories()[0] === firstShown &&
-    pastRows.map((row) => row.textContent).join("|") === "Earlier chatchat",
+  histories()[0] === firstShown &&
+  pastRows.map((row) => row.textContent).join("|") === "Earlier chatchat",
 );
 pastRows[0]?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
 [...window.document.querySelectorAll(".menu-item")].find((item) => item.textContent === "Delete")?.click();
@@ -948,7 +948,7 @@ await Commands.execute("composer.showComposerHistory");
 await flush();
 check(
   "the history leaves out a chat whose delete this tab sent until the server's list drops it",
-  histories()[0]?.textContent === "No matching agents",
+  histories()[0]?.textContent === "No chat history",
 );
 window.document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
 againSocket.onmessage?.({
@@ -983,8 +983,8 @@ await flush();
 check(
   "a fresh list that arrives while a row's menu is open leaves that menu and the rows as they are",
   rowMenuBefore &&
-    rowMenuOpen() &&
-    histories()[0]?.querySelectorAll(".menu-item").length === 1,
+  rowMenuOpen() &&
+  histories()[0]?.querySelectorAll(".menu-item").length === 1,
 );
 check(
   "a row's menu opens 4 px below the pointer",
@@ -1010,8 +1010,8 @@ await flush();
 check(
   "the open history shows the list held while a row's menu was open once that menu closes, and every later list after it",
   !rowMenuOpen() &&
-    heldRows.join("|") === "Earlier chatchat|Later chatchat" &&
-    [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])].length === 3,
+  heldRows.join("|") === "Earlier chatchat|Later chatchat" &&
+  [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])].length === 3,
 );
 const rowsNow = () => [...(histories()[0]?.querySelectorAll(".menu-item") ?? [])];
 rowsNow()[0]?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
@@ -1032,9 +1032,9 @@ await flush();
 check(
   "a focus move onto a history row that closes a row's menu keeps the focus on that row once the held list lands",
   heldWhileOpen &&
-    !rowMenuOpen() &&
-    rowsNow().length === 2 &&
-    window.document.activeElement === rowsNow()[1],
+  !rowMenuOpen() &&
+  rowsNow().length === 2 &&
+  window.document.activeElement === rowsNow()[1],
 );
 rowsNow()[0]?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
 againSocket.onmessage?.({
@@ -1155,9 +1155,9 @@ await flush();
 check(
   "picking a chat whose tab was released resumes it in that tab, so its draft stays",
   dock.getPanel("agent:again") !== undefined &&
-    chatCount() === chatsBeforePick &&
-    againSocket.sent.at(-1)?.type === "resume" &&
-    againSocket.sent.at(-1)?.session === "p5",
+  chatCount() === chatsBeforePick &&
+  againSocket.sent.at(-1)?.type === "resume" &&
+  againSocket.sent.at(-1)?.session === "p5",
 );
 againSocket.onmessage?.({
   data: JSON.stringify({ type: "agent_session", session: "p5", agent: "chat" }),
@@ -1193,12 +1193,295 @@ await flush();
 check(
   "Escape gives the focus to the Chat History button when the element the command left can no longer take it",
   histories().length === 0 &&
-    window.document.activeElement ===
-      window.document.querySelector(
-        '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
-      ),
+  window.document.activeElement ===
+  window.document.querySelector(
+    '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
+  ),
 );
 elsewhere.disabled = false;
+
+{
+  const button = window.document.querySelector(
+    '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
+  );
+  button.click();
+  await flush();
+  const row = histories()[0]?.querySelector(".menu-item");
+  row?.dispatchEvent(
+    new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }),
+  );
+  await flush();
+  const openBefore = window.document.querySelectorAll(".menu-popup").length;
+  button.click();
+  await flush();
+  const openAfter = window.document.querySelectorAll(".menu-popup").length;
+  check(
+    "toggling the Chat History button closes an open row context menu too",
+    openBefore === 2 && openAfter === 0,
+  );
+}
+
+{
+  const first = openInZone("agent", { instance: "dup-a", session: "dup-session" });
+  await flush();
+  const firstSocket = agentSockets.at(-1);
+  const second = openInZone("agent", { instance: "dup-b", session: "dup-session" });
+  await flush();
+  const secondSocket = agentSockets.at(-1);
+  firstSocket.readyState = 1;
+  firstSocket.onopen?.();
+  secondSocket.readyState = 1;
+  secondSocket.onopen?.();
+  const frame = JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [{ session: "dup-session", agent: "chat", title: "Duplicate chat" }],
+  });
+  firstSocket.onmessage?.({ data: frame });
+  secondSocket.onmessage?.({ data: frame });
+  await flush();
+  check(
+    "two restored tabs for the same session close only the duplicate, reveal the survivor, and resume it once",
+    dock.getPanel(first.id) === undefined &&
+    dock.getPanel(second.id) !== undefined &&
+    dock.activePanel === second &&
+    firstSocket.sent.every((sent) => sent.type !== "resume") &&
+    secondSocket.sent.some((sent) => sent.type === "resume" && sent.session === "dup-session"),
+  );
+  second.api.close();
+  await flush();
+}
+
+{
+  const button = window.document.querySelector(
+    '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
+  );
+  button.click();
+  button.click();
+  await flush();
+  check(
+    "clicking the Chat History button twice before the panel chunk settles leaves history closed",
+    histories().length === 0,
+  );
+}
+
+{
+  const other = openInZone("agent", { instance: "other-tab", session: "other-session" });
+  await flush();
+  const otherSocket = agentSockets.at(-1);
+  otherSocket.readyState = 1;
+  otherSocket.onopen?.();
+  const listFrame = JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [{ session: "other-session", agent: "chat", title: "Other tab chat" }],
+  });
+  otherSocket.onmessage?.({ data: listFrame });
+  otherSocket.onmessage?.({
+    data: JSON.stringify({ type: "agent_session", session: "other-session", agent: "chat" }),
+  });
+  againSocket.onmessage?.({ data: listFrame });
+  await flush();
+  dock.getPanel("agent:again")?.api.setActive();
+  await flush();
+
+  const button = window.document.querySelector(
+    '[data-ws-zone="right"] .ws-pane-header__button[aria-label="Chat History"]',
+  );
+  button.click();
+  await flush();
+  histories()[0]
+    ?.querySelector(".menu-item")
+    ?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
+  [...window.document.querySelectorAll(".menu-item")].find((item) => item.textContent === "Delete")?.click();
+  await flush();
+  button.click();
+  await flush();
+  check(
+    "deleting another open tab's chat from history hides it immediately even when reopened before the server updates the list",
+    otherSocket.sent.some((frame) => frame.type === "discard" && frame.session === "other-session") &&
+    histories()[0]?.textContent === "No chat history",
+  );
+  otherSocket.onmessage?.({
+    data: JSON.stringify({
+      type: "discard_refused",
+      session: "other-session",
+      message: "still running",
+      released: false,
+    }),
+  });
+  await flush();
+  check(
+    "a discard_refused on another tab restores that chat inside an already-open history menu",
+    histories()[0]?.textContent?.includes("Other tab chat") === true,
+  );
+  button.click();
+  other.api.close();
+  await flush();
+}
+
+{
+  const primary = groupOfZone("right");
+  const split = dock.addPanel({
+    id: "agent:split-group",
+    component: "agent",
+    title: "Split chat",
+    params: { instance: "split-group", session: "split-session" },
+    position: { referenceGroup: primary, direction: "below" },
+  });
+  await flush();
+  const splitSocket = agentSockets.at(-1);
+  splitSocket.readyState = 1;
+  splitSocket.onopen?.();
+  const listFrame = JSON.stringify({
+    type: "agents",
+    agents: ["chat"],
+    resumable: [
+      { session: "again-session", agent: "chat", title: "Primary chat" },
+      { session: "split-session", agent: "chat", title: "Split chat" },
+    ],
+  });
+  againSocket.onmessage?.({ data: listFrame });
+  splitSocket.onmessage?.({ data: listFrame });
+  splitSocket.onmessage?.({
+    data: JSON.stringify({ type: "agent_session", session: "split-session", agent: "chat" }),
+  });
+  await flush();
+  dock.getPanel("agent:again")?.api.setActive();
+  await flush();
+
+  const splitButton = split.group.element.querySelector(
+    '.ws-pane-header__button[aria-label="Chat History"]',
+  );
+  splitButton.click();
+  await flush();
+  const currentTitle = histories()[0]
+    ?.querySelector(".menu-item--current")
+    ?.getAttribute("title");
+  check(
+    "the Chat History button in a split group marks its own group's active chat as current",
+    currentTitle === "Split chat",
+  );
+  splitButton.click();
+  split.api.setActive();
+  window.document.body.focus();
+  await Commands.execute("composer.showComposerHistory");
+  await flush();
+  window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+  await flush();
+  check(
+    "Show Chat History anchors to the active split right-zone group's own Chat History button",
+    histories().length === 0 && window.document.activeElement === splitButton,
+  );
+  split.api.close();
+  await flush();
+}
+
+{
+  const binding = dock.addPanel({
+    id: "agent:binding-history",
+    component: "agent",
+    title: "Binding chat",
+    params: { instance: "binding-history" },
+    position: { referenceGroup: groupOfZone("right") },
+  });
+  await flush();
+  const bindingSocket = agentSockets.at(-1);
+  bindingSocket.readyState = 1;
+  bindingSocket.onopen?.();
+  bindingSocket.onmessage?.({
+    data: JSON.stringify({
+      type: "agents",
+      agents: ["chat"],
+      resumable: [
+        { session: "again-session", agent: "chat", title: "Primary chat" },
+        { session: "bound-session", agent: "chat", title: "Bound chat" },
+      ],
+    }),
+  });
+  await flush();
+  const historyBtn = groupOfZone("right").element.querySelector(
+    '.ws-pane-header__button[aria-label="Chat History"]',
+  );
+  historyBtn.click();
+  await flush();
+  const beforeBind = histories()[0]?.querySelector(".menu-item--current");
+  bindingSocket.onmessage?.({
+    data: JSON.stringify({ type: "agent_session", session: "bound-session", agent: "chat" }),
+  });
+  await flush();
+  const afterBind = histories()[0]
+    ?.querySelector(".menu-item--current")
+    ?.getAttribute("title");
+  check(
+    "binding a tab's session while the history menu is open updates its current row even when the chat list is unchanged",
+    beforeBind === null && afterBind === "Bound chat",
+  );
+  historyBtn.click();
+  binding.api.close();
+  await flush();
+}
+
+{
+  await Commands.execute("workbench.action.toggleAuxiliaryBar");
+  await flush();
+  const hidden = groupOfZone("right")?.api.isVisible === false;
+  await Commands.execute("composer.showComposerHistory");
+  await flush();
+  check(
+    "Show Chat History reveals a hidden right pane and opens the history menu",
+    hidden && groupOfZone("right")?.api.isVisible === true && histories().length === 1,
+  );
+  window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await flush();
+}
+
+{
+  const moved = dock.addPanel({
+    id: "agent:main-zone-history",
+    component: "agent",
+    title: "Main chat",
+    params: { instance: "main-zone-history" },
+    position: { referenceGroup: groupOfZone("main") },
+  });
+  await flush();
+  moved.api.setActive();
+  await Commands.execute("composer.showComposerHistory");
+  await flush();
+  const openWithVisibleRight = histories().length === 1;
+  await Commands.execute("workbench.action.toggleAuxiliaryBar");
+  await flush();
+  const hidden = groupOfZone("right")?.api.isVisible === false;
+  check(
+    "Show Chat History anchors to an active chat outside the right pane even when the right pane is visible",
+    openWithVisibleRight && hidden && histories().length === 1,
+  );
+  window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await flush();
+  await Commands.execute("composer.showComposerHistory");
+  await flush();
+  check(
+    "Show Chat History keeps a hidden right pane closed when the active chat lives in another zone",
+    hidden && groupOfZone("right")?.api.isVisible === false && histories().length === 1,
+  );
+  window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await flush();
+  moved.api.close();
+  await Commands.execute("workbench.action.toggleAuxiliaryBar");
+  await flush();
+}
+
+{
+  await Commands.execute("composer.showComposerHistory");
+  await flush();
+  const openBeforeLayout = histories().length === 1;
+  dock.fromJSON(dock.toJSON());
+  await flush();
+  check(
+    "loading a workspace layout closes an open chat history",
+    openBeforeLayout && histories().length === 0,
+  );
+}
 
 if (failures.length > 0) {
   console.error(`workshop-zones: ${failures.length} failure(s)`);

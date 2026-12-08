@@ -43,6 +43,7 @@ const SERVICES: &[Tiered] = &[
 ];
 /// Tier 2: features. Depend on vocabulary and service crates.
 const FEATURES: &[Tiered] = &[
+    ("run-journal", "run-journal"),
     ("workshop-agents", "agents"),
     ("workshop-user-state", "user-state"),
     ("workshop-workspace", "workspace"),
@@ -164,7 +165,9 @@ fn collect_workshop_deps(table: &toml::map::Map<String, toml::Value>, names: &mu
             .get("package")
             .and_then(toml::Value::as_str)
             .unwrap_or(key);
-        if package.starts_with("workshop-") && !names.contains(&package.to_owned()) {
+        if (package.starts_with("workshop-") || package == "run-journal")
+            && !names.contains(&package.to_owned())
+        {
             names.push(package.to_owned());
         }
     }

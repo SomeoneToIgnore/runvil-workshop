@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use runvil::metrics::CallMetrics;
-use runvil::model::{Completion, CompletionResult, ToolCall};
+use runvil::model::{Completion, CompletionResult, RawExchange, ToolCall};
 use runvil::{Error, ErrorCode, ErrorFact, OutputTrust, SourceLoc, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,6 +78,14 @@ struct StoredCompletion {
     tool_calls: Vec<StoredCall>,
     metrics: Option<CallMetrics>,
     metadata_diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw: Option<StoredRawExchange>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRawExchange {
+    request: Value,
+    response: Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,6 +141,10 @@ impl StoredCompletion {
             tool_calls,
             metrics: completion.metrics().cloned(),
             metadata_diagnostics: completion.metadata_diagnostics().to_vec(),
+            raw: completion.raw().map(|raw| StoredRawExchange {
+                request: raw.request().clone(),
+                response: raw.response().clone(),
+            }),
         })
     }
 
@@ -156,6 +168,9 @@ impl StoredCompletion {
         }
         if let Some(metrics) = self.metrics {
             completion = completion.with_metrics(metrics);
+        }
+        if let Some(raw) = self.raw {
+            completion = completion.with_raw(RawExchange::new(raw.request, raw.response));
         }
         Ok(completion)
     }
@@ -197,7 +212,7 @@ impl StoredError {
             facts: error
                 .facts
                 .iter()
-                .map(|(fact, value)| (format!("{fact:?}"), value.clone()))
+                .map(|(fact, value)| (fact_name(*fact).to_owned(), value.clone()))
                 .collect::<BTreeMap<_, _>>(),
         }
     }
@@ -240,8 +255,27 @@ const FACTS: [ErrorFact; 14] = [
     ErrorFact::Run,
 ];
 
+fn fact_name(fact: ErrorFact) -> &'static str {
+    match fact {
+        ErrorFact::Path => "Path",
+        ErrorFact::Name => "Name",
+        ErrorFact::Task => "Task",
+        ErrorFact::Tasks => "Tasks",
+        ErrorFact::Anchor => "Anchor",
+        ErrorFact::Count => "Count",
+        ErrorFact::Limit => "Limit",
+        ErrorFact::Rule => "Rule",
+        ErrorFact::ValidUpTo => "ValidUpTo",
+        ErrorFact::Reason => "Reason",
+        ErrorFact::FinishReason => "FinishReason",
+        ErrorFact::Section => "Section",
+        ErrorFact::Chain => "Chain",
+        ErrorFact::Run => "Run",
+    }
+}
+
 fn fact(name: &str) -> Option<ErrorFact> {
-    FACTS.into_iter().find(|fact| format!("{fact:?}") == name)
+    FACTS.into_iter().find(|fact| fact_name(*fact) == name)
 }
 
 fn recorded_chat(payload: &Value) -> Option<Result<StoredCompletion, StoredError>> {
@@ -265,6 +299,7 @@ fn recorded_chat(payload: &Value) -> Option<Result<StoredCompletion, StoredError
         tool_calls: Vec::new(),
         metrics: None,
         metadata_diagnostics: Vec::new(),
+        raw: None,
     }))
 }
 
@@ -292,4 +327,27 @@ fn recorded_failure(failure: &Value) -> Option<StoredError> {
 fn unreadable(what: &str) -> Error {
     let message = format!("the journal holds no readable answer for this {what}");
     Error::new(ErrorCode::Internal, message.clone(), message)
+}
+
+#[cfg(test)]
+mod tests {
+    use runvil::model::{Completion, CompletionResult, RawExchange};
+    use serde_json::{Value, json};
+
+    use super::{chat, of_chat};
+
+    #[test]
+    fn chat_answer_round_trips_raw_exchange() {
+        let raw = RawExchange::new(
+            json!({ "model": "gpt-5", "messages": [] }),
+            json!({ "id": "resp_1" }),
+        );
+        let original = Completion::from_result(CompletionResult::Text(String::from("hi")), "gpt-5")
+            .expect("valid completion")
+            .with_raw(raw.clone());
+        let stored = of_chat(&Ok(Box::new(original))).expect("completion serializes");
+        let rebuilt = chat(Some(&stored), &Value::Null).expect("completion rebuilds");
+
+        assert_eq!(rebuilt.raw(), Some(&raw));
+    }
 }

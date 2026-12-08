@@ -70,7 +70,7 @@ async fn a_launch_hands_back_the_parse_failure_its_run_ended_on_before_any_attac
         .catalog()
         .publish(vec![json!({ "id": "test-model", "object": "model" })]);
 
-    let (conversation, mut receivers) = state
+    let (conversation, mut receivers, _hold) = state
         .agents()
         .launch("broken")
         .await
@@ -87,6 +87,14 @@ async fn a_launch_hands_back_the_parse_failure_its_run_ended_on_before_any_attac
         conversation.subscribe_errors().try_recv(),
         Err(TryRecvError::Closed),
         "a socket subscribing only after the run ended would see nothing"
+    );
+    assert!(
+        conversation
+            .unrecorded_failure()
+            .as_deref()
+            .is_some_and(|message| message.contains("frontmatter delimiter")),
+        "the conversation retains its terminal unrecorded failure: {:?}",
+        conversation.unrecorded_failure()
     );
     let failure = receivers
         .errors

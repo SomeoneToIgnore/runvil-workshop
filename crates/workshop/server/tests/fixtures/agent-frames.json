@@ -89,6 +89,7 @@
   "cancel": { "type": "cancel" },
   "close": { "type": "close" },
   "discard": { "type": "discard", "session": "c3d4" },
+  "discarded": { "type": "discarded", "session": "c3d4" },
   "discard_refused": {
     "type": "discard_refused",
     "session": "c3d4",

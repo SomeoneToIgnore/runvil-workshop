@@ -107,6 +107,25 @@ fn a_desktop_dependency_on_a_workshop_crate_other_than_the_facade_is_reported() 
 }
 
 #[test]
+fn desktop_dependency_on_unprefixed_crate_inside_workshop_container_is_reported() {
+    let root = tempfile::TempDir::new().expect("tempdir");
+    write_crate(
+        root.path(),
+        "workshop/app",
+        "workshop",
+        "[dependencies]\nrun-journal = { path = \"../run-journal\" }\n",
+    );
+    write_crate(root.path(), "workshop/run-journal", "run-journal", "");
+    let violations = product_boundary_violations(root.path());
+    assert_eq!(
+        violations,
+        [
+            "workshop depends on run-journal: on the desktop-app boundary, workshop may depend on workshop crates only through workshop-server-api"
+        ]
+    );
+}
+
+#[test]
 fn a_facade_dependency_on_a_workshop_crate_other_than_the_server_is_reported() {
     let root = tempfile::TempDir::new().expect("tempdir");
     write_crate(

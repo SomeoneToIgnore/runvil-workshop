@@ -55,6 +55,25 @@ pub enum JournalError {
     Unbound,
 }
 
+impl JournalError {
+    /// Returns whether the failure may succeed on retry without the journal files changing.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Io { .. }
+                | Self::InUse
+                | Self::Changed(_)
+                | Self::Database {
+                    source: turso::Error::Busy(_)
+                        | turso::Error::BusySnapshot(_)
+                        | turso::Error::Interrupt(_)
+                        | turso::Error::IoError(_, _),
+                }
+        )
+    }
+}
+
 impl From<turso::Error> for JournalError {
     fn from(source: turso::Error) -> Self {
         JournalError::Database { source }
@@ -64,5 +83,48 @@ impl From<turso::Error> for JournalError {
 impl From<serde_json::Error> for JournalError {
     fn from(source: serde_json::Error) -> Self {
         JournalError::Payload { source }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::JournalError;
+
+    #[test]
+    fn transient_errors_are_distinguished_from_corrupt_contents() {
+        let transient = [
+            JournalError::Io {
+                context: String::from("read"),
+                source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            },
+            JournalError::InUse,
+            JournalError::Changed(1),
+            JournalError::from(turso::Error::Busy(String::from("busy"))),
+            JournalError::from(turso::Error::BusySnapshot(String::from("snapshot"))),
+            JournalError::from(turso::Error::IoError(io::ErrorKind::Interrupted, "read")),
+        ];
+        let permanent = [
+            JournalError::Corrupt(String::from("bad row")),
+            JournalError::from(turso::Error::Corrupt(String::from("bad db"))),
+            JournalError::from(turso::Error::NotAdb(String::from("not a db"))),
+            JournalError::from(turso::Error::Error(String::from("malformed"))),
+        ];
+
+        assert_eq!(
+            transient
+                .iter()
+                .map(JournalError::is_transient)
+                .collect::<Vec<_>>(),
+            [true; 6]
+        );
+        assert_eq!(
+            permanent
+                .iter()
+                .map(JournalError::is_transient)
+                .collect::<Vec<_>>(),
+            [false; 4]
+        );
     }
 }

@@ -138,7 +138,7 @@ dropdown.show(trigger, [
   check(
     "a danger item has the danger modifier class",
     items[1]?.classList.contains("menu-item--danger") === true &&
-      items[0]?.classList.contains("menu-item--danger") === false,
+    items[0]?.classList.contains("menu-item--danger") === false,
   );
   check("the trigger gains aria-haspopup=menu", trigger.getAttribute("aria-haspopup") === "menu");
   check("the trigger gains aria-expanded=true", trigger.getAttribute("aria-expanded") === "true");
@@ -233,9 +233,9 @@ dropdown.show(trigger, [
   check(
     "updating an open menu, in an engine that blurs a node it removes, replaces its rows in place, keeping the focused row and the scroll",
     menuEl() === shown &&
-      itemsOf(shown).map((item) => item.textContent).join("|") === "new-a|new-b|new-c" &&
-      window.document.activeElement === itemsOf(shown)[1] &&
-      shown.scrollTop === 7,
+    itemsOf(shown).map((item) => item.textContent).join("|") === "new-a|new-b|new-c" &&
+    window.document.activeElement === itemsOf(shown)[1] &&
+    shown.scrollTop === 7,
   );
   dropdown.close();
 
@@ -253,9 +253,9 @@ dropdown.show(trigger, [
   check(
     "an update keeps the element and the focus of the unchanged row with the same key when rows are inserted above it, and brings that row into view",
     window.document.activeElement === focusedRow &&
-      focusedRow?.textContent === "b" &&
-      itemsOf(menuEl()).map((item) => item.textContent).join("|") === "new|a|b|c" &&
-      JSON.stringify(scrolled) === JSON.stringify([["b", "nearest"]]),
+    focusedRow?.textContent === "b" &&
+    itemsOf(menuEl()).map((item) => item.textContent).join("|") === "new|a|b|c" &&
+    JSON.stringify(scrolled) === JSON.stringify([["b", "nearest"]]),
   );
   dropdown.close();
 
@@ -310,6 +310,19 @@ dropdown.show(trigger, [
   menuEl()?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, button: 2 }));
   await tick();
   ended.push(order());
+  itemsOf(menuEl())[1]?.dispatchEvent(pointer("pointerdown", { pointerType: "mouse", button: 0, ctrlKey: true }));
+  dropdown.update(keyed(["d", "c", "b", "a"]));
+  window.document.dispatchEvent(pointer("pointerup", { pointerType: "mouse", button: 0, ctrlKey: true }));
+  await tick();
+  const afterCtrlPointerUp = order();
+  menuEl()?.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, button: 0, ctrlKey: true }));
+  await tick();
+  const afterCtrlContextMenu = order();
+  check(
+    "a Ctrl+left-click holds updates past pointerup until contextmenu lands",
+    afterCtrlPointerUp === "abcd" && afterCtrlContextMenu === "dcba",
+  );
+  dropdown.update(keyed(["a", "b", "c", "d"]));
   itemsOf(menuEl())[1]?.focus();
   itemsOf(menuEl())[1]?.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, key: " " }));
   dropdown.update(keyed(["d", "c", "b", "a"]));
@@ -331,10 +344,18 @@ dropdown.show(trigger, [
   dropdown.update(keyed(["d", "c", "b", "a"]));
   await tick();
   ended.push(order());
+  itemsOf(menuEl())[1]?.focus();
+  itemsOf(menuEl())[1]?.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, key: " ", code: "Space" }));
+  dropdown.update(keyed(["a", "b", "c", "d"]));
+  await tick();
+  ended.push(order());
+  window.document.dispatchEvent(new window.KeyboardEvent("keyup", { bubbles: true, key: "\u00a0", code: "Space" }));
+  await tick();
+  ended.push(order());
   check(
     "a list that lands during a touch, a secondary or middle press, or a Space press waits until the click, the context menu, the auxclick, or the keyup that ends it, and Cmd+Space starts no press",
     JSON.stringify(ended) ===
-      JSON.stringify(["abcd", "dcba", "dcba", "abcd", "abcd", "dcba", "dcba", "abcd", "dcba"]),
+    JSON.stringify(["abcd", "dcba", "dcba", "abcd", "abcd", "dcba", "dcba", "abcd", "dcba", "dcba", "abcd"]),
   );
   dropdown.close();
 
@@ -453,7 +474,7 @@ dropdown.show(trigger, [
   check(
     "a Ctrl+click that opens a row's menu and then clicks, as WebKit's does on macOS, runs only the menu, while the next click, or a keyboard click after a Chromium Ctrl+click that sends no click, runs the row",
     afterCtrl === JSON.stringify(["menu"]) &&
-      JSON.stringify(acted) === JSON.stringify(["menu", "click", "menu", "click"]),
+    JSON.stringify(acted) === JSON.stringify(["menu", "click", "menu", "click"]),
   );
   dropdown.close();
 
@@ -463,16 +484,16 @@ dropdown.show(trigger, [
   check(
     "showing a point menu again from the same trigger opens it anew at the new point",
     pointed?.isConnected === false &&
-      menuEl()?.style.left === "30px" &&
-      menuEl()?.style.top === "40px",
+    menuEl()?.style.left === "30px" &&
+    menuEl()?.style.top === "40px",
   );
   const atPoint = menuEl();
   window.dispatchEvent(new window.Event("resize"));
   check(
     "a menu opened at a point closes when the window resizes and gives the focus it held back to its trigger",
     atPoint?.isConnected === false &&
-      dropdown.isOpen === false &&
-      window.document.activeElement === trigger,
+    dropdown.isOpen === false &&
+    window.document.activeElement === trigger,
   );
   dropdown.close();
 }
@@ -503,26 +524,26 @@ dropdown.show(trigger, [
   check(
     "the composer skin adds its classes beside the shared ones",
     menu?.classList.contains("menu") === true &&
-      menu.classList.contains("menu-popup") &&
-      menu.classList.contains("menu-composer") &&
-      menu.classList.contains("scrollbar-menu"),
+    menu.classList.contains("menu-popup") &&
+    menu.classList.contains("menu-composer") &&
+    menu.classList.contains("scrollbar-menu"),
   );
   check("an options className lands on the menu", menu?.classList.contains("ws-test-menu") === true);
   check(
     "a description sits under its label in one text column",
     rows[0]?.querySelector(".menu-item__text > .menu-item__label")?.textContent === "Agent" &&
-      rows[0]?.querySelector(".menu-item__text > .menu-item__description")?.textContent ===
-        "Plan, search, build anything",
+    rows[0]?.querySelector(".menu-item__text > .menu-item__description")?.textContent ===
+    "Plan, search, build anything",
   );
   check(
     "a row without a description keeps the bare label",
     rows[1]?.querySelector(".menu-item__text") === null &&
-      rows[1]?.querySelector(":scope > .menu-item__label")?.textContent === "Plan",
+    rows[1]?.querySelector(":scope > .menu-item__label")?.textContent === "Plan",
   );
   check(
     "the selected row's check is a codicon, not a text glyph",
     rows[0]?.querySelector(".menu-item__check svg") !== null &&
-      rows[0]?.querySelector(".menu-item__check")?.textContent === "",
+    rows[0]?.querySelector(".menu-item__check")?.textContent === "",
   );
   check(
     "an above placement with an offset opens at the trigger's left minus 6px",
@@ -595,7 +616,7 @@ dropdown.show(trigger, [
   check(
     "a menu that starts past the trigger's right edge shifts to stay its inset inside the window",
     JSON.stringify([shifted, spare, squeezed]) ===
-      JSON.stringify([["130px", "auto"], ["83px", "auto"], ["12px", "auto"]]),
+    JSON.stringify([["130px", "auto"], ["83px", "auto"], ["12px", "auto"]]),
   );
   check(
     "an open menu follows its trigger when the window resizes",
@@ -611,7 +632,7 @@ dropdown.show(trigger, [
   check(
     "the default skin keeps the text check and no composer class",
     last?.classList.contains("menu-composer") === false &&
-      itemsOf(last)[0]?.querySelector(".menu-item__check")?.textContent === "✓",
+    itemsOf(last)[0]?.querySelector(".menu-item__check")?.textContent === "✓",
   );
   plain.dispose();
 }
@@ -635,11 +656,11 @@ dropdown.show(trigger, [
   check(
     "a row shows its title and hands a right click and Shift+F10 to its context callback",
     row?.title === "Row tip" &&
-      opened.length === 2 &&
-      opened[0][0] === row &&
-      opened[0][1] === 7 &&
-      opened[0][2] === 9 &&
-      opened[1][0] === row,
+    opened.length === 2 &&
+    opened[0][0] === row &&
+    opened[0][1] === 7 &&
+    opened[0][2] === 9 &&
+    opened[1][0] === row,
   );
   rows.dispose();
   anchor.remove();
@@ -665,10 +686,10 @@ dropdown.show(trigger, [
   check(
     "a press on the trigger keeps the focus in the menu, and Tab in a menu is canceled and leaves the menu open with its focus, and Shift+Tab is not, as Cursor's menus do",
     press.defaultPrevented &&
-      keyed.isOpen &&
-      tab.defaultPrevented &&
-      !backward.defaultPrevented &&
-      window.document.activeElement === focused,
+    keyed.isOpen &&
+    tab.defaultPrevented &&
+    !backward.defaultPrevented &&
+    window.document.activeElement === focused,
   );
   keyed.dispose();
   anchor.remove();
@@ -724,6 +745,55 @@ dropdown.show(trigger, [
   inner.dispose();
   outerAnchor.remove();
   elsewhere.remove();
+}
+
+{
+  const dup = new DropdownMenu();
+  const anchor = window.document.createElement("button");
+  window.document.body.append(anchor);
+  dup.show(anchor, [
+    { label: "One", key: "k", onClick: () => undefined },
+    { label: "Two", key: "other", onClick: () => undefined },
+  ]);
+  const popup = window.document.querySelector(`#${anchor.getAttribute("aria-controls")}`);
+  const firstBefore = itemsOf(popup)[0];
+  dup.update([
+    { label: "One", key: "k", onClick: () => undefined },
+    { label: "One", key: "k", onClick: () => undefined },
+  ]);
+  const rowsAfter = itemsOf(popup);
+  check(
+    "update with duplicate keys renders distinct buttons without reusing one node twice",
+    rowsAfter.length === 2 && rowsAfter[0] === firstBefore && rowsAfter[1] !== firstBefore,
+  );
+  dup.dispose();
+  anchor.remove();
+}
+
+{
+  const chained = new DropdownMenu();
+  const anchor = window.document.createElement("button");
+  window.document.body.append(anchor);
+  chained.show(anchor, [
+    {
+      label: "First",
+      onClick: () => {
+        chained.show(anchor, [{ label: "Second", onClick: () => undefined }]);
+      },
+    },
+  ]);
+  const firstPopup = window.document.querySelector(`#${anchor.getAttribute("aria-controls")}`);
+  itemsOf(firstPopup)[0]?.click();
+  const secondPopup = window.document.querySelector(`#${anchor.getAttribute("aria-controls")}`);
+  check(
+    "an item click that opens a follow-up menu on the same DropdownMenu keeps the new menu open",
+    chained.isOpen &&
+    secondPopup !== null &&
+    secondPopup !== firstPopup &&
+    itemsOf(secondPopup).map((button) => button.textContent).join(",") === "Second",
+  );
+  chained.dispose();
+  anchor.remove();
 }
 
 // --- dispose() closes the open menu ------------------------------------------

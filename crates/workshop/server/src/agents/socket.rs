@@ -61,7 +61,7 @@ use workshop_support::{recv_or_pending, render_message};
 use super::Attachment;
 use super::wire::{
     AgentDeltaFrame, AgentDeltaKind, AgentEventFrame, AgentSessionFrame, AgentsFrame,
-    DiscardRefusedFrame, RequestRefusal, SessionEndedFrame, SessionRequest,
+    DiscardRefusedFrame, DiscardedFrame, RequestRefusal, SessionEndedFrame, SessionRequest,
 };
 use crate::error::AppError;
 use crate::websocket::{SocketState, encode_frame, forward_broadcast, send_error, send_frame};
@@ -163,6 +163,16 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                     let_go(&mut attached, (&mut events_rx, &mut deltas_rx, &mut errors_rx));
                     open
                 }
+                (Err(RecvError::Closed), Some(held)) => {
+                    errors_rx = None;
+                    if let Some(message) = held.conversation.unrecorded_failure() {
+                        let open = end_session(held, message, &mut socket).await;
+                        let_go(&mut attached, (&mut events_rx, &mut deltas_rx, &mut errors_rx));
+                        open
+                    } else {
+                        true
+                    }
+                }
                 (received, _) => {
                     forward_broadcast(received, &mut errors_rx, &mut socket, "agent error", |failure| {
                         encode_frame(&ErrorFrame::new(failure.message, None))
@@ -204,12 +214,16 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                         };
                         let conversation = &current.conversation;
                         if conversation.send_input(response.text) {
-                            // The run took the message: the turn is dispatched.
-                            state.push().push_status_update(
-                                "Running agent turn",
-                                format!("agent `{}` is thinking", conversation.agent()),
-                                Activity::Thinking,
-                            );
+                            let started = state
+                                .agents()
+                                .is_none_or(|agents| agents.turn_started(conversation));
+                            if started {
+                                state.push().push_status_update(
+                                    "Running agent turn",
+                                    format!("agent `{}` is thinking", conversation.agent()),
+                                    Activity::Thinking,
+                                );
+                            }
                         } else {
                             let message = if conversation.input_opened()
                                 || conversation.state() != SessionState::Alive
@@ -271,14 +285,30 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                                             (&mut events_rx, &mut deltas_rx, &mut errors_rx),
                                         );
                                     }
+                                    break 'frame send_frame(
+                                        &mut socket,
+                                        &DiscardedFrame::new(session.clone()),
+                                    )
+                                    .await;
                                 }
                                 Err((refusal, stopped)) => {
-                                    let released = stopped
-                                        && own
-                                        && let_go(
+                                    let gone = stopped
+                                        || conversation.as_ref().is_some_and(|conversation| {
+                                            conversation.state() == SessionState::Closed
+                                        });
+                                    let released = if gone && own {
+                                        if let Some(held) = attached.as_mut()
+                                            && !drain_events(held, &mut socket).await
+                                        {
+                                            break 'frame false;
+                                        }
+                                        let_go(
                                             &mut attached,
                                             (&mut events_rx, &mut deltas_rx, &mut errors_rx),
-                                        );
+                                        )
+                                    } else {
+                                        false
+                                    };
                                     let refused = DiscardRefusedFrame::new(
                                         session.clone(),
                                         refusal.to_string(),
@@ -287,7 +317,6 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                                     break 'frame send_frame(&mut socket, &refused).await;
                                 }
                             }
-                            break 'frame true;
                         }
                         Ok(SessionRequest::List) => {
                             break 'frame send_agents(&state, &mut socket).await;
@@ -329,10 +358,7 @@ async fn run_socket(mut socket: WebSocket, state: SocketState) {
                     };
                     let (conversation, receivers, hold) = match request {
                         Ok(SessionRequest::Launch { agent }) => match agents.launch(&agent).await {
-                            Ok((conversation, receivers)) => {
-                                let hold = agents.attach(&conversation);
-                                (conversation, receivers, hold)
-                            }
+                            Ok(launched) => launched,
                             Err(refusal) => {
                                 send_error(&mut socket, None, render_message(&refusal, true)).await;
                                 break 'frame true;

@@ -65,6 +65,7 @@ function makeWire() {
     delta: new Emitter(),
     error: new Emitter(),
     reattachRefused: new Emitter(),
+    discarded: new Emitter(),
     discardRefused: new Emitter(),
     disconnect: new Emitter(),
   };
@@ -76,8 +77,10 @@ function makeWire() {
     onDelta: emitters.delta.event,
     onError: emitters.error.event,
     onReattachRefused: emitters.reattachRefused.event,
+    onDiscarded: emitters.discarded.event,
     onDiscardRefused: emitters.discardRefused.event,
     onDisconnect: emitters.disconnect.event,
+    reattaching: false,
     launched: [],
     responses: [],
     cancels: 0,
@@ -122,6 +125,8 @@ function makeWire() {
         }),
       error: (message) => emitters.error.fire(message),
       reattachRefused: (message) => emitters.reattachRefused.fire(message),
+      discardRefused: (session, message, released) =>
+        emitters.discardRefused.fire({ session, message, released }),
     },
     disposeEmitters: () => {
       for (const emitter of Object.values(emitters)) emitter.dispose();
@@ -501,8 +506,21 @@ await assertNoLeaks(lifecycle, () => {
       service.items.length === 0 && service.session?.session === "s1",
     );
     wire.fire.event("user_message", "one");
+    wire.fire.delta("reasoning", "hmm", 1);
+    wire.fire.delta("text", "Hel", 1);
     wire.fire.session("s1");
-    check("a same-session reattach keeps the transcript", service.items.length === 1);
+    check(
+      "a same-session reattach keeps durable items and drops stale pending deltas",
+      service.items.length === 1 && service.items[0]?.kind === "user",
+    );
+    wire.fire.delta("text", "Hello", 1);
+    check(
+      "a restarted round after same-session reattach does not append onto pre-drop deltas",
+      service.items.length === 2 &&
+        service.items[1]?.kind === "reply" &&
+        service.items[1].pending === true &&
+        service.items[1].text === "Hello",
+    );
     wire.fire.session("s2");
     check("a new session id resets the transcript", service.items.length === 0);
     check("every acknowledgment fired", isDeepStrictEqual(sessions, ["s1", "s1", "s2"]));
@@ -774,6 +792,27 @@ await assertNoLeaks(lifecycle, () => {
     check(
       "a same-session reattach acknowledgment also clears it",
       service.reconnecting === false && isDeepStrictEqual(seen, [true, false, true, false]),
+    );
+    wire.fire.disconnect();
+    wire.reattaching = true;
+    wire.fire.agents(["chat"]);
+    const staysOnWhileReattaching = service.reconnecting === true;
+    wire.reattaching = false;
+    wire.fire.reattachRefused("replay diverged");
+    const clearsOnRefusal = service.reconnecting === false;
+    wire.fire.disconnect();
+    wire.fire.agents(["chat"]);
+    const clearsOnAgentsWithoutReattach = service.reconnecting === false;
+    wire.fire.session("s2");
+    wire.fire.disconnect();
+    wire.fire.discardRefused("s2", "kept", true);
+    const clearsOnReleasedDiscardRefusal = service.reconnecting === false;
+    check(
+      "reconnecting stays on while reattaching and clears on refusal, released discard refusal, or agents without reattach",
+      staysOnWhileReattaching &&
+        clearsOnRefusal &&
+        clearsOnAgentsWithoutReattach &&
+        clearsOnReleasedDiscardRefusal,
     );
     service.dispose();
   }

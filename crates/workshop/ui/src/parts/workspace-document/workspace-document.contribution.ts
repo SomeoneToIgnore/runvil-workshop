@@ -56,7 +56,7 @@ import {
 } from "../../services/workspace-file-client";
 import { CLOSED_EDITORS } from "../../services/closed-editors";
 import { applyLayoutOrDefault } from "../layout/layout-boot";
-import { setWorkspaceEphemeral } from "../layout/layout-home";
+import { isWorkspaceEphemeral, setWorkspaceEphemeral } from "../layout/layout-home";
 import { buildLayoutEnvelope } from "../layout/layout-persistence";
 import { STATUS_BAR } from "@workshop/platform/status-bar";
 import { WORKSPACE_CHANGED_EVENT, type WorkspaceChangedDetail } from "../../services/workspace-events";
@@ -194,6 +194,7 @@ function pathsFrom(value: unknown): string[] {
 async function applyOpenedWorkspaceState(): Promise<void> {
   const storage = getService(UI_STORAGE);
   await storage.reloadWorkspace();
+  setWorkspaceEphemeral(false);
   try {
     const dock = getService(DOCK);
     const tree = getService(TREE_STATE);
@@ -246,7 +247,6 @@ async function openWorkspaceFromFile(path?: unknown): Promise<void> {
     return;
   }
   const finish = async (): Promise<void> => {
-    setWorkspaceEphemeral(false);
     await applyOpenedWorkspaceState();
     await announceSwitched(target);
   };
@@ -298,7 +298,7 @@ async function switchThroughSavePicker(
   title: string,
   verb: string,
   post: (path: string) => Promise<WorkspaceFileResponse>,
-  afterSwitch: () => void = () => { },
+  afterSwitch: (wasEphemeral: boolean) => void = () => { },
 ): Promise<void> {
   const name = await currentWorkspaceName();
   const { save } = await import("@tauri-apps/plugin-dialog");
@@ -312,8 +312,9 @@ async function switchThroughSavePicker(
   }
   const target = withWorkspaceExtension(picked);
   const finish = async (): Promise<void> => {
+    const wasEphemeral = isWorkspaceEphemeral();
     setWorkspaceEphemeral(false);
-    afterSwitch();
+    afterSwitch(wasEphemeral);
     await announceSwitched(target);
   };
   try {
@@ -344,11 +345,19 @@ function saveWorkspaceAs(): Promise<void> {
 
 /**
  * Duplicate Workspace: a copy of the current file and its siblings,
- * then the switch onto it. The copy already holds the file's UI state,
- * so nothing is written here.
+ * then the switch onto it.
  */
 function duplicateWorkspace(): Promise<void> {
-  return switchThroughSavePicker("Duplicate Workspace", "duplicate workspace to", duplicateWorkspaceFile);
+  return switchThroughSavePicker(
+    "Duplicate Workspace",
+    "duplicate workspace to",
+    duplicateWorkspaceFile,
+    (wasEphemeral) => {
+      if (wasEphemeral) {
+        writeLiveWorkspaceState();
+      }
+    },
+  );
 }
 
 addAction({

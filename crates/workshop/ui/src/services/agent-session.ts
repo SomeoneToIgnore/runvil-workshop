@@ -49,11 +49,13 @@ export interface AgentSessionWire {
   readonly onEvent: Event<AgentEventFrame>;
   readonly onDelta: Event<AgentDeltaFrame>;
   readonly onError: Event<string>;
+  readonly onDiscarded: Event<string>;
   readonly onDiscardRefused: Event<{ readonly session: string; readonly message: string; readonly released: boolean }>;
   readonly onReattachRefused: Event<string>;
   /** Fires when the socket drops; the socket reconnects on its own. */
   readonly onDisconnect: Event<void>;
   readonly connection: number;
+  readonly reattaching: boolean;
   launch(agent: string): boolean;
   /** Sends a resume of the listed conversation; false when the socket is down. */
   resume(session: string): boolean;
@@ -272,6 +274,7 @@ export class AgentSessionService extends Disposable {
   private unechoed = false;
   private dropped = false;
   private runEnded = false;
+  private sessionGeneration = 0;
 
   private readonly _onDidChangeAgents = this._register(new Emitter<readonly string[]>());
   /** Fires with every pushed agent list - a complete snapshot per push. */
@@ -326,6 +329,9 @@ export class AgentSessionService extends Disposable {
     this._register(
       wire.onAgents((agents) => {
         this.agentList = agents;
+        if (!wire.reattaching) {
+          this.setReconnecting(false);
+        }
         this._onDidChangeAgents.fire(this.agentList);
       }),
     );
@@ -341,14 +347,16 @@ export class AgentSessionService extends Disposable {
     this._register(wire.onError((message) => this.foldError(message, null)));
     this._register(
       wire.onReattachRefused((message) => {
+        this.setReconnecting(false);
         this.foldError(message, null);
         this.endRun();
         this._onReattachRefused.fire(message);
       }),
     );
     this._register(
-      wire.onDiscardRefused(({ message, released }) => {
-        if (released) {
+      wire.onDiscardRefused(({ session, message, released }) => {
+        if (released && session === this.acknowledged?.session) {
+          this.setReconnecting(false);
           this.foldError(message, null);
           this.endRun();
         }
@@ -370,6 +378,10 @@ export class AgentSessionService extends Disposable {
   /** The acknowledged session, or null before a launch is answered. */
   get session(): AgentSessionFrame | null {
     return this.acknowledged;
+  }
+
+  get run(): number {
+    return this.sessionGeneration;
   }
 
   /** The transcript, in display order. */
@@ -443,6 +455,10 @@ export class AgentSessionService extends Disposable {
     this.endRun();
   }
 
+  get onDiscarded(): Event<string> {
+    return this.wire.onDiscarded;
+  }
+
   get onDiscardRefused(): Event<{ readonly session: string; readonly message: string; readonly released: boolean }> {
     return this.wire.onDiscardRefused;
   }
@@ -457,6 +473,10 @@ export class AgentSessionService extends Disposable {
 
   get connection(): number {
     return this.wire.connection;
+  }
+
+  get reattaching(): boolean {
+    return this.wire.reattaching;
   }
 
   /**
@@ -541,6 +561,7 @@ export class AgentSessionService extends Disposable {
     this.acknowledged = frame;
     this.stopped = false;
     if (changedSession) {
+      this.sessionGeneration += 1;
       this.transcript = [];
       this.settled = -1;
       this.newest = -1;
@@ -549,8 +570,13 @@ export class AgentSessionService extends Disposable {
       this.setLogWorking(false);
       this.setStarted(false);
       this._onDidChangeTranscript.fire();
-    } else if (this.unechoed) {
-      this.setGenerating(this.logWorking);
+    } else {
+      if (this.dropAllPending()) {
+        this._onDidChangeTranscript.fire();
+      }
+      if (this.unechoed) {
+        this.setGenerating(this.logWorking);
+      }
     }
     this.setReconnecting(false);
     this._onDidChangeSession.fire(frame);
@@ -816,6 +842,18 @@ export class AgentSessionService extends Disposable {
     if (index !== -1) {
       this.transcript.splice(index, 1);
     }
+  }
+
+  private dropAllPending(): boolean {
+    let removed = false;
+    for (let index = this.transcript.length - 1; index >= 0; index--) {
+      const item = this.transcript[index];
+      if ((item?.kind === "reply" || item?.kind === "reasoning") && item.pending) {
+        this.transcript.splice(index, 1);
+        removed = true;
+      }
+    }
+    return removed;
   }
 
   /** The pending reasoning item of one round, or undefined. */

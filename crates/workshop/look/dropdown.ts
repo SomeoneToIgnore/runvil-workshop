@@ -294,7 +294,11 @@ export class DropdownMenu {
     };
     const onMenuPointerDown = (event: PointerEvent): void => {
       press("pointer");
-      waits = event.pointerType === "touch" || event.pointerType === "pen" || event.button !== 0;
+      waits =
+        event.pointerType === "touch" ||
+        event.pointerType === "pen" ||
+        event.button !== 0 ||
+        event.ctrlKey;
     };
     const onMenuSpaceDown = (event: KeyboardEvent): void => {
       if (
@@ -341,7 +345,7 @@ export class DropdownMenu {
       }
     };
     const onSpaceUp = (event: KeyboardEvent): void => {
-      if (pressing === "key" && event.key === " ") {
+      if (pressing === "key" && (event.key === " " || event.code === "Space")) {
         settle();
       }
     };
@@ -371,10 +375,14 @@ export class DropdownMenu {
         const focusedKey = keys[focused];
         const scrolled = menu.scrollTop;
         const nextKeys = next.map((item) => item.key);
+        const reused = new Set<HTMLButtonElement>();
         const fresh = this.itemButtons(next, options).map((button, index) => {
           const key = nextKeys[index];
           const item = next[index];
-          const old = key === undefined ? undefined : buttons[keys.indexOf(key)];
+          const old =
+            key === undefined
+              ? undefined
+              : buttons.find((candidate, i) => keys[i] === key && !reused.has(candidate));
           const before = old === undefined ? undefined : this.itemOf.get(old);
           if (
             old === undefined ||
@@ -385,6 +393,7 @@ export class DropdownMenu {
           ) {
             return button;
           }
+          reused.add(old);
           this.itemOf.set(old, item);
           return old;
         });
@@ -557,8 +566,8 @@ export class DropdownMenu {
         if (swallowed) {
           return;
         }
-        (this.itemOf.get(button) ?? item).onClick();
         this.close();
+        (this.itemOf.get(button) ?? item).onClick();
       });
       if (item.title !== undefined) {
         button.title = item.title;

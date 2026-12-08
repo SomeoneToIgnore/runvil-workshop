@@ -63,6 +63,7 @@ const bundle = await esbuild.build({
       export { initZones, openInZone } from "./src/parts/layout/zones.ts";
       export { LAYOUT_POLICY } from "./src/services/layout-policy.ts";
       export { LAYOUT_SCHEMA_VERSION, startLayoutPersistence } from "./src/parts/layout/layout-persistence.ts";
+      export { layoutHome, setWorkspaceEphemeral } from "./src/parts/layout/layout-home.ts";
       export { STATUS_BAR } from "@workshop/platform/status-bar";
       export { WorkshopTreePanel } from "./src/parts/workspace/workshop-panel.ts";
       export { WindowTitle } from "./src/parts/chrome/command-center.ts";
@@ -115,6 +116,8 @@ const {
   LAYOUT_POLICY,
   LAYOUT_SCHEMA_VERSION,
   startLayoutPersistence,
+  layoutHome,
+  setWorkspaceEphemeral,
   STATUS_BAR,
   WorkshopTreePanel,
   WindowTitle,
@@ -379,7 +382,10 @@ check("the boot title is the first live root", window.document.title === "src");
 // dock's microtask-delivered change events, writing into the workspace
 // bucket. Nothing here is undebounced or synchronous, so the Open echo
 // the real page would produce is the one this test can catch.
-const layoutSaver = startLayoutPersistence(dock, (value) => storage.set("workspace", "layout", value));
+const layoutSaver = startLayoutPersistence(dock, (value) => {
+  const home = layoutHome();
+  storage.set(home.bucket, home.key, value);
+});
 
 register();
 
@@ -559,6 +565,25 @@ const SAVED_PATH = "C:\\work\\Gamma.rvwork";
   check("a successful duplicate posts to /workspace/file/duplicate", fetches.at(-1)?.url === "/workspace/file/duplicate");
   check("a successful duplicate writes no workspace state", storage.sets.length === setsBefore);
   check("a successful duplicate applies no layout", dock.fromJSONCalls.length === fromJsonBefore && reloads === reloadsBefore);
+}
+
+{
+  setWorkspaceEphemeral(true);
+  const setsBefore = storage.sets.length;
+  window.__TAURI_DIALOG__.answer = "C:\\work\\Ephemeral copy";
+  answerQueue.push(
+    { status: 200, body: { ...CURRENT, path: null, name: "Untitled" } },
+    { status: 200, body: { ...CURRENT, path: "C:\\work\\Ephemeral copy.rvwork", name: "Ephemeral copy" } },
+  );
+  await Commands.execute("workbench.action.duplicateWorkspace");
+  await flush();
+  const sets = storage.sets.slice(setsBefore);
+  check(
+    "duplicating an ephemeral workspace writes layout, tree, and closed_editors into the new file",
+    sets.length === 3 &&
+      sets.every((entry) => entry.bucket === "workspace") &&
+      [...new Set(sets.map((entry) => entry.key))].sort().join(",") === "closed_editors,layout,tree",
+  );
 }
 
 // --- A 408 switch: the server may have committed it anyway ----------------------------
@@ -745,6 +770,40 @@ const ZETA_COPY_CURRENT = { ...DELTA_CURRENT, path: ZETA_COPY_PATH, name: "Zeta 
   check(
     "the seeded default holds the policy's anchors",
     dock.panels.map((panel) => panel.id).sort().join(",") === "agent,tree",
+  );
+}
+
+{
+  const KAPPA_PATH = "C:\\work\\Kappa.rvwork";
+  await settleLayoutSaver();
+  setWorkspaceEphemeral(true);
+  const setsBefore = storage.sets.length;
+  fileState = { layout: FILE_LAYOUT, tree: { expanded: FILE_EXPANDED }, closed_editors: { paths: [] } };
+  const baseReload = storage.reloadWorkspace;
+  storage.reloadWorkspace = async () => {
+    await settleLayoutSaver();
+    await baseReload();
+  };
+  dock.fireLayoutChange();
+  await flush();
+  window.__TAURI_DIALOG__.answer = KAPPA_PATH;
+  answerQueue.push({ status: 200, body: { ...CURRENT, path: KAPPA_PATH, name: "Kappa" } });
+  await Commands.execute("workbench.action.openWorkspace");
+  storage.reloadWorkspace = baseReload;
+  await flush();
+  const during = storage.sets.slice(setsBefore);
+  check(
+    "an armed ephemeral layout save firing during reloadWorkspace does not write to the opened workspace bucket",
+    during.every((entry) => entry.bucket !== "workspace") &&
+      during.some((entry) => entry.bucket === "user" && entry.key === "ephemeral_layout"),
+  );
+  const afterCount = storage.sets.length;
+  dock.fireLayoutChange();
+  await settleLayoutSaver();
+  const after = storage.sets.slice(afterCount);
+  check(
+    "a layout change after opening from an ephemeral workspace saves to the workspace bucket",
+    after.length === 1 && after[0].bucket === "workspace" && after[0].key === "layout",
   );
 }
 

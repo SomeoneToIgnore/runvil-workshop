@@ -1,11 +1,13 @@
 //! A conversation over its one run: failures, parse errors, completion,
 //! early messages, stop, close, and end-of-run cleanup.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use runvil::harness::RunId;
-use runvil::{Harness, Host, RunSetup};
+use runvil::event::Event;
+use runvil::harness::{MemoryRecorder, Record, RunId, RunMeta, RunRecorder, StopAt};
+use runvil::{BoxFuture, Error, Harness, Host, RunSetup};
 use tokio::sync::{broadcast, oneshot};
 use workshop_agents::{Conversation, ConversationId, FailureKind, SessionFailure, SessionState};
 
@@ -250,11 +252,13 @@ async fn a_reopened_conversation_holds_a_message_sent_before_its_harness_is_made
 #[tokio::test]
 async fn entries_recorded_before_the_run_takes_messages_are_marked_replayed() {
     let mut fx = ConversationFixture::open("held");
-    let (open, run) = start_held(&fx, RECEIVES);
+    let replaying = Arc::new(AtomicBool::new(true));
+    let (open, run) = start_held_replaying(&fx, RECEIVES, Arc::clone(&replaying));
     fx.wait_for_inbox().await;
     let held = fx.conversation.transcript(0).len();
     assert!(fx.conversation.send_input("answer".to_owned()));
 
+    replaying.store(false, Ordering::SeqCst);
     open.send(()).expect("the run waits to take messages");
     ConversationFixture::finish(run).await;
 
@@ -276,11 +280,211 @@ async fn entries_recorded_before_the_run_takes_messages_are_marked_replayed() {
     );
 }
 
+#[tokio::test]
+async fn replay_boundary_tags_the_last_replayed_and_first_live_event_accurately() {
+    for yield_at_boundary in [true, false] {
+        let fx = ConversationFixture::open("boundary");
+        let replaying = Arc::new(AtomicBool::new(true));
+        let (open, opened) = oneshot::channel::<()>();
+        let inner = Arc::new(BoundaryRecorder {
+            inner: Arc::clone(&fx.recorder),
+            replaying: Arc::clone(&replaying),
+            settle_on: 2,
+            seen: AtomicUsize::new(0),
+            yield_on_settle: yield_at_boundary,
+            open: Mutex::new(Some(open)),
+        });
+        let flag = Arc::clone(&replaying);
+        let (host, setup) = fx.run_for_with(prompt("return 'done'"), inner, move || {
+            flag.load(Ordering::SeqCst)
+        });
+        let conversation = fx.conversation.clone();
+        let run = tokio::spawn(async move {
+            conversation
+                .run_harness(async move { made(host, setup, async move { opened.await.is_ok() }) })
+                .await;
+        });
+        ConversationFixture::finish(run).await;
+
+        let flags = fx
+            .conversation
+            .transcript(0)
+            .iter()
+            .map(|entry| entry.replayed)
+            .collect::<Vec<_>>();
+        let (replayed, live) = flags.split_at(2);
+        assert_eq!(
+            (replayed, live.is_empty(), live.contains(&true),),
+            ([true, true].as_slice(), false, false)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reopened_conversation_that_fails_to_build_reports_held_messages_undelivered() {
+    let mut fx = ConversationFixture::reopen(ConversationId::fresh(), "held");
+    assert!(fx.conversation.send_input("early".to_owned()));
+
+    fx.conversation
+        .run_harness(async { Err::<(_, std::future::Ready<bool>), _>("setup failed".to_owned()) })
+        .await;
+
+    assert_eq!(
+        (fx.errors.try_recv().ok(), fx.errors.try_recv().ok()),
+        (
+            Some(SessionFailure {
+                kind: FailureKind::RunFailed,
+                message: "1 message sent while the conversation resumed was not delivered"
+                    .to_owned(),
+            }),
+            Some(SessionFailure {
+                kind: FailureKind::Unrecorded,
+                message: "setup failed".to_owned(),
+            }),
+        )
+    );
+}
+
+#[tokio::test]
+async fn held_messages_dropped_when_live_opens_after_inbox_closes_report_undelivered() {
+    let mut fx = ConversationFixture::reopen(ConversationId::fresh(), "held");
+    let (open, opened) = oneshot::channel::<()>();
+    let input_opened = Arc::new(AtomicBool::new(false));
+    let inner = Arc::new(OpenOnEndRecorder {
+        inner: Arc::clone(&fx.recorder),
+        conversation: fx.conversation.clone(),
+        open: Mutex::new(Some(open)),
+        input_opened: Arc::clone(&input_opened),
+    });
+    let (host, setup) = fx.run_for_with(prompt("return 'done'"), inner, || false);
+    assert!(fx.conversation.send_input("late".to_owned()));
+    let conversation = fx.conversation.clone();
+    let run = tokio::spawn(async move {
+        conversation
+            .run_harness(async move { made(host, setup, async move { opened.await.is_ok() }) })
+            .await;
+    });
+
+    ConversationFixture::finish(run).await;
+
+    assert_eq!(
+        (
+            input_opened.load(Ordering::SeqCst),
+            fx.errors.try_recv().ok()
+        ),
+        (
+            true,
+            Some(SessionFailure {
+                kind: FailureKind::RunFailed,
+                message: "1 message sent while the conversation resumed was not delivered"
+                    .to_owned(),
+            })
+        )
+    );
+}
+
+#[tokio::test]
+async fn failed_replay_wind_down_marks_input_closed_before_end() {
+    let fx = ConversationFixture::reopen(ConversationId::fresh(), "held");
+    let (open, opened) = oneshot::channel::<()>();
+    let input_opened = Arc::new(AtomicBool::new(false));
+    let inner = Arc::new(OpenOnEndRecorder {
+        inner: Arc::clone(&fx.recorder),
+        conversation: fx.conversation.clone(),
+        open: Mutex::new(Some(open)),
+        input_opened: Arc::clone(&input_opened),
+    });
+    let (host, setup) = fx.run_for_with(prompt("return 'done'"), inner, || false);
+    let conversation = fx.conversation.clone();
+    let run = tokio::spawn(async move {
+        conversation
+            .run_harness(async move {
+                made(host, setup, async move {
+                    let _ = opened.await;
+                    false
+                })
+            })
+            .await;
+    });
+
+    ConversationFixture::finish(run).await;
+
+    assert!(input_opened.load(Ordering::SeqCst));
+}
+
+struct BoundaryRecorder {
+    inner: Arc<MemoryRecorder>,
+    replaying: Arc<AtomicBool>,
+    settle_on: usize,
+    seen: AtomicUsize,
+    yield_on_settle: bool,
+    open: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl RunRecorder for BoundaryRecorder {
+    fn begin_run(&self, meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
+        self.inner.begin_run(meta)
+    }
+
+    fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.append(run, record)
+    }
+
+    fn append_event<'a>(
+        &'a self,
+        run: RunId,
+        record: Record,
+        event: &'a Event,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.inner.append_event(run, record, event).await?;
+            let count = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == self.settle_on {
+                self.replaying.store(false, Ordering::SeqCst);
+                if let Some(open) = self
+                    .open
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = open.send(());
+                }
+                if self.yield_on_settle {
+                    tokio::task::yield_now().await;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.record_stop(run, stop)
+    }
+
+    fn end_run(
+        &self,
+        run: RunId,
+        result: Result<String, Error>,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.end_run(run, result)
+    }
+}
+
 fn start_held(
     fx: &ConversationFixture,
     lua: &str,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let (host, setup) = fx.run_for(prompt(lua));
+    start_held_replaying(fx, lua, Arc::new(AtomicBool::new(false)))
+}
+
+fn start_held_replaying(
+    fx: &ConversationFixture,
+    lua: &str,
+    replaying: Arc<AtomicBool>,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (host, setup) = fx.run_for_with(prompt(lua), Arc::clone(&fx.recorder), move || {
+        replaying.load(Ordering::SeqCst)
+    });
     let (open, opened) = oneshot::channel::<()>();
     let conversation = fx.conversation.clone();
     let run = tokio::spawn(async move {
@@ -294,4 +498,55 @@ fn start_held(
 fn made<L>(host: Arc<Host>, setup: RunSetup, live: L) -> Result<(Harness, L), String> {
     let prompt = host.parse(AGENT).map_err(|error| error.located_message())?;
     Ok((Harness::new(host, prompt, setup), live))
+}
+
+struct OpenOnEndRecorder {
+    inner: Arc<MemoryRecorder>,
+    conversation: Conversation,
+    open: Mutex<Option<oneshot::Sender<()>>>,
+    input_opened: Arc<AtomicBool>,
+}
+
+impl RunRecorder for OpenOnEndRecorder {
+    fn begin_run(&self, meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
+        self.inner.begin_run(meta)
+    }
+
+    fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.append(run, record)
+    }
+
+    fn append_event<'a>(
+        &'a self,
+        run: RunId,
+        record: Record,
+        event: &'a Event,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        self.inner.append_event(run, record, event)
+    }
+
+    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.record_stop(run, stop)
+    }
+
+    fn end_run(
+        &self,
+        run: RunId,
+        result: Result<String, Error>,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            if let Some(open) = self
+                .open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                let _ = open.send(());
+            }
+            tokio::task::yield_now().await;
+            self.input_opened
+                .store(self.conversation.input_opened(), Ordering::SeqCst);
+            self.inner.end_run(run, result).await
+        })
+    }
 }
