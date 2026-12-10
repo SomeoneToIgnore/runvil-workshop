@@ -118,6 +118,7 @@ syn = { version = "3", features = ["full"] }
 # which the structural checks print with every violation.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower = { version = "0.5", features = ["util"] }
 arc-swap = "1"
 # Serves the UIs: reads $OUT_DIR/ui-dist from disk in debug builds, embeds it

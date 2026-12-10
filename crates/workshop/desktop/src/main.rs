@@ -45,6 +45,7 @@ mod window_state;
 use std::env;
 use std::error::Error;
 use std::ffi::OsStr;
+use std::io;
 use std::process::{self, ExitCode};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -58,6 +59,7 @@ use tauri::{App, AppHandle, Manager as _, RunEvent, WebviewUrl, WebviewWindowBui
 use tauri::{DragDropEvent, WindowEvent};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt as _;
+use tracing_subscriber::EnvFilter;
 use url::Url;
 use workshop_server_api::{ServerHandle, Termination};
 
@@ -67,6 +69,8 @@ use crate::navigation::Navigation;
 /// How long the app waits for the in-process server's health endpoint
 /// before giving up.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+const DEFAULT_LOG_FILTER: &str = "info";
 
 /// The managed slot holding the server until the `RunEvent::Exit` handler
 /// shuts it down. `shutdown` consumes the handle, so the slot hands it over
@@ -108,9 +112,10 @@ fn main() -> ExitCode {
     // `runvil-workshop --plugins`: print each library Plugin this
     // installation loads, as its name and its version, and exit, without
     // booting the server or opening a window. A library that does not load
-    // goes to stderr with the reason. Workshop keeps no log, so this is how
-    // a person sees why an agent has no file tools, no shell, or no web
-    // tools, and the release workflows check the installed Plugins with it.
+    // goes to stderr with the reason. Installed builds keep no log file
+    // (terminal runs log to stderr via `RUST_LOG`), so this is how a person
+    // sees why an agent has no file tools, no shell, or no web tools, and
+    // the release workflows check the installed Plugins with it.
     if env::args_os().any(|arg| arg == "--plugins") {
         let directory = match config::load() {
             Ok(config) => config.agents.plugins,
@@ -142,6 +147,11 @@ fn main() -> ExitCode {
             }
         };
     }
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(log_filter())
+        .with_writer(io::stderr)
+        .try_init();
 
     let builder = tauri::Builder::default()
         // Registered first so a second launch exits inside `build`, before
@@ -211,6 +221,29 @@ fn main() -> ExitCode {
 
 fn update_supported(os: &str, appimage: Option<&OsStr>) -> bool {
     os != "linux" || appimage.is_some_and(|value| !value.is_empty())
+}
+
+fn log_filter() -> EnvFilter {
+    match env::var(EnvFilter::DEFAULT_ENV) {
+        Ok(value) => match EnvFilter::try_new(&value) {
+            Ok(filter) => filter,
+            Err(error) => {
+                eprintln!(
+                    "ignoring invalid {}={value:?}: {error}; falling back to {DEFAULT_LOG_FILTER}",
+                    EnvFilter::DEFAULT_ENV
+                );
+                EnvFilter::new(DEFAULT_LOG_FILTER)
+            }
+        },
+        Err(env::VarError::NotPresent) => EnvFilter::new(DEFAULT_LOG_FILTER),
+        Err(env::VarError::NotUnicode(_)) => {
+            eprintln!(
+                "ignoring non-UTF-8 {}; falling back to {DEFAULT_LOG_FILTER}",
+                EnvFilter::DEFAULT_ENV
+            );
+            EnvFilter::new(DEFAULT_LOG_FILTER)
+        }
+    }
 }
 
 #[tauri::command]
